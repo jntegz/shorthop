@@ -29,7 +29,7 @@ const BOT_PATTERNS: ReadonlyArray<readonly [string, RegExp]> = [
   ["AI crawler", /GPTBot|ChatGPT-User|OAI-SearchBot|ClaudeBot|Claude-User|Claude-SearchBot|anthropic-ai|PerplexityBot|Perplexity-User|CCBot|Amazonbot|cohere-ai|Diffbot|YouBot|Bytespider|Google-Extended/i],
   ["SEO crawler", /AhrefsBot|SemrushBot|MJ12bot|DotBot|PetalBot|DataForSeoBot|serpstatbot|BLEXBot|Screaming Frog|SeznamBot/i],
   ["Email scanner", /Proofpoint|Mimecast|Barracuda|Symantec|Forcepoint|Trend ?Micro|IronPort|FireEye|SafeLinks|Microsoft Office|MSOffice|ms-office|Outlook-iOS|Microsoft Outlook/i],
-  ["Monitor", /UptimeRobot|Pingdom|StatusCake|Site24x7|Better ?Uptime|Checkly|shorthop-check/i],
+  ["Monitor", /UptimeRobot|Pingdom|StatusCake|Site24x7|Better ?Uptime|Checkly|shorthop-check|ShorthopLinkCheck/i],
   ["HTTP client", /^curl\/|Wget|python-requests|python-urllib|python-httpx|aiohttp|Go-http-client|node-fetch|undici|axios|okhttp|^Java\/|Apache-HttpClient|libwww-perl|^Ruby|^PHP\/|Guzzle|Scrapy|HeadlessChrome|PhantomJS|Puppeteer|Playwright|PostmanRuntime|insomnia/i],
   ["Other bot", /\bbot\b|[a-z]bot\/|crawler|spider|slurp|\bpreview\b|fetcher/i],
 ];

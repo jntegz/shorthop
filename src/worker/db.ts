@@ -3,10 +3,12 @@
 import { linkKey, splitKey } from "../shared/domains";
 import { parseBio, type BioPage } from "../shared/bio";
 import { MONITOR_NEVER, MONITOR_ON } from "../shared/link-check";
+import { parseFile } from "../shared/files";
 import { parsePreview, PREVIEW_IMAGE_PATH } from "../shared/preview";
 import { parseQrStyle } from "../shared/qr";
 import { parseRouting, type RouteDevice } from "../shared/routing";
 import { parseTracking } from "../shared/tracking";
+import type { KvFile } from "./files";
 import type { KvPreview } from "./preview";
 import { IMPORT_SOURCES, type ImportSource, type LinkDTO, type LinkSource } from "../shared/types";
 
@@ -35,6 +37,8 @@ export interface LinkRow {
   unsafe_at?: number | null;
   /** Link-in-bio page JSON (src/shared/bio.ts): shown instead of redirecting. */
   bio?: string | null;
+  /** Uploaded file JSON (src/shared/files.ts): served instead of redirecting. */
+  file?: string | null;
   /** 1 when marked "no longer working". */
   broken: number;
   /** "domain/slug" of the link shown instead, when broken. */
@@ -97,6 +101,8 @@ export interface KvLink {
   w?: 1;
   /** a link-in-bio page, shown instead of redirecting (u stays as the fallback) */
   bio?: BioPage;
+  /** an uploaded file, served instead of redirecting (u stays as the fallback) */
+  f?: KvFile;
   /** advanced tracking (src/worker/tracking.ts): 1 every detail but the IP, 2 with the IP address */
   tk?: 1 | 2;
   /** advanced tracking: days a click is kept */
@@ -140,7 +146,8 @@ export function isKvLink(v: unknown): v is KvLink {
     (r.og === undefined || (typeof r.og === "object" && r.og !== null)) &&
     (r.pw === undefined || typeof r.pw === "string") &&
     (r.mc === undefined || typeof r.mc === "number") &&
-    (r.cs === undefined || typeof r.cs === "number")
+    (r.cs === undefined || typeof r.cs === "number") &&
+    (r.f === undefined || (typeof r.f === "object" && r.f !== null && typeof (r.f as KvFile).k === "string"))
   );
 }
 
@@ -176,6 +183,8 @@ export function toKv(row: LinkRow, defaultUtm: string): KvLink {
   if (row.unsafe === 1) kv.w = 1;
   const bio = parseBio(row.bio);
   if (bio) kv.bio = bio;
+  const file = parseFile(row.file);
+  if (file) kv.f = { k: file.key, n: file.name, t: file.type, s: file.size, ...(file.download ? { d: 1 as const } : {}) };
   const tracking = parseTracking(row.tracking);
   if (tracking) {
     kv.tk = tracking.mode === "ip" ? 2 : 1;
@@ -222,6 +231,7 @@ export function toDTO(row: LinkRow, origin: string): LinkDTO {
     importFrom: (IMPORT_SOURCES as readonly string[]).includes(row.import_from ?? "") ? (row.import_from as ImportSource) : null,
     unsafe: row.unsafe === 1 ? "flagged" : row.unsafe === 2 ? "trusted" : null,
     bio: parseBio(row.bio),
+    file: parseFile(row.file),
     broken: row.broken === 1,
     replacement: splitKey(row.replacement),
     offRedirect: row.off_redirect === OFF_HOME ? "home" : splitKey(row.off_redirect),
@@ -295,6 +305,28 @@ export async function published(env: Env, row: LinkRow): Promise<boolean> {
 /** Whether two states of a link publish the same record ("" stands in for the default UTM template on both sides). */
 export const samePublished = (a: LinkRow, b: LinkRow) => JSON.stringify(toKv(a, "")) === JSON.stringify(toKv(b, ""));
 
+/** KV takes about one write a second per key. */
+const KV_RETRY_MS = 1200;
+
+/**
+ * Removes the record of a link that D1 no longer has. The key was often written a moment
+ * ago, so a refused delete is tried once more a little later, unless the slug is in use
+ * again by then. Never throws: what asked for it has been done in D1.
+ */
+export async function dropFromKv(env: Env, domain: string, slug: string): Promise<void> {
+  const key = kvKey(domain, slug);
+  try {
+    await env.LINKS.delete(key);
+  } catch {
+    await new Promise((r) => setTimeout(r, KV_RETRY_MS));
+    try {
+      if (!(await getLink(env.DB, domain, slug))) await env.LINKS.delete(key);
+    } catch (err) {
+      console.error(JSON.stringify({ message: "kv delete of a deleted link failed", domain, slug, error: String(err) }));
+    }
+  }
+}
+
 /**
  * Publishes a saved link and reads it back. Two saves can reach KV in the
  * opposite order from D1; whoever publishes last then sees that D1 holds
@@ -308,7 +340,7 @@ export async function publishLatest(env: Env, saved: LinkRow): Promise<"ok" | "f
     const latest = await getLink(env.DB, row.domain, row.slug);
     if (!latest) {
       // Together with the delete's second KV pass, KV ends up matching D1 whichever way the two interleave.
-      await env.LINKS.delete(kvKey(row.domain, row.slug));
+      await dropFromKv(env, row.domain, row.slug);
       return "gone";
     }
     if (samePublished(latest, row)) return "ok";
@@ -316,6 +348,12 @@ export async function publishLatest(env: Env, saved: LinkRow): Promise<"ok" | "f
   }
   return "ok";
 }
+
+/**
+ * SQL: the link has this tag (a parameter). Not LIKE: D1 refuses patterns over
+ * 50 bytes, which a tag's 40 characters can pass, above all accented ones.
+ */
+export const hasTag = (param: string) => `instr(',' || tags || ',', ',' || lower(${param}) || ',') > 0`;
 
 /** Seconds since the epoch. */
 export function nowSec(): number {

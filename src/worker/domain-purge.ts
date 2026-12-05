@@ -35,7 +35,7 @@ export interface PurgeResult {
 
 /**
  * Deletes a page of the domain's links (one KV delete each, sized to the
- * Workers plan like /resync); the last call also deletes its stats and misses.
+ * Workers plan like /resync); the last call also deletes its history, stats and misses.
  */
 export async function purgeDomain(env: Env, domain: string, now = new Date()): Promise<PurgeResult> {
   const { bulkPage, purgeSweep } = planLimits(env);
@@ -59,6 +59,10 @@ export async function purgeDomain(env: Env, domain: string, now = new Date()): P
   await env.DB.batch([
     env.DB.prepare("DELETE FROM daily_stats WHERE domain = ?").bind(domain),
     env.DB.prepare("DELETE FROM daily_dims WHERE domain = ?").bind(domain),
+    // Their history too: nothing can restore these links, and it would keep their files (src/worker/files.ts).
+    env.DB.prepare("DELETE FROM link_versions WHERE domain = ?").bind(domain),
+    // As on a single or bulk delete, their shared statistics pages end for good: a new link on the same slug would show up there.
+    env.DB.prepare("UPDATE stat_shares SET revoked_at = ?2 WHERE domain = ?1 AND revoked_at IS NULL").bind(domain, Math.floor(now.getTime() / 1000)),
     await forgetDomainClears(env.DB, domain),
     setSettingStmt(env.DB, PURGED, JSON.stringify(purged)),
   ]);

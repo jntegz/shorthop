@@ -157,6 +157,16 @@ function ProviderSetup({ site, conn, onRemoved }: { site: SiteDTO; conn: Connect
     },
     onError: (e) => toast.error(e instanceof ApiError ? e.message : "Couldn't save"),
   });
+  const [rotating, setRotating] = useState(false);
+  const rotate = useMutation({
+    mutationFn: () => call(api.sites[":id"].connections[":conn"].$patch({ param: { id: site.id, conn: conn.id }, json: { rotateWebhookToken: true } })),
+    onSuccess: () => {
+      setRotating(false);
+      toast.success("New webhook address", { description: `Paste it into ${info.label} now: the old one no longer works.` });
+      void refresh();
+    },
+    onError: (e) => toast.error(message(e)),
+  });
   const [removing, setRemoving] = useState(false);
   const remove = useMutation({
     mutationFn: () => call(api.sites[":id"].connections[":conn"].$delete({ param: { id: site.id, conn: conn.id } })),
@@ -181,7 +191,7 @@ function ProviderSetup({ site, conn, onRemoved }: { site: SiteDTO; conn: Connect
             {conn.unverified ? `Without an access token, ${info.label} payments can't be confirmed and are labelled unverified. ` : null}
             {conn.provider === "gumroad" ? "The Ping setting sends only sales: refunds, disputes and cancellations need the resource subscriptions in the setup guide. " : null}
             If this address got out, make a new one and paste it into {info.label}; the old one stops working.{" "}
-            <Button size="sm" variant="ghost" loading={save.isPending} onClick={() => save.mutate({ rotateWebhookToken: true })}>
+            <Button size="sm" variant="ghost" onClick={() => setRotating(true)}>
               New address
             </Button>
           </p>
@@ -276,7 +286,7 @@ function ProviderSetup({ site, conn, onRemoved }: { site: SiteDTO; conn: Connect
             <Input
               id={`pf-${conn.id}`}
               label="Only these products (optional)"
-              hint="Product IDs, comma-separated. Use it when one provider account sells for several sites. A payment that names no product counts here if it carries a visit of this site, or if no other site takes every payment. Empty counts every payment."
+              hint="Product IDs, comma-separated. Use it when one provider account sells for several sites. A payment that names no product counts here if it carries a visit of this site or renews a subscription it has, or if no other site on the same provider account takes every payment. Empty counts every payment."
               value={filter}
               onChange={(e) => setFilter(e.target.value)}
               placeholder="prod_123, pdt_456"
@@ -291,6 +301,23 @@ function ProviderSetup({ site, conn, onRemoved }: { site: SiteDTO; conn: Connect
           </div>
         </div>
       </details>
+      <Dialog
+        open={rotating}
+        onOpenChange={(o) => !rotate.isPending && setRotating(o)}
+        size="sm"
+        title={`Make a new ${info.label} address?`}
+        description={`The address in ${info.label} stops working at once, and payments aren't recorded until you paste the new one there.`}
+        footer={
+          <>
+            <Button onClick={() => setRotating(false)} disabled={rotate.isPending}>
+              Cancel
+            </Button>
+            <Button variant="danger" loading={rotate.isPending} onClick={() => rotate.mutate()}>
+              Make a new address
+            </Button>
+          </>
+        }
+      />
       <Dialog
         open={removing}
         onOpenChange={setRemoving}

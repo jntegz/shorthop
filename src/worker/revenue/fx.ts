@@ -218,11 +218,13 @@ async function subscriptionUpdates<T extends SubscriptionPrice>(db: D1Database, 
  */
 export async function reconvertSite(db: D1Database, siteId: string, siteCurrency: string): Promise<void> {
   const { results } = await db
-    // An unconfirmed refund or dispute of a confirmed charge, or of none, stays at 0 (src/worker/revenue/ingest.ts).
+    // What counts as 0 until it is confirmed stays at 0 (heldCharge and heldBack in src/worker/revenue/ingest.ts): a charge the
+    // provider hasn't confirmed, what is taken back from it, and an unconfirmed refund or dispute of a confirmed charge or of none.
     .prepare(
-      `SELECT id, amount_minor, currency, date(occurred_at, 'unixepoch') AS day,
-         kind != 'charge' AND unverified = 1 AND COALESCE((SELECT c.unverified FROM payments c WHERE c.id = payments.parent_id), 0) = 0 AS held
-       FROM payments WHERE site_id = ?1`,
+      `SELECT p.id, p.amount_minor, p.currency, date(p.occurred_at, 'unixepoch') AS day,
+         CASE WHEN p.kind = 'charge' THEN p.unverified = 1 AND p.amount_site_minor IS 0 AND p.amount_minor != 0
+           ELSE (p.unverified = 1 AND COALESCE(c.unverified, 0) = 0) OR (c.unverified IS 1 AND c.amount_site_minor IS 0 AND c.amount_minor != 0) END AS held
+       FROM payments p LEFT JOIN payments c ON c.id = p.parent_id WHERE p.site_id = ?1`,
     )
     .bind(siteId)
     .all<{ id: string; amount_minor: number; currency: string; day: string; held: number }>();

@@ -21,6 +21,8 @@ export async function passwordPage(env: Env, domain: string, slug: string, opts:
     status: opts.status,
     headers: {
       ...PAGE_HEADERS,
+      // With no-referrer, browsers send the form with "Origin: null", which looks like another site's (link-password.ts).
+      "Referrer-Policy": "same-origin",
       // The form posts back to this page.
       "Content-Security-Policy": PAGE_HEADERS["Content-Security-Policy"].replace("form-action 'none'", "form-action 'self'"),
       ...(opts.retryAfter ? { "Retry-After": String(opts.retryAfter) } : {}),
@@ -29,12 +31,12 @@ export async function passwordPage(env: Env, domain: string, slug: string, opts:
 }
 
 /**
- * After a correct password: sets the access cookie and moves on to the short
+ * After a correct password: sets the access cookie (on a file link, also for the file's address) and moves on to the short
  * link with a meta refresh. Not a 303: browsers hold every redirect after a
  * form post to the page's form-action, which (rightly) doesn't allow the
  * destination's site.
  */
-export async function unlockedPage(env: Env, domain: string, slug: string, path: string, cookie: string): Promise<Response> {
+export async function unlockedPage(env: Env, domain: string, slug: string, path: string, cookies: string[]): Promise<Response> {
   const style = await publicNotFoundPage(env);
   const html = renderPageCard(style, { domain, imageSrc: null }, {
     title: "Unlocked",
@@ -46,7 +48,9 @@ export async function unlockedPage(env: Env, domain: string, slug: string, path:
     refresh: { seconds: 0, url: path },
     note: address(domain, slug),
   });
-  return new Response(html, { status: 200, headers: { ...PAGE_HEADERS, "Cache-Control": "no-store", "Set-Cookie": cookie } });
+  const headers = new Headers({ ...PAGE_HEADERS, "Cache-Control": "no-store" });
+  for (const cookie of cookies) headers.append("Set-Cookie", cookie);
+  return new Response(html, { status: 200, headers });
 }
 
 export async function limitPage(env: Env, domain: string, slug: string): Promise<Response> {

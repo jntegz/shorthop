@@ -63,7 +63,7 @@ export function CommandBar({ open, onOpenChange, onCreate }: { open: boolean; on
           id: `l-${l.domain}/${l.slug}`,
           group: "Links",
           label: label(l),
-          hint: l.title || hostOf(l.target),
+          hint: l.title || l.file?.name || hostOf(l.target),
           icon: Link2,
           run: go(linkPath(l)),
         }))

@@ -2,7 +2,7 @@ import { env } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { addDays, utcDate } from "../src/shared/dates";
 import { formatPasswordHash } from "../src/shared/password";
-import { checkAndAlert, recordJob, systemHealth } from "../src/worker/health";
+import { checkAndAlert, forgetJob, recordJob, systemHealth } from "../src/worker/health";
 import { API, bearer, call, resetData } from "./helpers";
 import { adminCall } from "./people";
 
@@ -92,6 +92,15 @@ describe("system status", () => {
     const short = { ...e, API_TOKEN: "secret-short-FFFF", VISITOR_SALT: "sGGG" } as Env;
     const body = JSON.stringify([await systemHealth(e, NOON), await systemHealth(short, NOON)]);
     for (const v of [...Object.values(secrets), "secret-short-FFFF", "sGGG", healthy.ADMIN_PASSWORD_HASH]) expect(body).not.toContain(v);
+  });
+
+  it("keeps both outcomes when two jobs finish together", async () => {
+    const stored = async () => JSON.parse((await env.DB.prepare("SELECT value FROM settings WHERE key = 'job_runs'").first<string>("value")) ?? "{}") as Record<string, { ok: boolean; error?: string }>;
+    // Monday 07:00 UTC: the digest and the destination checks are separate crons.
+    await Promise.all([recordJob(env.DB, "digest", true), recordJob(env.DB, "links", false, "down"), recordJob(env.DB, "rollup", true)]);
+    expect(await stored()).toMatchObject({ digest: { ok: true }, links: { ok: false, error: "down" }, rollup: { ok: true } });
+    await Promise.all([forgetJob(env.DB, "links"), recordJob(env.DB, "alert", true)]);
+    expect(Object.keys(await stored()).sort()).toEqual(["alert", "digest", "rollup"]);
   });
 
   it("emails a new problem once, then the all-clear", async () => {

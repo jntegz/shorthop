@@ -2,7 +2,7 @@
 
 This guide takes you from nothing to a running Shorthop. Shorthop is built primarily for Cloudflare: it runs on one Worker and uses Workers KV, D1, Analytics Engine, Cloudflare Access and Cloudflare Email Service. `npm run setup` does most of the work; this manual explains each step, the Cloudflare dashboard parts the wizard can't do for you, and what to do when something goes wrong.
 
-Contents: [What you need](#what-you-need) · [Put your domain on Cloudflare](#zone) · [Free or Paid](#plan) · [The Deploy to Cloudflare button](#deploy-button) · [Run the setup](#run-the-setup) · [Domains](#domains) · [Cloudflare Access](#access) · [Password-only sign-in](#password-only) · [Admin password](#password) · [People and roles](#people) · [API keys](#api-keys) · [Storage and analytics](#analytics) · [Email](#email) · [Secrets](#secrets) · [Deploy](#deploy) · [Troubleshooting](#troubleshooting) · [Updating](#updating) · [Moving from another shortener](#import) · [Uninstalling](#uninstalling)
+Contents: [What you need](#what-you-need) · [Put your domain on Cloudflare](#zone) · [Free or Paid](#plan) · [The Deploy to Cloudflare button](#deploy-button) · [Run the setup](#run-the-setup) · [Domains](#domains) · [Cloudflare Access](#access) · [Password-only sign-in](#password-only) · [Admin password](#password) · [People and roles](#people) · [API keys](#api-keys) · [Storage and analytics](#analytics) · [Email](#email) · [File links](#files) · [Secrets](#secrets) · [Deploy](#deploy) · [Troubleshooting](#troubleshooting) · [Updating](#updating) · [Moving from another shortener](#import) · [Uninstalling](#uninstalling)
 
 <a id="what-you-need"></a>
 ## What you need
@@ -221,7 +221,7 @@ During the setup, each hostname is checked:
 
 **Adding a domain later:** run `npm run setup -- domains`, add it to the list, and deploy. The admin's Settings → Short domains has a live check that shows whether the nameservers, DNS and certificate are ready.
 
-**Removing a domain:** in Settings → Short domains, choose **Remove** next to it and type the domain name to confirm. This permanently deletes the domain's links (from KV and D1), its click stats and its missed paths; export your links first (Links → Export CSV) if you might want them back. Clicks already in Analytics Engine are hidden, so a later rollup can't bring them back. Then run `npm run setup -- domains`, take the domain off the list, and deploy: until then it still reaches the Worker and answers with the not-found page. To retire the primary domain, put another one first in the list.
+**Removing a domain:** in Settings → Short domains, choose **Remove** next to it and type the domain name to confirm. This permanently deletes the domain's links (from KV and D1) with their history, its click stats and its missed paths; export your links first (Links → Export CSV) if you might want them back. Clicks already in Analytics Engine are hidden, so a later rollup can't bring them back. Then run `npm run setup -- domains`, take the domain off the list, and deploy: until then it still reaches the Worker and answers with the not-found page. To retire the primary domain, put another one first in the list.
 
 **Demo data:** `npm run seed:dev` marks the sample links it creates in your local database. Settings → Short domains shows them with a **Remove demo data** button, and they're removed automatically once `SHORT_DOMAINS` holds a real domain besides the seeded one.
 
@@ -502,7 +502,7 @@ https://go.example.com/_pay/<provider>/<connection>
 
 The exact URL is shown when you add the connection. Every webhook is verified with the provider's signing secret (PayPal's through its API) before anything is saved, and webhook calls are rate-limited per network (`PUBLIC_LIMITER`).
 
-Gumroad doesn't sign its pings, so its address carries a random token instead. Add a Gumroad **access token** with the `view_sales` scope too: each sale is then read back from Gumroad and stored as Gumroad reports it. Without one, Gumroad payments are labelled unverified in the Payments list and in System status, and so is an event Gumroad didn't confirm when it arrived, until a later delivery or an import does. With a token, an unverified refund or dispute of a confirmed sale counts as 0 until then, and an unconfirmed cancellation leaves the subscription as it was. Gumroad's Ping setting sends only sales: refunds, disputes and cancellations need the resource subscriptions shown in the site's setup guide. If the address gets out, **New address** in the connection's setup replaces its token.
+Gumroad doesn't sign its pings, so its address carries a random token instead. Add a Gumroad **access token** with the `view_sales` scope too: each sale is then read back from Gumroad and stored as Gumroad reports it. Without one, Gumroad payments are labelled unverified in the Payments list and in System status, and so is an event Gumroad didn't confirm when it arrived, until a later delivery or an import does. With a token, an unverified sale counts as 0 until then, and so does an unverified refund or dispute of a confirmed one; an unconfirmed cancellation leaves the subscription as it was. Gumroad's Ping setting sends only sales: refunds, disputes and cancellations need the resource subscriptions shown in the site's setup guide. If the address gets out, **New address** in the connection's setup replaces its token.
 
 **Connection secrets** (webhook signing secrets and API keys) can be kept two ways, chosen per field:
 
@@ -591,6 +591,45 @@ Installed with the button? Run the **Update Shorthop** workflow ([updates](#upda
 
 **Knowing when there's a new version.** Dashboard → System status shows the version you're running, and says when a newer release is out (it asks GitHub once a day, when the page is opened). To get an email for each release, open the repository on GitHub and choose **Watch → Custom → Releases**.
 
+<a id="files"></a>
+## File links (optional)
+
+A link can open an uploaded file instead of sending people to another address. The files are kept in an R2 bucket on your own account. This is off until you turn it on, because R2 has to be added to your Cloudflare account first, which no deploy can do for you. The admin shows the same steps in Settings → General → **Files**.
+
+**1. Turn on R2.** In the Cloudflare dashboard, open **Storage & databases → R2 → Overview** and complete the checkout. It's once per account, and may ask for a payment method. Each month 10 GB of storage, 1 million writes and 10 million reads are free, with no charge for traffic; Cloudflare bills what goes over ([pricing](https://developers.cloudflare.com/r2/pricing/)). Already have weekly backups? Then R2 is on.
+
+**2. Create a bucket** named `shorthop-files`, on the same page or in a terminal:
+
+```sh
+npx wrangler r2 bucket create shorthop-files
+```
+
+**3. Add it to `wrangler.jsonc`,** above the line that starts with `"durable_objects"`. If you use weekly backups, add only the `FILES` entry to the list that has `BACKUPS`:
+
+```jsonc
+"r2_buckets": [
+  { "binding": "BACKUPS", "bucket_name": "shorthop-backups" },
+  { "binding": "FILES", "bucket_name": "shorthop-files" }
+],
+```
+
+In a Deploy-button copy, add this at the end of `wrangler.toml` instead:
+
+```toml
+[[r2_buckets]]
+binding = "FILES"
+bucket_name = "shorthop-files"
+```
+
+**4. Deploy** with `npm run deploy`, or by committing the change in a Deploy-button copy. The link form then offers **File** as a link type. If the deploy fails with a message about R2, check that steps 1 and 2 are done in the same Cloudflare account.
+
+Keep the bucket private: visitors get files through the short link, so a public address or a custom domain on the bucket would go around passwords, visit limits and statistics.
+
+- **Size:** up to 95 MB a file, because Cloudflare takes request bodies of up to 100 MB on its Free and Pro plans.
+- **The limit for all files together** is 8 GB until you change it in Settings → General → **Files**. Uploads past it are refused. Cloudflare doesn't offer a hard cap on R2 itself.
+- **Replaced files** stay as long as the link's history can bring them back, and a deleted link's file as long as the link can be restored (90 days, unless you change it in Settings → Links → **Link history**). **Free up** in the same place deletes every file no link uses now. A file uploaded but never saved with a link goes after a day.
+- **Backups and exports** hold which link opens which file, not the files. Copy the bucket with an S3 client such as rclone if you want a second copy, and to move to another account. Without the bucket, or a file in it, the link sends visitors to its fallback address, and System status says when the bucket is missing.
+
 <a id="backup"></a>
 ## Backups
 
@@ -607,7 +646,7 @@ then uncomment the `r2_buckets` entry in `wrangler.jsonc` (a Deploy-button copy:
 <a id="restore"></a>
 ### Restore a backup
 
-- **Links and their settings:** import `links.json` from the ZIP (Import links → a file). Slugs that already exist are skipped unless you choose Overwrite. It brings back bio pages, "no longer working" marks and replacements, where a turned-off link sends visitors, and destination-check settings. Three things differ from the link you backed up:
+- **Links and their settings:** import `links.json` from the ZIP (Import links → a file). Slugs that already exist are skipped unless you choose Overwrite. It brings back bio pages, files that are still in this workspace's bucket, "no longer working" marks and replacements, where a turned-off link sends visitors, and destination-check settings. Three things differ from the link you backed up:
   - A link that had a password comes back **turned off**, because passwords are never in a backup. Set a new one, then turn it on.
   - A destination still on `http://` (from an import before 2.0.3) is refused, and that row is listed with the reason, unless the link already exists with that same destination. Change the file to `https://`, or use the full restore, which keeps it.
   - Click counts come back as "clicks before import".
@@ -626,7 +665,7 @@ then uncomment the `r2_buckets` entry in `wrangler.jsonc` (a Deploy-button copy:
   | | After a full restore |
   |---|---|
   | People | Listed, without passwords: send each a new invite. Everyone is signed out. |
-  | Links with a password | Turned off until you set a new one |
+  | Links with a password, deleted ones too | Turned off and locked until you set a new one |
   | API keys | Listed as expired: create new ones |
   | Webhooks | Turned off: make a new secret, give it to the receiver, turn it on |
   | Shared statistics pages | Revoked: share again |
@@ -635,7 +674,7 @@ then uncomment the `r2_buckets` entry in `wrangler.jsonc` (a Deploy-button copy:
   | Customer emails and ids, identified visitors, from the same backups | Not in them, so they don't come back. Use a ZIP with people's details if you need them |
   | Login lockouts, webhook delivery logs, raw payment events | Never backed up |
 
-  A backup from before 2.0.3 doesn't record which links had a password. The script refuses it unless you add `--accept-lost-passwords`; those links are then open until you protect them again, so do that before anyone can reach the Worker.
+  A backup from before 2.0.3 doesn't record which links had a password. The script refuses it unless you add `--accept-lost-passwords`; those links are then open until you protect them again, so do that before anyone can reach the Worker. One from 2.0.3 or 2.0.4 records it for links, but not for deleted ones: set a password again on any you bring back from Recently deleted.
 - **People you erased:** a backup, and D1 going back in time, bring back whatever was there then. After any restore, open each website's Settings & setup → Privacy and press **Re-apply erasures** (or call `POST /api/sites/<id>/privacy/reapply` with the returned `cursor` until `done`). It reads the erasure ledger, including a copy kept in KV that a D1 restore doesn't touch, and erases those people again, leaving anything first stored after their erasure. This works for 400 days after each erasure, and only with the same `SESSION_SECRET` or `ENCRYPTION_KEY` as when the erasure was made: restore those first, and it tells you if entries can't be read. A Deploy to Cloudflare copy without its own `SESSION_SECRET` keeps a generated one in D1, which backups leave out: before moving to a new database, read `generated_session_secret` from the `settings` table of the old one and set it as `SESSION_SECRET`. Restored visits with no visitor can't be matched to anyone, so they stay, without a person attached. Older archives keep what they hold until you delete them, so delete ZIPs you no longer need.
 - **Secrets aren't in backups:** set `ADMIN_PASSWORD_HASH`, `SESSION_SECRET`, `ENCRYPTION_KEY` and the mail and payment secrets again (keep your existing values where you can, or stored secrets and the erasure ledger can't be read), create new API keys, re-enter webhook secrets, and send people new invites so they choose new passwords.
 

@@ -10,6 +10,7 @@ import { buildTemplate, MAX_PRESETS, parseTemplate, partsProblem, PRESET_NAME_MA
 import { api, call, keys } from "../../api";
 import { num } from "../../lib/format";
 import { SETTINGS_HELP } from "../../lib/help";
+import { useDomains } from "../../lib/links";
 import { copy } from "../../lib/utils";
 import { Button, Dialog, Empty, ErrorState, IconButton, Input, SkeletonText, TextButton } from "../ui";
 import { SettingsSection } from "./common";
@@ -44,8 +45,9 @@ export function TemplateChips({ template }: { template: string }) {
  * destination already has are noted: its own value wins.
  */
 export function UtmPreview({ target, template, slug }: { target: string; template: string; slug: string }) {
+  const { primary } = useDomains();
   if (!target || !template) return null;
-  const { url, kept } = previewUtm(target, template, { slug: slug || "your-slug", source: "linkedin", variant: "A" });
+  const { url, kept } = previewUtm(target, template, { slug: slug || "your-slug", source: "linkedin", domain: primary, variant: "A" });
   const base = target.split("#")[0]!;
   const cut = url.length > target.length && url.startsWith(base) ? base.length : -1;
   return (

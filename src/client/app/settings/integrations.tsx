@@ -26,7 +26,7 @@ const ENDPOINTS: { group: string; rows: [method: string, path: string, what: str
       ["POST", "/links", "Create a link (url, slug, title, tags, routing, preview, password, maxClicks…); ?format=text returns just the short URL"],
       ["GET", "/links/{domain}/{slug}", "One link"],
       ["PATCH", "/links/{domain}/{slug}", "Change any of its settings"],
-      ["DELETE", "/links/{domain}/{slug}", "Delete (restorable for 90 days)"],
+      ["DELETE", "/links/{domain}/{slug}", "Delete (restorable for a while)"],
       ["GET", "/links/{domain}/{slug}/history", "Its saved versions"],
       ["POST", "/links/{domain}/{slug}/history/{id}/restore", "Restore a version"],
       ["GET", "/links/by-target?url=", "Links that already go to a destination"],

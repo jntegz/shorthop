@@ -11,6 +11,7 @@ export { CLICK_PARAM } from "../../shared/target";
 /** A visit can arrive this long after the click (a tab left open, a saved link). */
 export const CLICK_TOKEN_MAX_AGE_SEC = 7 * 86400;
 const SIG_BYTES = 8;
+const NONCE_BYTES = 6;
 
 let cached: { secret: string; key: Promise<CryptoKey> } | null = null;
 
@@ -42,7 +43,10 @@ export interface ClickToken {
 }
 
 export async function signClickToken(secret: string, t: ClickToken): Promise<string> {
-  const body = new TextEncoder().encode([t.domain, t.slug, t.source, String(t.at), ...(t.site ? [t.site] : [])].join("\n"));
+  // The random part makes every click's token its own. People who click the same link in the same
+  // second would share one otherwise, and clickTokenUsable would credit only the first few of them.
+  const nonce = toBase64Url(crypto.getRandomValues(new Uint8Array(NONCE_BYTES)));
+  const body = new TextEncoder().encode([t.domain, t.slug, t.source, String(t.at), t.site ?? "", nonce].join("\n"));
   const sig = new Uint8Array(await crypto.subtle.sign("HMAC", await signingKey(secret), body)).slice(0, SIG_BYTES);
   return `${toBase64Url(body)}.${toBase64Url(sig)}`;
 }

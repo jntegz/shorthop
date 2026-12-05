@@ -30,7 +30,7 @@ import {
   type NetworkFlags,
   type TrackedClickDTO,
 } from "../shared/tracking";
-import { DATACENTER_ASNS, detectBot, detectBrowser, detectDevice, detectOs, referrerHostOf, resolveSource } from "./analytics";
+import { DATACENTER_ASNS, detectBot, detectBrowser, detectDevice, detectOs, referrerHostOf, resolveSource, siteHostOf } from "./analytics";
 import { isRoutableSlug } from "../shared/slug";
 import { getSetting, isKvLink, KV_TIMEOUT_MS, kvKey, setSettingStmt, withTimeout, type KvLink } from "./db";
 import { domainsOf } from "./domains";
@@ -353,7 +353,7 @@ export async function buildTrackedRow(request: Request, env: Env, url: URL, inpu
     device_model: deviceModel(ua, h.get("Sec-CH-UA-Model")),
     languages: cap(h.get("Accept-Language"), 200),
     referrer: cap(h.get("Referer"), 1000),
-    source: resolveSource(input.sourceTag, input.qr, ua, referrerHost).source,
+    source: resolveSource(input.sourceTag, input.qr, ua, referrerHost, siteHostOf(env)).source,
     qr: input.qr ? 1 : 0,
     tor: cf.country === TOR_COUNTRY ? 1 : 0,
     // The public hosting list also names Akamai, through which iCloud Private Relay leaves: that one is a relay, not a datacenter.

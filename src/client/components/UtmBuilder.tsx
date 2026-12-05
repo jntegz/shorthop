@@ -7,12 +7,13 @@ import { Button, Input } from "./ui";
 
 /**
  * The final URL with the added parameters picked out. Parameters the
- * destination already has are noted: its own value wins.
+ * destination already has are noted: its own value wins. `domain`: the
+ * link's, for {domain}; the primary one when it isn't known yet.
  */
-export function UtmPreview({ target, template, slug }: { target: string; template: string; slug: string }) {
+export function UtmPreview({ target, template, slug, domain }: { target: string; template: string; slug: string; domain?: string }) {
   const { primary } = useDomains();
   if (!target || !template) return null;
-  const { url, kept } = previewUtm(target, template, { slug: slug || "your-slug", source: "linkedin", domain: primary, variant: "A" });
+  const { url, kept } = previewUtm(target, template, { slug: slug || "your-slug", source: "linkedin", domain: domain || primary, variant: "A" });
   const cut = url.length > target.length && url.startsWith(target.split("#")[0]!) ? target.split("#")[0]!.length : -1;
   return (
     <div className="space-y-1.5 rounded-lg bg-bg px-3 py-2.5">
@@ -48,6 +49,7 @@ export function UtmBuilder({
   onChange,
   target,
   slug,
+  domain,
 }: {
   id: string;
   value: string;
@@ -55,6 +57,7 @@ export function UtmBuilder({
   /** The destination, for the live preview. */
   target: string;
   slug: string;
+  domain?: string;
 }) {
   const [parts, setParts] = useState<UtmParts>(() => parseTemplate(value));
   const emitted = useRef(value);
@@ -174,7 +177,7 @@ export function UtmBuilder({
           {problem}
         </p>
       ) : null}
-      <UtmPreview target={target} template={template} slug={slug} />
+      <UtmPreview target={target} template={template} slug={slug} domain={domain} />
     </div>
   );
 }

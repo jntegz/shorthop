@@ -10,6 +10,7 @@ import { useId, useMemo, useState, type ChangeEvent, type DragEvent } from "reac
 import { Link } from "react-router";
 import { toast } from "sonner";
 import type { ImportRowInput } from "../../../shared/schemas";
+import { SLUG_MAX } from "../../../shared/slug";
 import { IMPORT_VENDORS, type ImportResult, type ImportRowResult, type ImportSource, type ImportVendor } from "../../../shared/types";
 import { api, call, keys } from "../../api";
 import { fullNum, num } from "../../lib/format";
@@ -151,7 +152,7 @@ function mapRows(rows: Raw[], m: Mapping): Mapped[] {
 /** What the server would refuse for the whole batch, caught per row here instead. */
 function rowProblem(r: Mapped): string | null {
   if (!r.slug) return "No slug";
-  if (r.slug.length > 128) return "Slug longer than 128 characters";
+  if (r.slug.length > SLUG_MAX) return `Slug longer than ${SLUG_MAX} characters`;
   if (r.slug.includes("/")) return "Slashes aren't supported in slugs";
   if (!r.target) return "No destination";
   if (r.target.length > 4096) return "Destination longer than 4,096 characters";

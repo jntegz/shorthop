@@ -1,6 +1,7 @@
 import { Hono, type Context } from "hono";
 import { linkKey } from "../../shared/domains";
 import { sameSnapshot, snapshotOf, type HistoryAction, type Snapshot } from "../../shared/history";
+import { parseFile } from "../../shared/files";
 import { parsePreview, validatePreview, type LinkPreview } from "../../shared/preview";
 import { validateQrStyle } from "../../shared/qr";
 import { capCount, capReset } from "../click-cap";
@@ -9,19 +10,20 @@ import { parseRouting, splitChanged, validateRouting, type RouteRule, type Routi
 import { pullLinks, VendorError } from "../import/vendors";
 import { destinationsOf, safetyOf, safetyOfEach, UNSAFE_FLAGGED, UNSAFE_NONE, UNSAFE_TRUSTED } from "../safety";
 import { bioButtonUrls, parseBio, validateBio, type BioPage } from "../../shared/bio";
-import { bulkSchema, byTargetQuerySchema, pullSchema, createLinkSchema, exportQuerySchema, importSchema, linkParamSchema, normalizeTags, restoreVersionQuerySchema, tagParamSchema, tagRenameSchema, versionParamSchema, listQuerySchema, resyncQuerySchema, updateLinkSchema } from "../../shared/schemas";
+import { deletedQuerySchema, bulkSchema, byTargetQuerySchema, pullSchema, createLinkSchema, exportQuerySchema, importSchema, linkParamSchema, normalizeTags, restoreVersionQuerySchema, tagParamSchema, tagRenameSchema, versionParamSchema, listQuerySchema, resyncQuerySchema, updateLinkSchema } from "../../shared/schemas";
 import { isCheckProblem, isChecked, MONITOR_DEFAULT, MONITOR_NEVER, MONITOR_ON, type CheckStatus } from "../../shared/link-check";
 import { can, PERMISSION_INFO } from "../../shared/permissions";
 import { generateSlug, validateSlug } from "../../shared/slug";
 import { normalizeTarget, validateUtmTemplate } from "../../shared/target";
 import type { BulkResult, CapDTO, ImportResult, ImportRowResult, LinkDTO, LinkListItem } from "../../shared/types";
 import { fullTokenScope, TOKEN_SCOPE_ERROR } from "../auth";
-import { getDefaultUtm, getLink, kvKey, nowSec, OFF_HOME, publish, published, publishLatest, publishSaved, samePublished, splitKey, toDTO, type LinkRow } from "../db";
+import { dropFromKv, getDefaultUtm, getLink, hasTag, kvKey, nowSec, OFF_HOME, publish, published, publishLatest, publishSaved, samePublished, splitKey, toDTO, type LinkRow } from "../db";
 import { configuredDomains, domainsOf, isConfiguredDomain, NO_DOMAIN_ERROR, selfHosts, shortOrigin } from "../domains";
+import { claimUploads, linkFile, releaseStmts } from "../files";
 import { csv, validate, type AppEnv } from "../hono";
 import { planLimits } from "../plan";
 import { changedFields, emit, emitAll, linkPayload, type Event } from "../webhooks";
-import { deletedLinks, getVersion, listVersions, savedVersionStmt, SNAPSHOT_SQL, versionStmt } from "../history";
+import { deletedLink, deletedLinks, getVersion, listVersions, savedVersionStmt, SNAPSHOT_SQL, versionStmt } from "../history";
 import { clicksByLink } from "../stats-data";
 import { deleteLinkClicksStmts, trackingPolicy } from "../tracking";
 import { fetchNetworkListsOnce, resolveTracking } from "./tracking";
@@ -38,7 +40,7 @@ function dto(c: Context<AppEnv>, row: LinkRow): LinkDTO {
   const tracked = link.tracking && !can(c.get("actor"), "clicks.view") ? { ...link, tracking: { ...link.tracking, ackBy: null } } : link;
   // Clicks counted before an import are statistics too.
   const shown = seesStats(c) ? tracked : { ...tracked, importedClicks: null };
-  return link.protected && !seesProtected(c) ? { ...shown, target: "", notes: "", utmTemplate: null, routing: null, bio: null } : shown;
+  return link.protected && !seesProtected(c) ? { ...shown, target: "", notes: "", utmTemplate: null, routing: null, bio: null, file: null } : shown;
 }
 
 const seesStats = (c: Context<AppEnv>) => can(c.get("actor"), "stats.view");
@@ -51,7 +53,7 @@ const seesProtected = (c: Context<AppEnv>) => can(c.get("actor"), "links.edit");
  * needs what that report shows. An expired report counts too: extending it brings
  * back every link with its tag. Only a revoked one, which can't return, doesn't.
  */
-async function reportTagProblems(c: Context<AppEnv>, tags: string[]): Promise<Map<string, string>> {
+export async function reportTagProblems(c: Context<AppEnv>, tags: string[]): Promise<Map<string, string>> {
   const problems = new Map<string, string>();
   const actor = c.get("actor");
   const stats = can(actor, "stats.view");
@@ -71,6 +73,14 @@ async function reportTagProblems(c: Context<AppEnv>, tags: string[]): Promise<Ma
   return problems;
 }
 
+/** Every tag in use, with how many links have it, most used first. */
+export async function tagCounts(db: D1Database): Promise<{ tag: string; count: number }[]> {
+  const { results } = await db.prepare("SELECT tags FROM links WHERE tags != ''").all<{ tags: string }>();
+  const counts = new Map<string, number>();
+  for (const r of results) for (const t of r.tags.split(",")) if (t) counts.set(t, (counts.get(t) ?? 0) + 1);
+  return [...counts.entries()].map(([tag, count]) => ({ tag, count })).sort((a, b) => b.count - a.count);
+}
+
 /** Why the tags this request adds can't be added (one feeds a report the person may not extend); null when they can. */
 async function refusedTags(c: Context<AppEnv>, added: string[]): Promise<string | null> {
   const [problem] = (await reportTagProblems(c, added)).values();
@@ -88,15 +98,15 @@ const notConfigured = (domain: string) => `domain: "${domain}" is not one of you
 function insertStmt(db: D1Database, r: LinkRow): D1PreparedStatement {
   return db
     .prepare(
-      `INSERT INTO links (domain, slug, target, active, expires_at, utm, utm_template, pass_query, title, tags, notes, source, imported_clicks, broken, replacement, off_redirect, monitor, routing, preview, qr, password_hash, max_clicks, unsafe, unsafe_at, bio, tracking, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO links (domain, slug, target, active, expires_at, utm, utm_template, pass_query, title, tags, notes, source, imported_clicks, broken, replacement, off_redirect, monitor, routing, preview, qr, password_hash, max_clicks, unsafe, unsafe_at, bio, file, tracking, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     // tracking: only a new link created with it on sets it; a restored link starts without (snapshots never carry it).
-    .bind(r.domain, r.slug, r.target, r.active, r.expires_at, r.utm, r.utm_template, r.pass_query, r.title, r.tags, r.notes, r.source, r.imported_clicks, r.broken, r.replacement, r.off_redirect, r.monitor, r.routing, r.preview, r.qr, r.password_hash, r.max_clicks, r.unsafe ?? 0, r.unsafe_at ?? null, r.bio ?? null, r.tracking ?? null, r.created_at, r.updated_at);
+    .bind(r.domain, r.slug, r.target, r.active, r.expires_at, r.utm, r.utm_template, r.pass_query, r.title, r.tags, r.notes, r.source, r.imported_clicks, r.broken, r.replacement, r.off_redirect, r.monitor, r.routing, r.preview, r.qr, r.password_hash, r.max_clicks, r.unsafe ?? 0, r.unsafe_at ?? null, r.bio ?? null, r.file ?? null, r.tracking ?? null, r.created_at, r.updated_at);
 }
 
 /** What an edit can change on a link, column by column. */
-const EDITED_COLUMNS = ["target", "active", "expires_at", "utm", "utm_template", "pass_query", "title", "tags", "notes", "broken", "replacement", "off_redirect", "monitor", "routing", "preview", "qr", "password_hash", "max_clicks", "bio"] as const satisfies readonly (keyof LinkRow)[];
+const EDITED_COLUMNS = ["target", "active", "expires_at", "utm", "utm_template", "pass_query", "title", "tags", "notes", "broken", "replacement", "off_redirect", "monitor", "routing", "preview", "qr", "password_hash", "max_clicks", "bio", "file"] as const satisfies readonly (keyof LinkRow)[];
 
 const newRev = () => crypto.randomUUID().slice(0, 13);
 
@@ -141,6 +151,7 @@ async function saveEdit(c: Context<AppEnv>, before: LinkRow, next: LinkRow, reco
   const [updated] = await c.env.DB.batch<LinkRow>([
     updateStmt(c.env.DB, before, next, rev, opts.expected),
     ...(record ? [savedVersionStmt(c.env.DB, next, rev, record.action, c.get("identity"), { at: next.updated_at, restoredFrom: record.restoredFrom })] : []),
+    ...((before.file ?? null) !== (next.file ?? null) ? releaseStmts(c.env.DB, [before.file]) : []),
   ]);
   const saved = updated?.results[0];
   if (!saved) {
@@ -225,6 +236,7 @@ function withSnapshot(row: LinkRow, s: Snapshot, now = nowSec()): LinkRow {
     password_hash: s.password_hash ?? null,
     max_clicks: s.max_clicks ?? null,
     bio: s.bio ?? null,
+    file: s.file ?? null,
     updated_at: now,
   };
 }
@@ -276,6 +288,30 @@ async function bioFor(c: Context<AppEnv>, input: BioPage | null | undefined, pre
 }
 
 /**
+ * Whose uploads this person may put on a link: anyone's with links.edit (they can open every link anyway), otherwise
+ * only their own. A file's key is in link and history responses and in the file's ETag, so knowing it must not be enough.
+ */
+const usableUploads = (c: Context<AppEnv>) => (can(c.get("actor"), "links.edit") ? null : c.get("identity"));
+
+/** The file JSON to store: unchanged when not sent, null to turn it off, otherwise an upload this person may use. */
+async function fileFor(c: Context<AppEnv>, input: { key: string; name?: string; download?: boolean } | null | undefined, prev: string | null): Promise<{ ok: true; json: string | null } | { ok: false; error: string }> {
+  if (input === undefined) return { ok: true, json: prev };
+  if (input === null) return { ok: true, json: null };
+  // A saved file may be renamed while the bucket is missing; nothing new can be served without one.
+  if (!c.env.FILES && parseFile(prev)?.key !== input.key) return { ok: false, error: "file: File links aren't set up: bind an R2 bucket as FILES (docs/SETUP.md#files)." };
+  const upload = (await claimUploads(c.env.DB, [input.key], usableUploads(c))).get(input.key);
+  return upload ? { ok: true, json: JSON.stringify(linkFile(upload, input)) } : { ok: false, error: "file: That upload doesn't exist (any more). Upload the file again." };
+}
+
+const BIO_AND_FILE = "file: A link shows a bio page or serves a file, not both.";
+
+/** Whether the file an older version served has been deleted since (Settings → General → Files). */
+async function fileGone(db: D1Database, row: Pick<LinkRow, "file">): Promise<boolean> {
+  const file = parseFile(row.file);
+  return file !== null && !(await claimUploads(db, [file.key], null)).has(file.key);
+}
+
+/**
  * Looks a link's destinations up at the security DNS (the target and every
  * enabled routing variant) and sets its flag. A lookup that failed, or a host
  * past the request's lookups, is no answer: unsafe_at stays empty and the
@@ -291,9 +327,6 @@ async function checkSafety(env: Env, row: Pick<LinkRow, "target" | "routing" | "
 const ACTIVE_SHARE = "revoked_at IS NULL AND (expires_at IS NULL OR expires_at > unixepoch())";
 
 /** The links list's filters as SQL (shared by the list and its export). */
-/** Escapes LIKE wildcards for a pattern used with ESCAPE '\'. */
-const likeEscape = (s: string) => s.replace(/[\\%_]/g, (m) => `\\${m}`);
-
 function listFilter(f: { domain?: string; q?: string; tag?: string; status: string }, scope: Parameters<typeof checkedSql>[0], hideProtected: boolean): { where: string[]; params: (string | number)[] } {
   const where: string[] = [];
   const params: (string | number)[] = [];
@@ -302,15 +335,18 @@ function listFilter(f: { domain?: string; q?: string; tag?: string; status: stri
     where.push(`domain = ?${params.length}`);
   }
   if (f.q) {
-    params.push(`%${likeEscape(f.q)}%`);
+    // Not LIKE: D1 refuses patterns over 50 bytes, and file names are often longer.
+    params.push(f.q);
+    const has = (column: string) => `instr(lower(COALESCE(${column}, '')), lower(?${n})) > 0`;
     const n = params.length;
     // Searching a hidden destination or note would reveal it, a guess at a time.
-    const hidden = `(target LIKE ?${n} ESCAPE '\\' OR notes LIKE ?${n} ESCAPE '\\')`;
-    where.push(`(slug LIKE ?${n} ESCAPE '\\' OR title LIKE ?${n} ESCAPE '\\' OR ${hideProtected ? `(password_hash IS NULL AND ${hidden})` : hidden})`);
+    const fileName = "CASE WHEN json_valid(file) THEN json_extract(file, '$.name') END";
+    const hidden = `(${has("target")} OR ${has("notes")} OR ${has(fileName)})`;
+    where.push(`(${has("slug")} OR ${has("title")} OR ${hideProtected ? `(password_hash IS NULL AND ${hidden})` : hidden})`);
   }
   if (f.tag) {
-    params.push(`%,${likeEscape(f.tag)},%`);
-    where.push(`(',' || tags || ',') LIKE ?${params.length} ESCAPE '\\'`);
+    params.push(f.tag);
+    where.push(hasTag(`?${params.length}`));
   }
   const now = nowSec();
   if (f.status === "active") where.push(`active = 1 AND (expires_at IS NULL OR expires_at > ${now}) AND broken = 0`);
@@ -319,6 +355,7 @@ function listFilter(f: { domain?: string; q?: string; tag?: string; status: stri
   if (f.status === "expired") where.push(`expires_at IS NOT NULL AND expires_at <= ${now}`);
   if (f.status === "shared") where.push(`(domain, slug) IN (SELECT domain, slug FROM stat_shares WHERE ${ACTIVE_SHARE})`);
   if (f.status === "bio") where.push("bio IS NOT NULL");
+  if (f.status === "file") where.push("file IS NOT NULL");
   if (f.status === "failing") {
     where.push(`active = 1 AND (expires_at IS NULL OR expires_at > ${now}) AND broken = 0 AND ${checkedSql(scope)}`);
     where.push(
@@ -330,8 +367,7 @@ function listFilter(f: { domain?: string; q?: string; tag?: string; status: stri
 
 /** Renames (to) or removes (to = null) a tag across links: D1 only, since tags aren't published. */
 async function retag(c: Context<AppEnv>, from: string, to: string | null): Promise<{ changed: number }> {
-  const pattern = `%,${from.replace(/[\\%_]/g, (m) => `\\${m}`)},%`;
-  const { results } = await c.env.DB.prepare("SELECT * FROM links WHERE (',' || tags || ',') LIKE ? ESCAPE '\\'").bind(pattern).all<LinkRow>();
+  const { results } = await c.env.DB.prepare(`SELECT * FROM links WHERE ${hasTag("?1")}`).bind(from).all<LinkRow>();
   if (!results.length) return { changed: 0 };
   const now = nowSec();
   const identity = c.get("identity");
@@ -349,6 +385,39 @@ const PUBLISH_FAILED = "Saved, but publishing to KV failed. Save it again in a m
 /** Rows GET /links returns at most. */
 const LIST_LIMIT = 5000;
 
+/** What deletes a link from D1, with everything that ends with it. The second statement returns the row as it was. */
+function deleteStmts(db: D1Database, domain: string, slug: string, actor: string, at: number): D1PreparedStatement[] {
+  return [
+    // The delete's version keeps the link as D1 holds it, so it can be restored.
+    db
+      .prepare(
+        `INSERT INTO link_versions (domain, slug, at, action, actor, snapshot)
+         SELECT domain, slug, ?1, 'delete', ?2, ${SNAPSHOT_SQL} FROM links WHERE domain = ?3 AND slug = ?4`,
+      )
+      .bind(at, actor, domain, slug),
+    db.prepare("DELETE FROM links WHERE domain = ? AND slug = ? RETURNING *").bind(domain, slug),
+    // Its shared statistics pages end for good, even if the link is restored.
+    db.prepare("UPDATE stat_shares SET revoked_at = ? WHERE domain = ? AND slug = ? AND revoked_at IS NULL").bind(at, domain, slug),
+    // Its click log (Advanced tracking) goes with it: a restored link starts without one.
+    ...deleteLinkClicksStmts(db, domain, slug),
+  ];
+}
+
+/** A link changed this recently may still be being published by the request that changed it. */
+const MAY_PUBLISH_SEC = 60;
+
+/**
+ * A second pass over KV after deleting links, for an edit that published between the first
+ * one and the row's removal (an edit's own check covers later ones: publishLatest). Only for
+ * links changed just before: for any other there is no such edit. In the background, since
+ * the links are deleted whatever comes of it.
+ */
+function sweepDeleted(c: Context<AppEnv>, deleted: LinkRow[]): void {
+  const since = nowSec() - MAY_PUBLISH_SEC;
+  const recent = deleted.filter((r) => r.updated_at >= since).sort((a, b) => b.updated_at - a.updated_at);
+  for (const r of recent.slice(0, planLimits(c.env).bulkSweep)) c.executionCtx.waitUntil(dropFromKv(c.env, r.domain, r.slug));
+}
+
 export const linksApi = new Hono<AppEnv>()
   .get("/links", validate("query", listQuerySchema), async (c) => {
     const { domain, q, tag, status, sort, period } = c.req.valid("query");
@@ -360,6 +429,7 @@ export const linksApi = new Hono<AppEnv>()
       ? Promise.all([clicksByLink(c.env, "all"), period === "all" ? null : clicksByLink(c.env, period)])
       : Promise.resolve<[Map<string, number>, Map<string, number> | null]>([new Map(), null]);
     let order = sort === "slug" ? "slug COLLATE NOCASE ASC, domain" : sort === "updated" ? "updated_at DESC" : "created_at DESC";
+    let ranking = "";
     let join = "";
     if (sort === "clicks") {
       // Rank in SQL too, so the cap keeps the most clicked links rather than the newest.
@@ -372,10 +442,12 @@ export const linksApi = new Hono<AppEnv>()
         .sort((a, b) => b.p - a.p || b.t - a.t)
         .slice(0, LIST_LIMIT);
       params.push(JSON.stringify(ranked.map((r) => r.key)));
-      join = ` LEFT JOIN json_each(?${params.length}) r ON r.value = links.domain || '/' || links.slug`;
-      order = "r.key IS NULL, r.key, created_at DESC";
+      // Materialized, so SQLite looks each link up in an index. Joined directly, it reads the whole list again for every link.
+      ranking = `WITH ranked AS MATERIALIZED (SELECT key AS place, value AS link FROM json_each(?${params.length})) `;
+      join = " LEFT JOIN ranked r ON r.link = links.domain || '/' || links.slug";
+      order = "r.place IS NULL, r.place, created_at DESC";
     }
-    const sql = `SELECT links.* FROM links${join} ${where.length ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY ${order} LIMIT ${LIST_LIMIT}`;
+    const sql = `${ranking}SELECT links.* FROM links${join} ${where.length ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY ${order} LIMIT ${LIST_LIMIT}`;
     const [{ results }, [totals, inPeriod], checks, shared] = await Promise.all([
       c.env.DB.prepare(sql)
         .bind(...params)
@@ -398,7 +470,7 @@ export const linksApi = new Hono<AppEnv>()
       const key = linkKey(r.domain, r.slug);
       // The worst state across the target, every routed destination and the bio page's own buttons.
       const urls = [r.target, ...(parseRouting(r.routing)?.rules.filter((x) => x.enabled).flatMap((x) => x.variants.map((v) => v.url)) ?? []), ...bioButtonUrls(parseBio(r.bio))];
-      const ch = isChecked(r.monitor, scope) ? worstCheck(urls.map((u) => checkOf.get(u))) : undefined;
+      const ch = !r.file && isChecked(r.monitor, scope) ? worstCheck(urls.map((u) => checkOf.get(u))) : undefined;
       return {
         ...dto(c, r),
         clicksPeriod: clicks.get(key) ?? 0,
@@ -415,8 +487,8 @@ export const linksApi = new Hono<AppEnv>()
   .get("/links/by-target", validate("query", byTargetQuerySchema), async (c) => {
     const target = normalizeTarget(c.req.valid("query").url, { allowHttp: true, selfHosts: selfHosts(c.env, c.req.raw) });
     if (!target.ok) return c.json({ links: [] });
-    // A protected link would confirm where it goes.
-    const { results } = await c.env.DB.prepare(`SELECT * FROM links WHERE target = ?${seesProtected(c) ? "" : " AND password_hash IS NULL"} ORDER BY created_at LIMIT 10`).bind(target.url).all<LinkRow>();
+    // A protected link would confirm where it goes. A file link doesn't go to its target, which is only its fallback.
+    const { results } = await c.env.DB.prepare(`SELECT * FROM links WHERE target = ? AND file IS NULL${seesProtected(c) ? "" : " AND password_hash IS NULL"} ORDER BY created_at LIMIT 10`).bind(target.url).all<LinkRow>();
     return c.json({ links: results.map((r) => dto(c, r)) });
   })
 
@@ -475,16 +547,11 @@ export const linksApi = new Hono<AppEnv>()
       );
       const gone = removed.filter((r): r is LinkRow => r !== null);
       if (gone.length) {
-        await c.env.DB.batch(
-          gone.flatMap((r) => [
-            c.env.DB.prepare("DELETE FROM links WHERE domain = ? AND slug = ?").bind(r.domain, r.slug),
-            versionStmt(c.env.DB, r, "delete", identity),
-            c.env.DB.prepare("UPDATE stat_shares SET revoked_at = ? WHERE domain = ? AND slug = ? AND revoked_at IS NULL").bind(now, r.domain, r.slug),
-            // Its click log (Advanced tracking) goes with it: a restored link starts without one.
-            ...deleteLinkClicksStmts(c.env.DB, r.domain, r.slug),
-          ]),
-        );
-        await emitAll(c.env, gone.map((r) => ({ type: "link.deleted", data: { link: linkPayload(r) } })), { ctx: c.executionCtx });
+        const done = await c.env.DB.batch<LinkRow>([...gone.flatMap((r) => deleteStmts(c.env.DB, r.domain, r.slug, identity, now)), ...releaseStmts(c.env.DB, gone.map((r) => r.file))]);
+        // Only the rows this request removed (no other statement returns any): another may have deleted some meanwhile, and reports those.
+        const deleted = done.flatMap((r) => r.results);
+        sweepDeleted(c, deleted);
+        await emitAll(c.env, deleted.map((r) => ({ type: "link.deleted", data: { link: linkPayload(r) } })), { ctx: c.executionCtx });
       }
       result.changed = gone.length;
       return c.json(result);
@@ -531,6 +598,9 @@ export const linksApi = new Hono<AppEnv>()
             .all<LinkRow>();
           const sent = new Map(saved.map(({ row }) => [linkKey(row.domain, row.slug), row]));
           await Promise.all(latest.filter((row) => !samePublished(row, sent.get(linkKey(row.domain, row.slug))!)).map(publishRow));
+          // Deleted meanwhile: what was published above would keep redirecting, with no link left in the admin to remove.
+          for (const row of latest) sent.delete(linkKey(row.domain, row.slug));
+          for (const row of sent.values()) c.executionCtx.waitUntil(dropFromKv(c.env, row.domain, row.slug));
         }
       }
       const events: Event[] = saved.map(({ row, before, after }) => ({ type: "link.updated", data: { link: linkPayload(row), changes: changedFields(before, after) } }));
@@ -545,7 +615,8 @@ export const linksApi = new Hono<AppEnv>()
     const body = c.req.valid("json");
     const domain = body.domain || domainsOf(c.env).primary;
     if (!isConfiguredDomain(c.env, domain)) return c.json({ error: notConfigured(domain) }, 400);
-    const target = normalizeTarget(body.target ?? body.url ?? "", { selfHosts: selfHosts(c.env, c.req.raw) });
+    // A file link needs no destination: its fallback is the main site unless one is given.
+    const target = normalizeTarget(body.target || body.url || (body.file ? c.env.FALLBACK_URL : ""), { selfHosts: selfHosts(c.env, c.req.raw) });
     if (!target.ok) return c.json({ error: target.error }, 400);
     if (body.utmTemplate) {
       const err = validateUtmTemplate(body.utmTemplate);
@@ -558,6 +629,9 @@ export const linksApi = new Hono<AppEnv>()
     if (!preview.ok) return c.json({ error: preview.error }, 400);
     const bio = await bioFor(c, body.bio, null);
     if (!bio.ok) return c.json({ error: bio.error }, 400);
+    const file = await fileFor(c, body.file, null);
+    if (!file.ok) return c.json({ error: file.error }, 400);
+    if (bio.json && file.json) return c.json({ error: BIO_AND_FILE }, 400);
     const refusedTag = await refusedTags(c, body.tags ?? []);
     if (refusedTag) return c.json({ error: refusedTag, code: "forbidden" }, 403);
     // Advanced tracking switched on from the start: the same rules as PUT …/tracking, which also needs See click logs.
@@ -578,6 +652,7 @@ export const linksApi = new Hono<AppEnv>()
       unsafe: checked.unsafe,
       unsafe_at: checked.unsafe_at,
       bio: bio.json,
+      file: file.json,
       target: target.url,
       active: body.active === false ? 0 : 1,
       expires_at: body.expiresAt ?? null,
@@ -694,6 +769,10 @@ export const linksApi = new Hono<AppEnv>()
     const bio = await bioFor(c, body.bio, row.bio ?? null);
     if (!bio.ok) return c.json({ error: bio.error }, 400);
     next.bio = bio.json;
+    const file = await fileFor(c, body.file, row.file ?? null);
+    if (!file.ok) return c.json({ error: file.error }, 400);
+    next.file = file.json;
+    if (next.bio && next.file) return c.json({ error: BIO_AND_FILE }, 400);
     if (body.password !== undefined) next.password_hash = body.password === null ? null : await hashLinkPassword(c.env, body.password);
     if (body.maxClicks !== undefined) next.max_clicks = body.maxClicks;
     if (body.qr !== undefined) {
@@ -761,20 +840,11 @@ export const linksApi = new Hono<AppEnv>()
       console.error(JSON.stringify({ message: "kv delete failed", domain, slug, error: String(err) }));
       return c.json({ error: "Couldn't remove the link from KV, so it wasn't deleted. Try again in a minute.", link: dto(c, existing) }, 502);
     }
-    // The delete's version keeps the link as D1 holds it, so it can be restored.
-    const [, removed] = await c.env.DB.batch<LinkRow>([
-      c.env.DB.prepare(
-        `INSERT INTO link_versions (domain, slug, at, action, actor, snapshot)
-         SELECT domain, slug, ?1, 'delete', ?2, ${SNAPSHOT_SQL} FROM links WHERE domain = ?3 AND slug = ?4`,
-      ).bind(nowSec(), c.get("identity"), domain, slug),
-      c.env.DB.prepare("DELETE FROM links WHERE domain = ? AND slug = ? RETURNING *").bind(domain, slug),
-      // Its shared statistics pages end for good, even if the link is restored.
-      c.env.DB.prepare("UPDATE stat_shares SET revoked_at = ? WHERE domain = ? AND slug = ? AND revoked_at IS NULL").bind(nowSec(), domain, slug),
-      // Its click log (Advanced tracking) goes with it: a restored link starts without one.
-      ...deleteLinkClicksStmts(c.env.DB, domain, slug),
-    ]);
-    // Again, for an edit that published between the two steps above (its own check covers later ones).
-    await c.env.LINKS.delete(kvKey(domain, slug));
+    const [, removed] = await c.env.DB.batch<LinkRow>([...deleteStmts(c.env.DB, domain, slug, c.get("identity"), nowSec()), ...releaseStmts(c.env.DB, [existing.file])]);
+    // Again, for anything that published between the two steps above: an edit (its own check covers later ones), and
+    // republishers that leave updated_at as it was (/resync, the unsafe backlog, the tracking policy), so not sweepDeleted.
+    // In the background, and never throwing: the link is deleted whatever comes of it.
+    c.executionCtx.waitUntil(dropFromKv(c.env, domain, slug));
     // Only the request that removed the row reports it.
     const row = removed?.results[0];
     if (row) await emit(c.env, "link.deleted", { link: linkPayload(row) }, { ctx: c.executionCtx });
@@ -784,19 +854,23 @@ export const linksApi = new Hono<AppEnv>()
   .get("/links/:domain/:slug/history", validate("param", linkParamSchema), async (c) => {
     const { domain, slug } = c.req.valid("param");
     const versions = await listVersions(c.env.DB, domain, slug);
-    // Destinations and notes stay hidden in every version of a protected link, and of any version that had a password.
+    // Destinations, notes and files stay hidden in every version of a link that has, or had, a password: also once it is
+    // deleted or its slug is used again, when only the versions still know. Each life of the slug counts by itself; newest first, a delete begins an older one.
     const hide = !seesProtected(c);
-    const protectedNow = hide && Boolean((await getLink(c.env.DB, domain, slug))?.password_hash);
+    let life = 0;
+    const lives = versions.map((v) => (v.action === "delete" ? ++life : life));
+    const secretLives = new Set(hide ? versions.flatMap((v, i) => (v.snapshot.password_hash ? [lives[i]!] : [])) : []);
+    if (hide && (await getLink(c.env.DB, domain, slug))?.password_hash) secretLives.add(0);
     return c.json({
-      versions: versions.map((v) => {
-        const secret = hide && (protectedNow || Boolean(v.snapshot.password_hash));
+      versions: versions.map((v, i) => {
+        const secret = secretLives.has(lives[i]!);
         return {
           ...v,
           snapshot: {
             ...v.snapshot,
             // Each version remembers the clicks imported with the link: statistics, like the link's own.
             imported_clicks: seesStats(c) ? v.snapshot.imported_clicks : null,
-            ...(secret ? { target: "", notes: "", utm_template: null, routing: null, bio: null } : {}),
+            ...(secret ? { target: "", notes: "", utm_template: null, routing: null, bio: null, file: null } : {}),
           },
         };
       }),
@@ -818,6 +892,7 @@ export const linksApi = new Hono<AppEnv>()
     if (password === "keep") next.password_hash = row.password_hash;
     const invalid = restoreProblem(c, next);
     if (invalid) return c.json({ error: invalid }, 400);
+    if (next.file !== row.file && (await fileGone(c.env.DB, next))) return c.json({ error: "This version can't be restored: the file it served has been deleted to free up space." }, 400);
     if (sameSnapshot(snapshotOf(row), snapshotOf(next))) return c.json({ error: "The link already matches this version." }, 409);
     const refusedTag = await refusedTags(c, addedTags(row.tags, next.tags));
     if (refusedTag) return c.json({ error: refusedTag, code: "forbidden" }, 403);
@@ -850,12 +925,13 @@ export const linksApi = new Hono<AppEnv>()
     return c.json(cap);
   })
 
-  .get("/deleted", async (c) => c.json({ links: await deletedLinks(c.env.DB, undefined, { hideProtected: !seesProtected(c) }) }))
+  /** A page of deleted links that can still be brought back, newest first; `next` goes in as `before` for the rest. */
+  .get("/deleted", validate("query", deletedQuerySchema), async (c) => c.json(await deletedLinks(c.env.DB, { before: c.req.valid("query").before, hideProtected: !seesProtected(c) })))
 
   /** Brings a deleted link back with its slug, settings and stats. */
   .post("/deleted/:domain/:slug/restore", validate("param", linkParamSchema), async (c) => {
     const { domain, slug } = c.req.valid("param");
-    const gone = (await deletedLinks(c.env.DB)).find((d) => d.domain === domain && d.slug === slug);
+    const gone = await deletedLink(c.env.DB, domain, slug);
     if (!gone) {
       if (await getLink(c.env.DB, domain, slug)) return c.json({ error: `${linkKey(domain, slug)} is in use by another link now.` }, 409);
       return c.json({ error: "That deleted link can't be restored anymore." }, 404);
@@ -867,6 +943,12 @@ export const linksApi = new Hono<AppEnv>()
     const row = withSnapshot({ domain, slug, source: s.source, imported_clicks: s.imported_clicks, created_at: s.created_at } as LinkRow, s, now);
     const invalid = restoreProblem(c, row);
     if (invalid) return c.json({ error: invalid }, 400);
+    // The slug and its statistics still come back: turned off, since the fallback address isn't what people were promised.
+    const lostFile = await fileGone(c.env.DB, row);
+    if (lostFile) {
+      row.file = null;
+      row.active = 0;
+    }
     const refusedTag = await refusedTags(c, addedTags("", row.tags));
     if (refusedTag) return c.json({ error: refusedTag, code: "forbidden" }, 403);
     // Looked up as a new link would be: what was known when it was deleted may no longer hold.
@@ -879,16 +961,10 @@ export const linksApi = new Hono<AppEnv>()
     }
     await emit(c.env, "link.created", { link: linkPayload(row), restored: true }, { ctx: c.executionCtx });
     if (!(await published(c.env, row))) return c.json({ error: PUBLISH_FAILED, link: dto(c, row) }, 502);
-    return c.json({ link: dto(c, row) }, 201);
+    return c.json({ link: dto(c, row), lostFile }, 201);
   })
 
-  .get("/tags", async (c) => {
-    const { results } = await c.env.DB.prepare("SELECT tags FROM links WHERE tags != ''").all<{ tags: string }>();
-    const counts = new Map<string, number>();
-    for (const r of results) for (const t of r.tags.split(",")) if (t) counts.set(t, (counts.get(t) ?? 0) + 1);
-    const tags = [...counts.entries()].map(([tag, count]) => ({ tag, count })).sort((a, b) => b.count - a.count);
-    return c.json({ tags });
-  })
+  .get("/tags", async (c) => c.json({ tags: await tagCounts(c.env.DB) }))
 
   /** Renames a tag on every link that has it (or merges it into an existing one). */
   .post("/tags/rename", validate("json", tagRenameSchema), async (c) => {
@@ -923,6 +999,9 @@ export const linksApi = new Hono<AppEnv>()
       return c.json({ error: "Overwriting existing links needs the Edit links permission." }, 403);
     }
     const tagProblems = await reportTagProblems(c, rows.flatMap((r) => r.tags ?? []));
+    // Links that served a file: the export has its name, not its bytes. An import into the same workspace finds it again.
+    const fileOf = (r: (typeof rows)[number]) => (r.config?.file ? parseFile(JSON.stringify(r.config.file)) : null);
+    const here = await claimUploads(c.env.DB, rows.flatMap((r) => fileOf(r)?.key ?? []), usableUploads(c));
     const now = nowSec();
     const results: ImportRowResult[] = [];
     const valid: LinkRow[] = [];
@@ -933,15 +1012,17 @@ export const linksApi = new Hono<AppEnv>()
     const withConfig = new Set<string>();
     /** Rows carrying the settings exports hold since 2.0.3: an older file leaves those alone. */
     const withLinkState = new Set<string>();
+    /** Rows that say whether the link serves a file this workspace has; the others leave an existing link's file alone. */
+    const withFile = new Set<string>();
     const domainFor = (r: (typeof rows)[number]) => r.domain || fallbackDomain;
 
     const { results: existing } = await c.env.DB.prepare(
-      `SELECT json_extract(j.value, '$[0]') AS domain, json_extract(j.value, '$[1]') AS wanted, l.slug, l.target, l.routing, l.password_hash IS NOT NULL AS has_password
+      `SELECT json_extract(j.value, '$[0]') AS domain, json_extract(j.value, '$[1]') AS wanted, l.slug, l.target, l.routing, l.file, l.password_hash IS NOT NULL AS has_password
        FROM json_each(?1) j
        JOIN links l ON l.domain = json_extract(j.value, '$[0]') AND l.slug = json_extract(j.value, '$[1]') COLLATE NOCASE`,
     )
       .bind(JSON.stringify(rows.map((r) => [domainFor(r), r.slug])))
-      .all<{ domain: string; wanted: string; slug: string; target: string; routing: string | null; has_password: number }>();
+      .all<{ domain: string; wanted: string; slug: string; target: string; routing: string | null; file: string | null; has_password: number }>();
     /** The links an overwrite would replace, as they are now. */
     const before = new Map(existing.filter((e) => e.wanted === e.slug).map((e) => [linkKey(e.domain, e.slug), e]));
     const exact = new Set(before.keys());
@@ -998,6 +1079,7 @@ export const linksApi = new Hono<AppEnv>()
       let preview: string | null = null;
       let qrStyle: string | null = null;
       let bio: string | null = null;
+      let file: string | null = null;
       if (cfg) {
         const rt = routingFor(c, cfg.routing ?? undefined, null);
         if (!rt.ok) {
@@ -1037,6 +1119,23 @@ export const linksApi = new Hono<AppEnv>()
           }
           bio = JSON.stringify(checked.bio);
         }
+        const served = fileOf(r);
+        const upload = served && here.get(served.key);
+        if (upload) {
+          file = JSON.stringify(linkFile(upload, served));
+          withFile.add(key);
+        } else if (cfg.file) {
+          const kept = parseFile(before.get(key)?.file);
+          notes.push(
+            kept
+              ? `This link served a file in the export, which isn't in this workspace. The link keeps the file it has here, ${kept.name}.`
+              : "This link served a file, which isn't in the export. Visitors go to its fallback address until you edit the link and upload the file again.",
+          );
+        } else if (cfg.file === null) withFile.add(key);
+        if (bio && file) {
+          fail(BIO_AND_FILE);
+          continue;
+        }
         if (cfg.replacement && linkKey(cfg.replacement.domain, cfg.replacement.slug) === key) {
           fail("replacement: A link can't replace itself.");
           continue;
@@ -1073,6 +1172,7 @@ export const linksApi = new Hono<AppEnv>()
         off_redirect: off === "home" ? OFF_HOME : off ? linkKey(off.domain, off.slug) : null,
         monitor: cfg?.neverCheck ? MONITOR_NEVER : cfg?.monitor ? MONITOR_ON : MONITOR_DEFAULT,
         bio,
+        file,
         routing,
         preview,
         qr: qrStyle,
@@ -1090,8 +1190,8 @@ export const linksApi = new Hono<AppEnv>()
 
     if (!dryRun && valid.length > 0) {
       // Skip mode never overwrites, even a link created since the check above.
-      // Settings from a JSON export (?30 = 1) replace the existing link's; otherwise they're kept.
-      // The ones exports added in 2.0.3 only when the row has them (?32 = 1).
+      // Settings from a JSON export (?31 = 1) replace the existing link's; otherwise they're kept.
+      // The ones exports added in 2.0.3 only when the row has them (?33 = 1), and its file the same way (?34 = 1).
       // New links and new destinations are looked up at the security DNS now, each host once across the
       // batch, while the request has lookups left (the plan's inlineLookups). The rest, and lookups that
       // failed, keep unsafe_at NULL: the cron's backlog takes those first (src/worker/health.ts).
@@ -1106,11 +1206,11 @@ export const linksApi = new Hono<AppEnv>()
       let looked = 0;
       const safety = lookups.map((l) => (l.urls ? verdicts[looked++] : undefined));
       // A changed destination's old flag (or "trusted anyway") doesn't carry over. The answer looked up is used
-      // only while the link still has the routing it was looked up with (?31); otherwise the backlog decides.
-      const DESTINATIONS_CHANGED = "(links.target != excluded.target OR (?30 = 1 AND links.routing IS NOT excluded.routing))";
-      const LOOKED_UP = "(?30 = 1 OR links.routing IS ?31)";
-      const fromConfig = (col: string) => `${col} = CASE WHEN ?30 = 1 THEN excluded.${col} ELSE links.${col} END`;
-      const fromLinkState = (col: string) => `${col} = CASE WHEN ?32 = 1 THEN excluded.${col} ELSE links.${col} END`;
+      // only while the link still has the routing it was looked up with (?32); otherwise the backlog decides.
+      const DESTINATIONS_CHANGED = "(links.target != excluded.target OR (?31 = 1 AND links.routing IS NOT excluded.routing))";
+      const LOOKED_UP = "(?31 = 1 OR links.routing IS ?32)";
+      const fromConfig = (col: string) => `${col} = CASE WHEN ?31 = 1 THEN excluded.${col} ELSE links.${col} END`;
+      const fromLinkState = (col: string) => `${col} = CASE WHEN ?33 = 1 THEN excluded.${col} ELSE links.${col} END`;
       const onConflict =
         mode === "overwrite"
           ? `DO UPDATE SET target = excluded.target, title = COALESCE(excluded.title, links.title),
@@ -1120,14 +1220,16 @@ export const linksApi = new Hono<AppEnv>()
            unsafe_at = CASE WHEN NOT ${DESTINATIONS_CHANGED} THEN links.unsafe_at WHEN ${LOOKED_UP} THEN excluded.unsafe_at ELSE NULL END,
            unsafe_tried_at = CASE WHEN ${DESTINATIONS_CHANGED} THEN NULL ELSE links.unsafe_tried_at END,
            ${["active", "expires_at", "utm", "utm_template", "pass_query", "notes", "routing", "preview", "qr", "max_clicks"].map(fromConfig).join(", ")},
-           ${["bio", "broken", "replacement", "off_redirect", "monitor"].map(fromLinkState).join(", ")},
-           cap_since = CASE WHEN ?30 = 1 AND links.max_clicks IS NULL AND excluded.max_clicks IS NOT NULL THEN excluded.cap_since ELSE links.cap_since END,
+           ${["broken", "replacement", "off_redirect", "monitor"].map(fromLinkState).join(", ")},
+           bio = CASE WHEN ?33 = 1 THEN excluded.bio WHEN ?34 = 1 AND excluded.file IS NOT NULL THEN NULL ELSE links.bio END,
+           file = CASE WHEN ?34 = 1 THEN excluded.file WHEN ?33 = 1 AND excluded.bio IS NOT NULL THEN NULL ELSE links.file END,
+           cap_since = CASE WHEN ?31 = 1 AND links.max_clicks IS NULL AND excluded.max_clicks IS NOT NULL THEN excluded.cap_since ELSE links.cap_since END,
            rev = excluded.rev, updated_at = excluded.updated_at`
           : "DO NOTHING";
       const stmt = c.env.DB.prepare(
         `INSERT INTO links (domain, slug, target, active, expires_at, utm, utm_template, pass_query, title, tags, notes, source, imported_clicks, monitor,
-           routing, preview, qr, max_clicks, import_from, created_at, updated_at, unsafe, unsafe_at, rev, cap_since, bio, broken, replacement, off_redirect)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29)
+           routing, preview, qr, max_clicks, import_from, created_at, updated_at, unsafe, unsafe_at, rev, cap_since, bio, broken, replacement, off_redirect, file)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30)
          ON CONFLICT (domain, slug) ${onConflict}`,
       );
       const keysJson = JSON.stringify(valid.map((r) => [r.domain, r.slug]));
@@ -1163,8 +1265,11 @@ export const linksApi = new Hono<AppEnv>()
             r.broken,
             r.replacement,
             r.off_redirect,
-            // ?30 to ?32 only appear in the overwrite statement.
-            ...(mode === "overwrite" ? [withConfig.has(linkKey(r.domain, r.slug)) ? 1 : 0, lookups[i]?.routing ?? null, withLinkState.has(linkKey(r.domain, r.slug)) ? 1 : 0] : []),
+            r.file ?? null,
+            // ?31 to ?34 only appear in the overwrite statement.
+            ...(mode === "overwrite"
+              ? [withConfig.has(linkKey(r.domain, r.slug)) ? 1 : 0, lookups[i]?.routing ?? null, withLinkState.has(linkKey(r.domain, r.slug)) ? 1 : 0, withFile.has(linkKey(r.domain, r.slug)) ? 1 : 0]
+              : []),
           ),
         ),
         // A version per imported link, with what D1 now holds (an overwrite keeps the link's other settings).
@@ -1175,6 +1280,7 @@ export const linksApi = new Hono<AppEnv>()
            WHERE (domain, slug) IN (SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?3))
              AND source = 'import' AND updated_at = ?1`,
         ).bind(now, c.get("identity"), keysJson),
+        ...(mode === "overwrite" ? releaseStmts(c.env.DB, valid.map((r) => before.get(linkKey(r.domain, r.slug))?.file)) : []),
       ]);
       // Publish what D1 now holds (an overwrite keeps the link's other settings).
       const { results: saved } = await c.env.DB.prepare(
@@ -1276,7 +1382,7 @@ export const linksApi = new Hono<AppEnv>()
     };
     const secret = (r: LinkRow) => hide && Boolean(r.password_hash);
     const body = csv([
-      ["domain", "slug", "short_url", "target", "active", "expires_at", "utm", "utm_template", "pass_query", "title", "tags", "notes", "source", "imported_clicks", "created_at", "updated_at", "broken", "replacement", "monitor", "routing", "preview", "qr", "password_protected", "max_clicks", "off_redirect"],
+      ["domain", "slug", "short_url", "target", "active", "expires_at", "utm", "utm_template", "pass_query", "title", "tags", "notes", "source", "imported_clicks", "created_at", "updated_at", "broken", "replacement", "monitor", "routing", "preview", "qr", "password_protected", "max_clicks", "off_redirect", "file"],
       ...results.map((r) => [
         r.domain,
         r.slug,
@@ -1303,6 +1409,7 @@ export const linksApi = new Hono<AppEnv>()
         r.password_hash ? 1 : 0,
         r.max_clicks,
         r.off_redirect,
+        secret(r) ? null : (parseFile(r.file)?.name ?? null),
       ]),
     ]);
     return c.body(body, 200, {
@@ -1347,6 +1454,7 @@ export const linksApi = new Hono<AppEnv>()
           qr: r.qr ? (JSON.parse(r.qr) as Record<string, unknown>) : null,
           maxClicks: r.max_clicks,
           bio: parseBio(r.bio),
+          file: parseFile(r.file),
           broken: r.broken === 1,
           replacement: splitKey(r.replacement),
           offRedirect: r.off_redirect === OFF_HOME ? "home" : splitKey(r.off_redirect),

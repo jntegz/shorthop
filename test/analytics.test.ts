@@ -17,6 +17,7 @@ import {
   truncateUtf8,
   visitorHash,
 } from "../src/worker/analytics";
+import { CHECK_USER_AGENT } from "../src/worker/link-check";
 
 const IPHONE_SAFARI =
   "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1";
@@ -46,6 +47,8 @@ describe("bot detection", () => {
     expect(detectBot(req(), MAC_CHROME, 16509)).toBe("Datacenter");
     expect(detectBot(req(), MAC_CHROME, 9009)).toBe("Datacenter");
     expect(detectBot(req(), "shorthop-check/1", 0)).toBe("Monitor");
+    // Our own destination check, which looks like a browser otherwise: a link that leads to a short link isn't visited by it.
+    expect(detectBot(req(), CHECK_USER_AGENT, 0)).toBe("Monitor");
   });
 
   it("does not flag real browsers, CUBOT phones or iCloud Private Relay", () => {

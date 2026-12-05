@@ -3,8 +3,14 @@
 /** Slugs created in the admin or API: letters, digits, "-" and "_". */
 const NATIVE_SLUG_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 
-/** Slugs imported from another shortener may also contain "." and "~", and be longer (up to 96: Analytics Engine indexes hold 96 bytes). */
-export const IMPORT_SLUG_RE = /^[A-Za-z0-9][A-Za-z0-9._~-]{0,95}$/;
+/**
+ * The longest slug, for links imported from other shorteners; native ones stop at 64. Analytics Engine
+ * indexes hold 96 bytes. Everything that checks a slug's length reads this.
+ */
+export const SLUG_MAX = 96;
+
+/** Imported slugs may also contain "." and "~". */
+export const IMPORT_SLUG_RE = new RegExp(`^[A-Za-z0-9][A-Za-z0-9._~-]{0,${SLUG_MAX - 1}}$`);
 
 /** Paths the Worker owns. Compared case-insensitively. */
 const RESERVED_SLUGS: ReadonlySet<string> = new Set([
@@ -27,7 +33,7 @@ export function validateSlug(slug: string, mode: SlugMode): string | null {
   if (!re.test(slug)) {
     return mode === "native"
       ? "Use 1–64 letters, digits, '-' or '_', starting with a letter or digit."
-      : "Use 1–96 letters, digits, '.', '~', '-' or '_', starting with a letter or digit.";
+      : `Use 1–${SLUG_MAX} letters, digits, '.', '~', '-' or '_', starting with a letter or digit.`;
   }
   if (isReserved(slug)) return `"${slug}" is reserved.`;
   return null;

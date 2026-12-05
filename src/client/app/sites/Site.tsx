@@ -408,7 +408,7 @@ function Dashboard({ d, listed }: { d: Dash; listed: SiteListItem | undefined })
             ) : null}
             {d.revenue && o.unverified ? (
               <p className="ui-site-note">
-                {num(o.unverified)} {o.unverified === 1 ? "payment" : "payments"} in this period {o.unverified === 1 ? "is" : "are"} unverified: Gumroad didn’t confirm {o.unverified === 1 ? "it" : "them"}, because the connection has no access token or Gumroad couldn’t be asked at the time. Unverified refunds and disputes of confirmed sales don’t count in net revenue. Check the token in the site’s settings; importing past payments confirms {o.unverified === 1 ? "it" : "them"} too.
+                {num(o.unverified)} {o.unverified === 1 ? "payment" : "payments"} in this period {o.unverified === 1 ? "is" : "are"} unverified: Gumroad didn’t confirm {o.unverified === 1 ? "it" : "them"}, because the connection has no access token or Gumroad couldn’t be asked at the time. With an access token, unverified sales don’t count in revenue until they are confirmed, and neither do unverified refunds and disputes of confirmed sales. Check the token in the site’s settings; importing past payments confirms {o.unverified === 1 ? "it" : "them"} too.
               </p>
             ) : null}
           </Section>

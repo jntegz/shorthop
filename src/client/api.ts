@@ -1,3 +1,4 @@
+import type { LinkFile } from "../shared/files";
 import type { LinkDTO, Period } from "../shared/types";
 import { createApiClient } from "../worker/client";
 
@@ -12,7 +13,11 @@ export class ApiError extends Error {
 }
 
 async function adminFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
-  const res = await fetch(input, { ...init, credentials: "same-origin", redirect: "manual" });
+  return checkSession(await fetch(input, { ...init, credentials: "same-origin", redirect: "manual" }));
+}
+
+/** Sends someone whose session ended, or whose access changed, where they can do something about it. */
+async function checkSession(res: Response): Promise<Response> {
   // An expired Cloudflare Access session answers with a redirect to its login.
   if (res.type === "opaqueredirect") {
     window.location.reload();
@@ -72,6 +77,35 @@ export async function uploadPreviewImage(file: File): Promise<{ kind: "upload"; 
   return body.image;
 }
 
+/**
+ * Uploads a file for a link to serve. XMLHttpRequest, because fetch can't say
+ * how far an upload is, and 95 MB takes minutes on a slow line.
+ */
+export function uploadFile(file: File, onProgress: (fraction: number) => void, signal: AbortSignal): Promise<Omit<LinkFile, "download">> {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", `/_admin/api/files?${new URLSearchParams({ name: file.name })}`);
+    xhr.setRequestHeader("Content-Type", "application/octet-stream");
+    xhr.upload.onprogress = (e) => onProgress(e.lengthComputable ? e.loaded / e.total : 0);
+    xhr.onabort = () => reject(new DOMException("Upload cancelled", "AbortError"));
+    // An expired Cloudflare Access session redirects to its login, which looks like a lost connection from here: a small request finds out, and reloads the page if so.
+    xhr.onerror = () => void adminFetch("/_admin/api/me").then(
+      () => reject(new ApiError("The upload stopped. Check your connection and try again.", 0)),
+      (err) => reject(err instanceof ApiError ? err : new ApiError("The upload stopped. Check your connection and try again.", 0)),
+    );
+    xhr.onload = () => {
+      const res = new Response(xhr.responseText, { status: xhr.status });
+      void checkSession(res.clone()).then(async () => {
+        const body = (await res.json().catch(() => null)) as { file?: Omit<LinkFile, "download">; error?: string } | null;
+        if (res.ok && body?.file) resolve(body.file);
+        else reject(new ApiError(body?.error ?? `Upload failed (${res.status})`, res.status, body));
+      }, reject);
+    };
+    signal.addEventListener("abort", () => xhr.abort(), { once: true });
+    xhr.send(file);
+  });
+}
+
 export const api = createApiClient(`${window.location.origin}/_admin/api`, { fetch: adminFetch });
 
 // Responses typed with an explicit error status have ok: false; success routes
@@ -118,6 +152,7 @@ export const keys = {
   misses: (period: Period) => ["stats", "misses", period] as const,
   recent: (domain?: string, slug?: string) => ["stats", "recent", domain ?? "*", slug ?? "*"] as const,
   settings: ["settings"] as const,
+  files: ["files"] as const,
   // Under "settings", so saving a setting also refreshes the workspace basics.
   me: ["settings", "me"] as const,
   people: ["people"] as const,

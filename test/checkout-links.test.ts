@@ -4,8 +4,9 @@
 import { env } from "cloudflare:test";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { checkoutProvider, withCheckoutRef } from "../src/shared/checkout";
-import type { ConnectionDTO, LinkRevenueDTO, SiteDTO, SiteOverviewDTO, SitePaymentDTO } from "../src/shared/sites";
+import { PROVIDER_INFO, type ConnectionDTO, type LinkRevenueDTO, type SiteDTO, type SiteOverviewDTO, type SitePaymentDTO } from "../src/shared/sites";
 import { bytesToBase64, bytesToHex, sign } from "../src/worker/revenue/crypto";
+import { visitRef } from "../src/worker/revenue/read";
 import { resetSiteCaches } from "../src/worker/web/sites";
 import { API, call, json, ORIGIN, putLink, resetData } from "./helpers";
 
@@ -65,7 +66,7 @@ describe("checkout URLs", () => {
     expect(checkoutProvider(new URL("https://shop.lemonsqueezy.com/"))).toBeNull();
     expect(checkoutProvider(new URL("https://test.checkout.dodopayments.com/buy/pdt_1"))).toBe("dodo");
     expect(checkoutProvider(new URL("https://www.creem.io/test/payment/prod_1"))).toBe("creem");
-    expect(checkoutProvider(new URL("https://jan.gumroad.com/l/book"))).toBe("gumroad");
+    expect(checkoutProvider(new URL("https://creator.gumroad.com/l/book"))).toBe("gumroad");
     expect(checkoutProvider(new URL("https://example.com/buy"))).toBeNull();
 
     expect(withCheckoutRef("https://buy.stripe.com/x", "R")).toBe("https://buy.stripe.com/x?client_reference_id=sh_R");
@@ -78,7 +79,28 @@ describe("checkout URLs", () => {
   });
 });
 
+describe("what the setup guide says to send", () => {
+  it("names only references that are read back", () => {
+    const ref = "abcdefgh12345678";
+    for (const [provider, info] of Object.entries(PROVIDER_INFO)) {
+      for (const [, prefix] of info.checkout.matchAll(/"([a-z]+_)" [+] ref/g)) expect(visitRef(`${prefix}${ref}`), provider).toBe(ref);
+      for (const [, name] of info.checkout.matchAll(/(?<![a-z])([a-z]{2}_ref)(?![a-z])/g)) expect(visitRef({ [name!]: ref }), `${provider}: ${name}`).toBe(ref);
+    }
+    expect(PROVIDER_INFO.stripe.checkout).toMatch(/"[a-z]+_" [+] ref/);
+  });
+});
+
 describe("short links straight to a checkout", () => {
+  it("records the owner's own site as the source, as the statistics do", async () => {
+    const site = await createSite();
+    await connect(site, { provider: "stripe", webhookSecret: "whsec_test" });
+    await putLink("buy", { u: "https://buy.stripe.com/test_abc" });
+    // FALLBACK_URL is https://example.com.
+    const res = await call(`${ORIGIN}/buy`, { headers: { "User-Agent": UA, Referer: "https://example.com/pricing" }, redirect: "manual" });
+    expect(res.status).toBe(302);
+    await vi.waitFor(async () => expect(await env.DB.prepare("SELECT source FROM link_clicks").first()).toEqual({ source: "site" }));
+  });
+
   it("Stripe: credits the sale to the link, and its refund too", async () => {
     const site = await createSite();
     const conn = await connect(site, { provider: "stripe", webhookSecret: "whsec_test" });
@@ -123,7 +145,7 @@ describe("short links straight to a checkout", () => {
     const gum = await connect(site, { provider: "gumroad" });
     await putLink("ls", { u: "https://shop.lemonsqueezy.com/checkout/buy/uuid" });
     await putLink("dodo", { u: "https://checkout.dodopayments.com/buy/pdt_1" });
-    await putLink("gum", { u: "https://jan.gumroad.com/l/book" });
+    await putLink("gum", { u: "https://creator.gumroad.com/l/book" });
 
     const lsRef = (await click("ls")).searchParams.get("checkout[custom][sh_ref]")!;
     const dodoRef = (await click("dodo")).searchParams.get("metadata_sh_ref")!;

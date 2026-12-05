@@ -24,7 +24,8 @@
 //   - a charge's visit reference decides for the site that visit belongs to;
 //   - a refund or dispute belongs to the site that has its charge;
 //   - a charge naming no product and no visit of this site is left by a
-//     connection with a filter when another site's connection has none.
+//     connection with a filter when another site's connection to the same
+//     account has none, unless it renews a subscription this site has.
 // A row another site stored first moves only when that site's own copy says the
 // same thing (settleSharedId): one site's webhook proves nothing about another's
 // row. It moves without the customer details stored with it. When nothing decides,
@@ -38,6 +39,8 @@
 // "Unverified" events are a ping's word only. A refund or dispute like that is stored
 // and shown but counts for nothing against a confirmed charge, or against none, until
 // it is confirmed, and a subscription's end like that doesn't change the subscription.
+// So does a sale the connection could have confirmed (it has an access token) but
+// hasn't yet, and whatever is taken back from it.
 
 import type { Provider, SiteDTO } from "../../shared/sites";
 import { CONNECTION_ID_RE, PROVIDER_INFO, PROVIDERS } from "../../shared/sites";
@@ -48,7 +51,7 @@ import { getSite } from "../web/sites";
 import { noteAnomaly, type PaymentAnomaly } from "./anomalies";
 import { connectionSecrets, settingsOf, type ConnectionRow } from "./connections";
 import { convert, convertNow, monthlyMinor } from "./fx";
-import { claimRefs, LIKE_ESCAPE, liveSession, matchPayment, PAYMENT_COLS, tokenLike, type PaymentRow } from "./match";
+import { claimRefs, hasRef, liveSession, matchPayment, PAYMENT_COLS, type PaymentRow } from "./match";
 import { ADAPTERS } from "./providers";
 import { announcePayments } from "./notify";
 import { awaitsRef, firstOfRef, partOfRef, type Billing, type NormalizedEvent, type NormalizedLink, type NormalizedPayment, type NormalizedSubscription, type ParentHint } from "./types";
@@ -287,6 +290,9 @@ export async function applyEvent(env: Env, site: SiteDTO, provider: Provider, co
   const adapter = ADAPTERS[provider];
   const apiKey = opts.apiKey;
   const resolve: ParentResolver | undefined = apiKey && adapter.parentRefs ? (p) => adapter.parentRefs!(p, { apiKey, settings: settingsOf(conn) }) : undefined;
+  // Asked at most once, and only for a charge the filter can't place.
+  let shared: Promise<boolean> | null = null;
+  const takenElsewhere = () => (shared ??= otherSiteTakesAll(env, conn, now));
   for (const sub of event.subscriptions) {
     if (!admit(step, `sub:${sub.providerId}:${sub.status}:${sub.eventAt ?? ""}`)) continue;
     if (apiKey && adapter.confirmEnded && (sub.status === "canceled" || sub.status === "ended")) {
@@ -310,7 +316,7 @@ export async function applyEvent(env: Env, site: SiteDTO, provider: Provider, co
     if (!admit(step, `pay:${p.kind}:${p.providerId}`)) continue;
     // New to this site: a charge taken over from another site's connection is announced here.
     const before = p.kind === "charge" ? await env.DB.prepare("SELECT 1 FROM payments WHERE id = ?1 AND site_id = ?2").bind(`${provider}:charge:${p.providerId}`, site.id).first() : null;
-    const id = await storePayment(env.DB, site, provider, conn.id, p, filter, resolve);
+    const id = await storePayment(env.DB, site, provider, conn.id, p, filter, resolve, takenElsewhere);
     if (id && p.kind === "charge" && !before && !p.testMode && id === `${provider}:charge:${p.providerId}`) charges.push(id);
   }
   for (const c of event.claims) {
@@ -342,11 +348,12 @@ interface ParentRow {
   proves_identity: number;
   personal_cleared_at: number | null;
   amount_minor: number;
+  amount_site_minor: number | null;
   currency: string;
   unverified: number;
 }
 
-const PARENT_COLS = "id, order_ref, session_id, visitor_id, credited_session_id, matched_by, confidence, proves_identity, personal_cleared_at, amount_minor, currency, unverified";
+const PARENT_COLS = "id, order_ref, session_id, visitor_id, credited_session_id, matched_by, confidence, proves_identity, personal_cleared_at, amount_minor, amount_site_minor, currency, unverified";
 
 /**
  * A refund or dispute against its charge. In the charge's currency, what is
@@ -379,9 +386,9 @@ async function findParent(db: D1Database, siteId: string, provider: string, refs
     .prepare(
       `SELECT ${PARENT_COLS} FROM payments
        WHERE site_id = ?1 AND provider = ?2 AND kind = 'charge'
-         AND (id IN (${refs.map((_, i) => `?${i + 3}`).join(", ")}) OR ${refs.map((_, i) => `(' ' || order_ref || ' ') LIKE ?${i + 3 + n} ${LIKE_ESCAPE}`).join(" OR ")}) LIMIT 1`,
+         AND (id IN (${refs.map((_, i) => `?${i + 3}`).join(", ")}) OR ${refs.map((_, i) => hasRef(`?${i + 3 + n}`)).join(" OR ")}) LIMIT 1`,
     )
-    .bind(siteId, provider, ...refs.map((r) => `${provider}:charge:${r}`), ...refs.map(tokenLike))
+    .bind(siteId, provider, ...refs.map((r) => `${provider}:charge:${r}`), ...refs)
     .first<ParentRow>();
 }
 
@@ -399,8 +406,14 @@ const chargeRow = (db: D1Database, id: string) => db.prepare(`SELECT ${PARENT_CO
 /** The ids a stored charge goes by. */
 const chargeIds = (provider: string, charge: ParentRow) => [...new Set([charge.id.slice(`${provider}:charge:`.length), ...(charge.order_ref ?? "").split(" ")])].filter(Boolean);
 
-/** A refund or dispute that rests on a ping alone and has no unconfirmed charge to go with: it is stored, and counts as 0. */
-const heldBack = (kind: string, unverified: boolean, parent: Pick<ParentRow, "unverified"> | null) => kind !== "charge" && unverified && parent?.unverified !== 1;
+type Counted = Pick<ParentRow, "unverified" | "amount_minor" | "amount_site_minor">;
+/** A charge stored as 0 until the provider confirms it (NormalizedPayment.held). reconvertSite (./fx) knows it the same way. */
+const heldCharge = (c: Counted) => c.unverified === 1 && c.amount_site_minor === 0 && c.amount_minor !== 0;
+/**
+ * A refund or dispute that rests on a ping alone and has no unconfirmed charge to go
+ * with, or one of a charge that doesn't count itself: it is stored, and counts as 0.
+ */
+const heldBack = (kind: string, unverified: boolean, parent: Counted | null) => kind !== "charge" && ((unverified && parent?.unverified !== 1) || (parent !== null && heldCharge(parent)));
 
 interface TakenBack {
   id: string;
@@ -431,9 +444,9 @@ async function settleCharge(db: D1Database, site: SiteDTO, provider: string, cha
         `UPDATE payments SET parent_id = ?1, session_id = ?2, visitor_id = ?3, credited_session_id = ?4, matched_by = ?5, confidence = ?6, proves_identity = ?7,
            personal_cleared_at = COALESCE(personal_cleared_at, ?8),
            email = CASE WHEN ?8 IS NULL THEN email END, customer_id = CASE WHEN ?8 IS NULL THEN customer_id END, ref = CASE WHEN ?8 IS NULL THEN ref END
-         WHERE site_id = ?9 AND provider = ?10 AND parent_id IS NULL AND kind != 'charge' AND (${ids.map((_, i) => `(' ' || order_ref || ' ') LIKE ?${i + 11} ${LIKE_ESCAPE}`).join(" OR ")})`,
+         WHERE site_id = ?9 AND provider = ?10 AND parent_id IS NULL AND kind != 'charge' AND (${ids.map((_, i) => hasRef(`?${i + 11}`)).join(" OR ")})`,
       )
-      .bind(charge.id, charge.session_id, charge.visitor_id, charge.credited_session_id, charge.matched_by, charge.confidence, cleared ? 0 : charge.proves_identity, cleared, site.id, provider, ...ids.map((r) => tokenLike(awaitsRef(r)))),
+      .bind(charge.id, charge.session_id, charge.visitor_id, charge.credited_session_id, charge.matched_by, charge.confidence, cleared ? 0 : charge.proves_identity, cleared, site.id, provider, ...ids.map(awaitsRef)),
     db.prepare("SELECT id, kind, amount_minor, amount_site_minor, currency, occurred_at, total_at, unverified, anomaly FROM payments WHERE parent_id = ?1 AND site_id = ?2").bind(charge.id, site.id),
   ]);
   const rows = under?.results ?? [];
@@ -530,19 +543,53 @@ async function findParentByHint(db: D1Database, siteId: string, provider: string
 /**
  * A connection with a product filter and a charge that names no product (Stripe
  * one-time checkouts, PayPal, renewals on some providers): the filter can't
- * decide. The charge stays here if its reference is a visit of this site, or if
- * no other site's connection without a filter would take it.
+ * decide. The charge stays here if its reference is a visit of this site, if it
+ * renews a subscription this site has a payment of, or if no other site is known
+ * to take it.
  */
-async function leaveToOtherSite(db: D1Database, site: SiteDTO, provider: string, p: NormalizedPayment): Promise<boolean> {
+async function leaveToOtherSite(db: D1Database, site: SiteDTO, provider: string, p: NormalizedPayment, takenElsewhere: () => Promise<boolean>): Promise<boolean> {
   if (p.ref) {
     const own = await db.prepare("SELECT 1 FROM web_sessions WHERE id = ?1 AND site_id = ?2").bind(p.ref, site.id).first();
     if (own) return false;
   }
-  const other = await db
-    .prepare("SELECT 1 FROM payment_connections WHERE provider = ?1 AND site_id != ?2 AND enabled != 0 AND product_filter IN ('', '[]') LIMIT 1")
-    .bind(provider, site.id)
+  if (p.subscriptionId) {
+    const earlier = await db
+      .prepare("SELECT 1 FROM payments WHERE site_id = ?1 AND provider = ?2 AND subscription_id = ?3 AND kind = 'charge' LIMIT 1")
+      .bind(site.id, provider, p.subscriptionId)
+      .first();
+    if (earlier) return false;
+  }
+  return takenElsewhere();
+}
+
+/** How far back to look for an event that two connections both got. */
+const SHARED_EVENTS_SEC = 30 * 86400;
+
+/**
+ * Whether another site's connection without a product filter gets the same
+ * payments as this one: the same provider account. Another account of the
+ * provider never sees this one's, so leaving a payment to it would lose it. Two
+ * connections are on one account when they share a secret or an event; with
+ * neither, they count as two, and the first to store a payment keeps it.
+ */
+async function otherSiteTakesAll(env: Env, conn: ConnectionRow, now: number): Promise<boolean> {
+  const { results: others } = await env.DB.prepare("SELECT * FROM payment_connections WHERE provider = ?1 AND site_id != ?2 AND enabled != 0 AND product_filter IN ('', '[]') LIMIT 20")
+    .bind(conn.provider, conn.site_id)
+    .all<ConnectionRow>();
+  if (!others.length) return false;
+  const mine = await connectionSecrets(env, conn);
+  for (const other of others) {
+    const theirs = await connectionSecrets(env, other);
+    if ((mine.webhook.value && mine.webhook.value === theirs.webhook.value) || (mine.apiKey.value && mine.apiKey.value === theirs.apiKey.value)) return true;
+  }
+  const both = await env.DB.prepare(
+    // Newest first through the index on received_at (the "+" keeps the primary key out of it), so a busy connection costs no more than a quiet one.
+    `SELECT 1 FROM (SELECT event_id FROM payment_events WHERE received_at >= ?3 AND +connection_id = ?1 ORDER BY received_at DESC LIMIT 500) a
+     JOIN payment_events b ON b.event_id = a.event_id AND b.connection_id IN (SELECT value FROM json_each(?2)) LIMIT 1`,
+  )
+    .bind(conn.id, JSON.stringify(others.map((o) => o.id)), now - SHARED_EVENTS_SEC)
     .first();
-  return Boolean(other);
+  return Boolean(both);
 }
 
 /**
@@ -601,13 +648,22 @@ const GROWS = "(?24 = 1 AND excluded.unverified <= payments.unverified AND ABS(e
  * (another product, a refund of a charge this site doesn't have, or an id that
  * belongs to another site: top of this file).
  */
-export async function storePayment(db: D1Database, site: SiteDTO, provider: string, connectionId: string | null, p: NormalizedPayment, productFilter: string[] = [], resolve?: ParentResolver): Promise<string | null> {
+export async function storePayment(
+  db: D1Database,
+  site: SiteDTO,
+  provider: string,
+  connectionId: string | null,
+  p: NormalizedPayment,
+  productFilter: string[] = [],
+  resolve?: ParentResolver,
+  takenElsewhere: () => Promise<boolean> = () => Promise.resolve(false),
+): Promise<string | null> {
   if (!p.providerId || !Number.isFinite(p.amountMinor)) return null;
   const now = Math.floor(Date.now() / 1000);
   if (productFilter.length) {
     if (p.productIds.length) {
       if (!p.productIds.some((id) => productFilter.includes(id))) return null;
-    } else if (p.kind === "charge" && (await leaveToOtherSite(db, site, provider, p))) {
+    } else if (p.kind === "charge" && (await leaveToOtherSite(db, site, provider, p, takenElsewhere))) {
       return null;
     }
   }
@@ -662,10 +718,12 @@ export async function storePayment(db: D1Database, site: SiteDTO, provider: stri
     }
     // The same payment reported twice (Creem's checkout and its subscription.paid): merge into the first.
     const twin = await db
-      .prepare(`SELECT id FROM payments WHERE site_id = ?1 AND provider = ?2 AND kind = 'charge' AND id != ?3 AND (${refs.map((_, i) => `(' ' || order_ref || ' ') LIKE ?${i + 4} ${LIKE_ESCAPE}`).join(" OR ")}) LIMIT 1`)
-      .bind(site.id, provider, `${provider}:charge:${p.providerId}`, ...refs.map(tokenLike))
-      .first<{ id: string }>();
+      .prepare(`SELECT id, unverified FROM payments WHERE site_id = ?1 AND provider = ?2 AND kind = 'charge' AND id != ?3 AND (${refs.map((_, i) => hasRef(`?${i + 4}`)).join(" OR ")}) LIMIT 1`)
+      .bind(site.id, provider, `${provider}:charge:${p.providerId}`, ...refs)
+      .first<{ id: string; unverified: number }>();
     if (twin) {
+      // A ping's word alone changes nothing about a confirmed payment.
+      if (p.unverified && !twin.unverified) return twin.id;
       if (linked) {
         const row = await db.prepare(`SELECT ${PARENT_COLS} FROM payments WHERE id = ?1`).bind(twin.id).first<ParentRow>();
         if (row) await teach(db, row, refs);
@@ -709,7 +767,7 @@ export async function storePayment(db: D1Database, site: SiteDTO, provider: stri
   const amount = checked.amount;
   const anomaly: PaymentAnomaly | null = p.amountUnknown ? "refund_unknown" : checked.anomaly;
   const day = new Date(p.occurredAt * 1000).toISOString().slice(0, 10);
-  const siteAmount = heldBack(p.kind, Boolean(p.unverified), parent) ? 0 : await convertNow(db, amount, p.currency, site.currency, day);
+  const siteAmount = (p.kind === "charge" && p.held) || heldBack(p.kind, Boolean(p.unverified), parent) ? 0 : await convertNow(db, amount, p.currency, site.currency, day);
   // A refund or dispute of an erased charge arrives erased too, so it can't bring the person back.
   const cleared = parent?.personal_cleared_at ? now : null;
 
@@ -815,13 +873,13 @@ export async function storePayment(db: D1Database, site: SiteDTO, provider: stri
   // before the charge was (marked with partOfRef). A later one stays: it is not in it.
   if (totalAt !== null && parent && p.kind === "refund") {
     const coveredIds = [...new Set([parentKey ?? "", ...parentRefs, ...(parent.order_ref ?? "").split(" ")].filter(Boolean))];
-    const orphans = coveredIds.map((_, i) => `(' ' || order_ref || ' ') LIKE ?${i + 7} ${LIKE_ESCAPE}`).join(" OR ");
+    const orphans = coveredIds.map((_, i) => hasRef(`?${i + 7}`)).join(" OR ");
     await db
       .prepare(
         `DELETE FROM payments WHERE site_id = ?3 AND kind = 'refund' AND id != ?2
            AND ((parent_id = ?1 AND occurred_at <= ?5) OR id = ?4 OR (parent_id IS NULL AND provider = ?6 AND occurred_at <= ?5 AND (${orphans})))`,
       )
-      .bind(parent.id, id, site.id, `${provider}:refund:${p.providerId}`, totalAt, provider, ...coveredIds.map((r) => tokenLike(partOfRef(r))))
+      .bind(parent.id, id, site.id, `${provider}:refund:${p.providerId}`, totalAt, provider, ...coveredIds.map(partOfRef))
       .run();
   }
   // Also when this write repeats one stored before the charge was known: the cap applies to what is stored.
@@ -906,14 +964,14 @@ export async function storeSubscription(db: D1Database, site: SiteDTO, provider:
     // it directly (findParentByHint), so the scans below have nothing left to do.
     const marked = await db
       .prepare(
-        `SELECT 1 FROM payments WHERE site_id = ?1 AND provider = ?2 AND subscription_id = ?3 AND kind = 'charge' AND billing = 'sub_new' AND (' ' || order_ref || ' ') LIKE ?4 ${LIKE_ESCAPE} LIMIT 1`,
+        `SELECT 1 FROM payments WHERE site_id = ?1 AND provider = ?2 AND subscription_id = ?3 AND kind = 'charge' AND billing = 'sub_new' AND ${hasRef("?4")} LIMIT 1`,
       )
-      .bind(site.id, provider, s.providerId, tokenLike(s.firstOrderRef))
+      .bind(site.id, provider, s.providerId, s.firstOrderRef)
       .first();
     if (!marked) {
       await db
-        .prepare(`UPDATE payments SET billing = 'sub_new', subscription_id = COALESCE(subscription_id, ?3) WHERE site_id = ?1 AND provider = ?2 AND kind = 'charge' AND (' ' || order_ref || ' ') LIKE ?4 ${LIKE_ESCAPE}`)
-        .bind(site.id, provider, s.providerId, tokenLike(s.firstOrderRef))
+        .prepare(`UPDATE payments SET billing = 'sub_new', subscription_id = COALESCE(subscription_id, ?3) WHERE site_id = ?1 AND provider = ?2 AND kind = 'charge' AND ${hasRef("?4")}`)
+        .bind(site.id, provider, s.providerId, s.firstOrderRef)
         .run();
       await adoptFirstRefunds(db, site, provider, s.providerId, s.firstOrderRef);
     }
@@ -952,8 +1010,8 @@ async function holdSubscriptionEnd(db: D1Database, site: SiteDTO, provider: stri
 async function adoptFirstRefunds(db: D1Database, site: SiteDTO, provider: string, subscriptionId: string, orderRef: string): Promise<void> {
   const siteId = site.id;
   const { results } = await db
-    .prepare(`SELECT id, amount_minor, amount_site_minor, occurred_at FROM payments WHERE site_id = ?1 AND provider = ?2 AND kind = 'refund' AND parent_id IS NULL AND (' ' || order_ref || ' ') LIKE ?3 ${LIKE_ESCAPE}`)
-    .bind(siteId, provider, tokenLike(firstOfRef(subscriptionId)))
+    .prepare(`SELECT id, amount_minor, amount_site_minor, occurred_at FROM payments WHERE site_id = ?1 AND provider = ?2 AND kind = 'refund' AND parent_id IS NULL AND ${hasRef("?3")}`)
+    .bind(siteId, provider, firstOfRef(subscriptionId))
     .all<{ id: string; amount_minor: number; amount_site_minor: number | null; occurred_at: number }>();
   if (!results.length) return;
   const charge = await findParent(db, siteId, provider, [orderRef]);

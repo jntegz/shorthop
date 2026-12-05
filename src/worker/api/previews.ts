@@ -5,7 +5,8 @@ import { readCapped } from "../body";
 import { selfHosts } from "../domains";
 import { validate, type AppEnv } from "../hono";
 import { fetchDestinationPreview, savePreviewImage } from "../preview";
-import { aiAvailable, suggestSlugs, writePreview } from "../ai";
+import { aiAvailable, suggestSlugs, suggestTags, writePreview } from "../ai";
+import { reportTagProblems, tagCounts } from "./links";
 
 export const previewsApi = new Hono<AppEnv>()
   /** Uploads a preview image: the raw bytes as the body. The link refers to it once saved. */
@@ -24,6 +25,24 @@ export const previewsApi = new Hono<AppEnv>()
     if ("error" in page) return c.json({ error: page.error }, page.status);
     try {
       return c.json({ slugs: await suggestSlugs(c.env, page) });
+    } catch (err) {
+      return c.json({ error: aiFailed(err) }, 502);
+    }
+  })
+
+  /** Workers AI: up to three of the workspace's own tags that fit a destination, without those this person may not add. */
+  .post("/ai/tags", validate("json", fetchPreviewSchema), async (c) => {
+    // Before the tags are read: a refused request costs no query.
+    const notNow = await aiRefusal(c.env, c.get("identity"));
+    if (notNow) return c.json({ error: notNow.error }, notNow.status);
+    let tags = (await tagCounts(c.env.DB)).map((t) => t.tag);
+    const refused = await reportTagProblems(c, tags);
+    tags = tags.filter((t) => !refused.has(t));
+    // Nothing to choose from: no need to read the page or ask the model.
+    if (!tags.length) return c.json({ tags });
+    const page = await pageForAi(c.req.valid("json").url, selfHosts(c.env, c.req.raw));
+    try {
+      return c.json({ tags: await suggestTags(c.env, page, tags) });
     } catch (err) {
       return c.json({ error: aiFailed(err) }, 502);
     }
@@ -49,7 +68,7 @@ export const previewsApi = new Hono<AppEnv>()
   });
 
 /** One request against PUBLIC_LIMITER under `key`. A limiter error lets it through. */
-async function withinLimit(env: Env, key: string): Promise<boolean> {
+export async function withinLimit(env: Env, key: string): Promise<boolean> {
   try {
     return (await env.PUBLIC_LIMITER.limit({ key })).success;
   } catch (err) {
@@ -58,13 +77,26 @@ async function withinLimit(env: Env, key: string): Promise<boolean> {
   }
 }
 
-/** Checks AI can answer for this person, then reads the destination: 501 without the AI binding, 429 when asked too often. */
-async function aiPage(env: Env, identity: string, url: string, ownHosts: readonly string[]): Promise<{ url: string; title: string; description: string } | { error: string; status: 501 | 429 }> {
+type AiRefusal = { error: string; status: 501 | 429 };
+type AiPage = { url: string; title: string; description: string };
+
+/** Why AI can't answer for this person now, or null: 501 without the AI binding, 429 when asked too often. */
+async function aiRefusal(env: Env, identity: string): Promise<AiRefusal | null> {
   if (!aiAvailable(env)) return { error: "Workers AI isn't set up: add the AI binding (docs/CLOUDFLARE-FREE-TIER.md).", status: 501 };
   // Per person, on the public limiter's budget: the free allowance is shared by everyone.
   if (!(await withinLimit(env, `ai:${identity}`))) return { error: "Too many suggestions in a minute. Try again shortly.", status: 429 };
+  return null;
+}
+
+/** The destination's title and description, empty when it can't be read. */
+async function pageForAi(url: string, ownHosts: readonly string[]): Promise<AiPage> {
   const page = await fetchDestinationPreview(url, fetch, ownHosts);
   return "error" in page ? { url, title: "", description: "" } : { url: page.url, title: page.title, description: page.description };
+}
+
+/** Checks AI can answer for this person, then reads the destination. */
+async function aiPage(env: Env, identity: string, url: string, ownHosts: readonly string[]): Promise<AiPage | AiRefusal> {
+  return (await aiRefusal(env, identity)) ?? pageForAi(url, ownHosts);
 }
 
 function aiFailed(err: unknown): string {

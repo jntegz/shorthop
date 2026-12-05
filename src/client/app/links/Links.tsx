@@ -31,14 +31,14 @@ import { hasStatus, LinkRow, SkeletonRows } from "./parts";
 const QrStudio = lazy(() => import("../../components/QrStudio").then((m) => ({ default: m.QrStudio })));
 const BulkQr = lazy(() => import("../../components/BulkQr").then((m) => ({ default: m.BulkQr })));
 
-type Status = "all" | "active" | "disabled" | "expired" | "broken" | "failing" | "shared" | "bio";
+type Status = "all" | "active" | "disabled" | "expired" | "broken" | "failing" | "shared" | "bio" | "file";
 type Sort = "created" | "updated" | "slug" | "target" | "total" | "clicks" | "status";
 
 const SORT_VALUE: Record<Sort, (l: LinkListItem) => string | number> = {
   created: (l) => l.createdAt,
   updated: (l) => l.updatedAt,
   slug: (l) => l.slug,
-  target: (l) => hostOf(l.target) + l.target,
+  target: (l) => l.file?.name ?? hostOf(l.target) + l.target,
   total: (l) => l.clicksTotal,
   clicks: (l) => l.clicksPeriod,
   status: (l) => linkState(l),
@@ -65,6 +65,7 @@ const STATUS_OPTIONS: { value: Status; label: string }[] = [
   { value: "failing", label: "Destination problems" },
   { value: "shared", label: "Shared statistics" },
   { value: "bio", label: "Bio pages" },
+  { value: "file", label: "Files" },
 ];
 
 function isTyping(el: EventTarget | null): boolean {

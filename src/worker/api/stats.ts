@@ -54,7 +54,7 @@ async function hideProtectedTargets<T extends OverviewDTO>(c: Context<AppEnv>, d
     .bind(JSON.stringify(data.topLinks.map((l) => [l.domain, l.slug])))
     .all<{ domain: string; slug: string }>();
   const hidden = new Set(results.map((r) => linkKey(r.domain, r.slug)));
-  return { ...data, topLinks: data.topLinks.map((l) => (hidden.has(linkKey(l.domain, l.slug)) ? { ...l, target: "" } : l)) };
+  return { ...data, topLinks: data.topLinks.map((l) => (hidden.has(linkKey(l.domain, l.slug)) ? { ...l, target: "", fileName: null } : l)) };
 }
 
 export const statsApi = new Hono<AppEnv>()

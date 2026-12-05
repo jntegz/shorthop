@@ -52,6 +52,7 @@ describe("a config from before 2.0.3", () => {
     .replace('// "r2_buckets": [{ "binding": "BACKUPS", "bucket_name": "shorthop-backups" }],', '"r2_buckets": [{ "binding": "BACKUPS", "bucket_name": "my-backups" }],')
     .replace('// , { "name": "PEOPLE_MAIL", "allowed_sender_addresses": ["you@your-domain"] }', ', { "name": "PEOPLE_MAIL", "allowed_sender_addresses": ["people@go.example.net"] }')
     .replace('"KV_CACHE_TTL": "60"', '"KV_CACHE_TTL": "30",\n    "MY_OWN_VAR": "kept"')
+    .replace('// "AI_GATEWAY_ID": "shorthop",', '"AI_GATEWAY_ID": "my-gateway",')
     .replace('"workers_dev": false', '"workers_dev": true, "placement": { "mode": "smart" }')
     .replace('"kv_namespaces": [{ "binding": "LINKS", "id": "' + "b".repeat(32) + '" }]', '"kv_namespaces": [{ "binding": "LINKS", "id": "' + "b".repeat(32) + '", "preview_id": "preview" }, { "binding": "EXTRA", "id": "extra" }]')
     .replace('"routes": [\n', '"routes": [\n    { "pattern": "go.example.net/special/*", "zone_name": "example.net" },\n');
@@ -75,6 +76,7 @@ describe("a config from before 2.0.3", () => {
     assert.deepEqual(raw.placement, { mode: "smart" });
     assert.equal(raw.vars.KV_CACHE_TTL, "30");
     assert.equal(raw.vars.MY_OWN_VAR, "kept");
+    assert.equal(raw.vars.AI_GATEWAY_ID, "my-gateway");
     assert.equal(raw.workers_dev, true);
     assert.deepEqual(raw.send_email.map((s: Raw) => s.name), ["DIGEST", "PEOPLE_MAIL"]);
     assert.deepEqual(raw.kv_namespaces, [{ binding: "LINKS", id: "b".repeat(32), preview_id: "preview" }, { binding: "EXTRA", id: "extra" }]);

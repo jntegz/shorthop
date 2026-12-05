@@ -268,9 +268,11 @@ export async function identifyVisitor(
   const name = who.name?.trim().slice(0, 200) || null;
   const userId = who.userId?.trim().slice(0, 200) || null;
   if (!email && !name && !userId) return 0;
+  // Server-sent details replace a browser's as a whole: what the server didn't send would otherwise
+  // pass for its word, and a browser can claim anyone's email.
   const pick = (col: string) =>
     trust === "server"
-      ? `${col} = COALESCE(excluded.${col}, ${col})`
+      ? `${col} = CASE WHEN web_visitors.trust = 'server' THEN COALESCE(excluded.${col}, ${col}) ELSE excluded.${col} END`
       : `${col} = CASE WHEN web_visitors.trust = 'server' THEN ${col} ELSE COALESCE(${col}, excluded.${col}) END`;
   const res = await db
     .prepare(

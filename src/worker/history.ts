@@ -2,14 +2,15 @@
 // link's state after the change in the same batch as the change itself, so
 // history and links can't drift apart.
 
-import { DELETED_RETENTION_DAYS, HISTORY_ACTIONS, HISTORY_RETENTION_DAYS, snapshotOf, type HistoryAction, type StoredSnapshot } from "../shared/history";
-import type { DeletedLinkDTO, VersionDTO } from "../shared/types";
-import { nowSec, type LinkRow } from "./db";
+import { HISTORY_ACTIONS, parseHistoryPolicy, snapshotOf, type HistoryAction, type HistoryPolicy, type StoredSnapshot } from "../shared/history";
+import { parseFile } from "../shared/files";
+import type { DeletedLinkDTO, DeletedLinksDTO, VersionDTO } from "../shared/types";
+import { getSetting, nowSec, setSettingStmt, type LinkRow } from "./db";
 
 /** SQL for a version's snapshot, built from a `links` row (keep in step with snapshotOf). */
 export const SNAPSHOT_SQL = `json_object('target', target, 'active', active, 'expires_at', expires_at, 'utm', utm, 'utm_template', utm_template,
   'pass_query', pass_query, 'title', title, 'tags', tags, 'notes', notes, 'broken', broken, 'replacement', replacement, 'off_redirect', off_redirect,
-  'monitor', monitor, 'routing', routing, 'preview', preview, 'qr', qr, 'password_hash', password_hash, 'max_clicks', max_clicks, 'bio', bio, 'source', source, 'imported_clicks', imported_clicks, 'created_at', created_at)`;
+  'monitor', monitor, 'routing', routing, 'preview', preview, 'qr', qr, 'password_hash', password_hash, 'max_clicks', max_clicks, 'bio', bio, 'file', file, 'source', source, 'imported_clicks', imported_clicks, 'created_at', created_at)`;
 
 /** Most versions returned for one link. */
 const LIST_LIMIT = 200;
@@ -95,52 +96,96 @@ export async function getVersion(db: D1Database, domain: string, slug: string, i
   return r ? toDTO(r) : null;
 }
 
-/**
- * Deleted links that can still be restored: the latest version of each is a
- * delete, and no link has the slug now. hideProtected leaves out where a
- * password-protected one went.
- */
-export async function deletedLinks(db: D1Database, now = nowSec(), opts: { hideProtected?: boolean } = {}): Promise<DeletedLinkDTO[]> {
-  const { results } = await db
-    .prepare(
-      `SELECT v.id, v.domain, v.slug, v.at, v.actor, v.snapshot FROM link_versions v
-       JOIN (SELECT domain, slug, MAX(id) AS id FROM link_versions GROUP BY domain, slug) last ON last.id = v.id
-       LEFT JOIN links l ON l.domain = v.domain AND l.slug = v.slug
-       WHERE v.action = 'delete' AND l.slug IS NULL AND v.at > ?1
-       ORDER BY v.id DESC LIMIT 200`,
-    )
-    .bind(now - DELETED_RETENTION_DAYS * 86400)
-    .all<{ id: number; domain: string; slug: string; at: number; actor: string; snapshot: string }>();
-  return results.flatMap((r) => {
+const POLICY_KEY = "history_policy";
+
+/** How long deleted links and earlier versions are kept (Settings → Links → Link history). */
+export async function historyPolicy(db: D1Database): Promise<HistoryPolicy> {
+  return parseHistoryPolicy(await getSetting(db, POLICY_KEY));
+}
+
+/** Saved now, applied by the next daily cleanup (pruneHistory): a shorter time chosen by mistake can be put back until then. */
+export async function saveHistoryPolicy(db: D1Database, policy: HistoryPolicy): Promise<void> {
+  await setSettingStmt(db, POLICY_KEY, JSON.stringify(policy)).run();
+}
+
+/** Everything after this is kept; 0, so everything, for "keep forever". */
+const keptSince = (days: number | null, now: number): number => (days === null ? 0 : now - days * 86400);
+
+type DeletedRow = { id: number; domain: string; slug: string; at: number; actor: string; snapshot: string };
+
+/** hideProtected leaves out where a password-protected link went. */
+function toDeleted(rows: DeletedRow[], opts: { hideProtected?: boolean } = {}): DeletedLinkDTO[] {
+  return rows.flatMap((r) => {
     try {
       const s = JSON.parse(r.snapshot) as StoredSnapshot;
-      return [{ versionId: r.id, domain: r.domain, slug: r.slug, deletedAt: r.at, actor: r.actor, target: opts.hideProtected && s.password_hash ? "" : s.target, title: s.title }];
+      const hidden = opts.hideProtected && s.password_hash;
+      return [{ versionId: r.id, domain: r.domain, slug: r.slug, deletedAt: r.at, actor: r.actor, target: hidden ? "" : s.target, fileName: hidden ? null : (parseFile(s.file)?.name ?? null), title: s.title }];
     } catch {
       return [];
     }
   });
 }
 
+/** Deleted links that can still be restored: the latest version of each is a delete, and no link has the slug now. */
+const DELETED_SQL = `SELECT v.id, v.domain, v.slug, v.at, v.actor, v.snapshot FROM link_versions v
+  JOIN (SELECT domain, slug, MAX(id) AS id FROM link_versions GROUP BY domain, slug) last ON last.id = v.id
+  LEFT JOIN links l ON l.domain = v.domain AND l.slug = v.slug
+  WHERE v.action = 'delete' AND l.slug IS NULL AND v.at > ?1`;
+
+/** Deleted links returned at once. */
+export const DELETED_PAGE = 200;
+
+/** A page of deleted links that can still be restored, newest first. `next` goes in as `before` for the one after it. */
+export async function deletedLinks(db: D1Database, opts: { before?: number; hideProtected?: boolean; now?: number } = {}): Promise<DeletedLinksDTO> {
+  const { deletedDays } = await historyPolicy(db);
+  const { results } = await db
+    .prepare(`${DELETED_SQL} AND v.id < ?2 ORDER BY v.id DESC LIMIT ${DELETED_PAGE + 1}`)
+    .bind(keptSince(deletedDays, opts.now ?? nowSec()), opts.before ?? Number.MAX_SAFE_INTEGER)
+    .all<DeletedRow>();
+  const page = results.slice(0, DELETED_PAGE);
+  return { links: toDeleted(page, opts), next: results.length > DELETED_PAGE ? page.at(-1)!.id : null, keepDays: deletedDays };
+}
+
+/** One deleted link, if it can still be restored, however many were deleted after it. */
+export async function deletedLink(db: D1Database, domain: string, slug: string, now = nowSec()): Promise<DeletedLinkDTO | null> {
+  const { deletedDays } = await historyPolicy(db);
+  const { results } = await db
+    .prepare(`${DELETED_SQL} AND v.domain = ?2 AND v.slug = ?3`)
+    .bind(keptSince(deletedDays, now), domain, slug)
+    .all<DeletedRow>();
+  return toDeleted(results)[0] ?? null;
+}
+
 /**
- * Daily cleanup: versions older than a year (keeping each link's latest), and
- * every version of a link deleted longer ago than it can be restored.
+ * Daily cleanup, as the workspace chose: earlier versions past their time
+ * (keeping each link's latest), and every version of a link deleted longer ago
+ * than it can be restored. Does nothing for what is kept forever.
  */
 export async function pruneHistory(db: D1Database, now = nowSec()): Promise<void> {
-  await db.batch([
-    db
-      .prepare(
-        `DELETE FROM link_versions WHERE at < ?1
-         AND id NOT IN (SELECT MAX(id) FROM link_versions GROUP BY domain, slug)`,
-      )
-      .bind(now - HISTORY_RETENTION_DAYS * 86400),
-    db
-      .prepare(
-        `DELETE FROM link_versions WHERE (domain, slug) IN (
-           SELECT v.domain, v.slug FROM link_versions v
-           JOIN (SELECT domain, slug, MAX(id) AS id FROM link_versions GROUP BY domain, slug) last ON last.id = v.id
-           LEFT JOIN links l ON l.domain = v.domain AND l.slug = v.slug
-           WHERE v.action = 'delete' AND l.slug IS NULL AND v.at <= ?1)`,
-      )
-      .bind(now - DELETED_RETENTION_DAYS * 86400),
-  ]);
+  const { deletedDays, versionDays } = await historyPolicy(db);
+  const stmts: D1PreparedStatement[] = [];
+  if (versionDays !== null) {
+    stmts.push(
+      db
+        .prepare(
+          `DELETE FROM link_versions WHERE at < ?1
+           AND id NOT IN (SELECT MAX(id) FROM link_versions GROUP BY domain, slug)`,
+        )
+        .bind(keptSince(versionDays, now)),
+    );
+  }
+  if (deletedDays !== null) {
+    stmts.push(
+      db
+        .prepare(
+          `DELETE FROM link_versions WHERE (domain, slug) IN (
+             SELECT v.domain, v.slug FROM link_versions v
+             JOIN (SELECT domain, slug, MAX(id) AS id FROM link_versions GROUP BY domain, slug) last ON last.id = v.id
+             LEFT JOIN links l ON l.domain = v.domain AND l.slug = v.slug
+             WHERE v.action = 'delete' AND l.slug IS NULL AND v.at <= ?1)`,
+        )
+        .bind(keptSince(deletedDays, now)),
+    );
+  }
+  if (stmts.length) await db.batch(stmts);
 }

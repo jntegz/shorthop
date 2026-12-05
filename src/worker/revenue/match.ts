@@ -50,10 +50,12 @@ const MAX_CLAIMS_PER_SESSION = 10;
  */
 export type ClaimSource = "browser" | "provider";
 
-/** A LIKE pattern for one whole space-separated token: ref's own _ and % match only themselves. */
-export const tokenLike = (ref: string) => `% ${ref.replace(/[!%_]/g, "!$&")} %`;
-/** Use with tokenLike. */
-export const LIKE_ESCAPE = "ESCAPE '!'";
+/**
+ * SQL: the parameter is one of order_ref's space-separated ids, whole and case by
+ * case. Not LIKE: D1 refuses patterns over 50 bytes, and a Stripe Checkout Session
+ * id alone has about 66 characters.
+ */
+export const hasRef = (param: string) => `instr(' ' || order_ref || ' ', ' ' || ${param} || ' ') > 0`;
 
 export interface PaymentRow {
   id: string;
@@ -353,12 +355,12 @@ export async function claimRefs(env: Env, site: SiteDTO, sessionId: string, refs
         .bind(site.id, r, sessionId, now, source),
     ),
   );
-  const likes = wanted.map((_, i) => `(' ' || order_ref || ' ') LIKE ?${i + 2} ${LIKE_ESCAPE} OR subscription_id = ?${i + 2 + wanted.length} OR customer_id = ?${i + 2 + wanted.length}`);
-  const from = 2 + 2 * wanted.length;
+  const named = wanted.map((_, i) => `${hasRef(`?${i + 2}`)} OR subscription_id = ?${i + 2} OR customer_id = ?${i + 2}`);
+  const from = 2 + wanted.length;
   const recent = browser ? ` AND (occurred_at BETWEEN ?${from} AND ?${from + 1} OR started_at BETWEEN ?${from} AND ?${from + 1})` : "";
   const { results } = await db
-    .prepare(`SELECT ${PAYMENT_COLS} FROM payments WHERE site_id = ?1 AND kind = 'charge' AND session_id IS NULL AND personal_cleared_at IS NULL AND (${likes.join(" OR ")})${recent} LIMIT 20`)
-    .bind(site.id, ...wanted.map(tokenLike), ...wanted, ...(browser ? [now - CLAIM_WINDOW_SEC, now + CLAIM_EARLY_SEC] : []))
+    .prepare(`SELECT ${PAYMENT_COLS} FROM payments WHERE site_id = ?1 AND kind = 'charge' AND session_id IS NULL AND personal_cleared_at IS NULL AND (${named.join(" OR ")})${recent} LIMIT 20`)
+    .bind(site.id, ...wanted, ...(browser ? [now - CLAIM_WINDOW_SEC, now + CLAIM_EARLY_SEC] : []))
     .all<PaymentRow>();
   for (const p of results) await tryMatch(db, site, p);
   return stored.reduce((sum, r) => sum + (r.meta.rows_written ?? 0), 0);

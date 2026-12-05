@@ -3,6 +3,7 @@
 
 import * as L from "../../shared/login-policy";
 import { BLOCKED_INTERVAL, CHECK_TIMEOUT_MS, DOWN_AFTER_FAILS, MAX_HOPS } from "../../shared/link-check";
+import { SLUG_MAX } from "../../shared/slug";
 import { SCANNER_PATHS_PER_DAY } from "../../shared/types";
 
 export interface Help {
@@ -75,6 +76,11 @@ export const LINK_HELP = {
     "Social preview",
     "The title, description and image LinkedIn, Slack, X, Facebook, iMessage, WhatsApp, Discord and Telegram show when someone shares this short link. Their preview crawlers get a small page with these details; people who click are redirected as usual. Without one, the platforms show the destination's own preview. Platforms keep previews for days, so a change can take a while to appear unless you refresh it in their tools.",
   ),
+  file: h(
+    "File",
+    "An uploaded file this link opens instead of sending people to another address: a pitch deck, a menu, a CV. PDFs, images, audio, video and plain text open in the browser; everything else is saved. Each visit counts once, however the file is read. Someone still reading after 12 hours (4 on a link with a visit limit) opens the link again. A password and an end date work as on any link. Upload a new version at any time: the link stays the same, and earlier versions are kept for as long as the link's history can bring them back.",
+    "sh.example/deck opens your pitch deck",
+  ),
   monitor: h(
     "Check the destination",
     `Off for new links until you switch it on. Once it's on and automatic checking is turned on under Link health, Shorthop visits the destination as often as chosen there and lists it under Link health. After ${DOWN_AFTER_FAILS} failed checks in a row it counts as not working and you get an email. When an admin sets Link health to check all links, every link is checked whether this is on or not, except links set to never be checked.`,
@@ -119,7 +125,15 @@ export const SETTINGS_HELP = {
   ),
   digest: h(
     "Weekly digest",
-    "An email every Monday at 07:00 UTC about the previous seven full UTC days: totals, top links, countries, sources, new links and missing slugs. Alerts from System status use the same service. “Set up email” picks it: Cloudflare Email Service (default), Resend, Emailit, Postmark, SendGrid, Mailgun, any other JSON email API, a signed webhook (n8n, Zapier, your own relay), or off, with steps for each. API keys are Wrangler secrets and never shown here. It goes only to DIGEST_TO, which can't be changed from here. “Send test” sends it now without counting as this week's email.",
+    "An email every Monday at 07:00 UTC about the previous seven full UTC days: totals, top links, countries, sources, new links and missing slugs. With Workers AI set up, it can start with a short summary (off until you switch it on). Alerts from System status use the same service. “Set up email” picks it: Cloudflare Email Service (default), Resend, Emailit, Postmark, SendGrid, Mailgun, any other JSON email API, a signed webhook (n8n, Zapier, your own relay), or off, with steps for each. API keys are Wrangler secrets and never shown here. It goes only to DIGEST_TO, which can't be changed from here. “Send test” sends it now without counting as this week's email.",
+  ),
+  history: h(
+    "Link history",
+    "Every change to a link is saved as a version, with who made it, and any of them can be restored from the link's page. A link someone deletes goes to Recently deleted. Choose how long both are kept, or keep them forever. Kept history holds destinations, notes and who changed what, so a shorter time also means less to look after. A change applies at the next daily cleanup, at 02:00 UTC.",
+  ),
+  files: h(
+    "Files",
+    "Links can open an uploaded file instead of sending people to another address. The files are in an R2 bucket on your own Cloudflare account. The limit here covers all of them together, earlier versions included: it keeps you inside R2's free allowance unless you decide otherwise. Files never saved with a link are deleted after a day. Files from earlier versions and deleted links go when that history does (a year, or 90 days after a link was deleted), or when you free the space. What a link stopped using in the last hour isn't offered yet: some visitors may still be on their way to it.",
   ),
   exports: h(
     "Exports",
@@ -165,7 +179,7 @@ export const MISSES_HELP = {
 export const IMPORT_HELP = {
   format: h(
     "File format",
-    "A CSV (comma, semicolon or tab separated) with a header row, or JSON. Slugs can use letters, digits and . _ ~ -, start with a letter or digit, and be up to 96 characters; case matters. A slug that already exists is skipped, or with “Overwrite destination” gets the new destination (and the title and clicks, when the file has them) while its other settings stay. New links are active, never expire, and have UTM and query pass-through off. Each imported link costs one KV write (the Free plan allows 1,000 a day). Rows are sent 100 at a time; run “Check (dry run)” first to see every issue without saving.",
+    `A CSV (comma, semicolon or tab separated) with a header row, or JSON. Slugs can use letters, digits and . _ ~ -, start with a letter or digit, and be up to ${SLUG_MAX} characters; case matters. A slug that already exists is skipped, or with “Overwrite destination” gets the new destination (and the title and clicks, when the file has them) while its other settings stay. New links are active, never expire, and have UTM and query pass-through off. Each imported link costs one KV write (the Free plan allows 1,000 a day). Rows are sent 100 at a time; run “Check (dry run)” first to see every issue without saving.`,
     "guide,https://example.com/guide,Job search guide",
   ),
 } satisfies Record<string, Help>;

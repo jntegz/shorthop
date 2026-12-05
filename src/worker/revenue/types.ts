@@ -46,6 +46,8 @@ export interface NormalizedPayment {
   testMode: boolean;
   /** Nothing but the webhook's own word backs this (a Gumroad ping with no access token, or one Gumroad couldn't confirm). */
   unverified?: boolean;
+  /** A charge the provider could confirm, but hasn't yet: it is stored, and counts as 0 until it does. */
+  held?: boolean;
   /**
    * Refunds reported as a running total for their parent (Stripe, Lemon Squeezy):
    * the row is replaced, not added to, on the next event.

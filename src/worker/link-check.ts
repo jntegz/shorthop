@@ -514,6 +514,10 @@ function toDTO(target: string, row: CheckRow | undefined, links: TargetCheckDTO[
   };
 }
 
+type LinkPart = Pick<TargetCheckDTO["links"][number], "part">;
+/** Where in the link a row of link_destinations (as d) comes from: what fixes it depends on that. */
+const PART_SQL = `CASE WHEN EXISTS (SELECT 1 FROM links b WHERE b.domain = d.domain AND b.slug = d.slug AND b.bio IS NOT NULL) THEN 'bio' WHEN d.url = d.target THEN 'target' ELSE 'routing' END`;
+
 /** Everything the Link health page shows. */
 export async function listChecks(env: Env): Promise<Omit<LinkChecksDTO, "lastRun">> {
   const now = nowSec();
@@ -521,9 +525,9 @@ export async function listChecks(env: Env): Promise<Omit<LinkChecksDTO, "lastRun
   const settings = await getCheckSettings(db);
   const [monitored, rows, excluded] = await Promise.all([
     db
-      .prepare(`SELECT DISTINCT domain, slug, title, url AS target FROM link_destinations WHERE ${MONITORED("?1", settings.scope)} ORDER BY domain, slug`)
+      .prepare(`SELECT DISTINCT d.domain, d.slug, d.title, d.url AS target, ${PART_SQL} AS part FROM link_destinations d WHERE ${MONITORED("?1", settings.scope)} ORDER BY d.domain, d.slug`)
       .bind(now)
-      .all<LinkRef>(),
+      .all<LinkRef & LinkPart>(),
     db.prepare("SELECT * FROM target_checks").all<CheckRow>(),
     db
       .prepare(`SELECT COUNT(*) AS n FROM links WHERE NOT (${checkedSql(settings.scope)}) AND active = 1 AND broken = 0 AND (expires_at IS NULL OR expires_at > ?1)`)
@@ -534,7 +538,7 @@ export async function listChecks(env: Env): Promise<Omit<LinkChecksDTO, "lastRun
   const grouped = new Map<string, TargetCheckDTO["links"]>();
   for (const l of monitored.results) {
     const list = grouped.get(l.target) ?? [];
-    list.push({ domain: l.domain, slug: l.slug, title: l.title });
+    list.push({ domain: l.domain, slug: l.slug, title: l.title, part: l.part });
     grouped.set(l.target, list);
   }
   const items = [...grouped.entries()].map(([target, links]) => toDTO(target, byTarget.get(target), links));
@@ -558,12 +562,14 @@ export async function linkCheck(
 ): Promise<{ check: TargetCheckDTO | null; routed: TargetCheckDTO[]; monitored: boolean; reason: string | null; automatic: boolean; scope: CheckScope } | null> {
   const now = nowSec();
   const { enabled: automatic, scope } = await getCheckSettings(env.DB);
-  const link = await env.DB.prepare("SELECT target, active, broken, monitor, expires_at, password_hash FROM links WHERE domain = ? AND slug = ?")
+  const link = await env.DB.prepare("SELECT target, file IS NOT NULL AS file, active, broken, monitor, expires_at, password_hash FROM links WHERE domain = ? AND slug = ?")
     .bind(domain, slug)
-    .first<{ target: string; active: number; broken: number; monitor: number; expires_at: number | null; password_hash: string | null }>();
+    .first<{ target: string; file: number; active: number; broken: number; monitor: number; expires_at: number | null; password_hash: string | null }>();
   if (!link) return null;
   const reason =
-    link.monitor === MONITOR_NEVER
+    link.file
+      ? "This link opens an uploaded file, so there is no destination to check."
+      : link.monitor === MONITOR_NEVER
       ? "This link is set to never be checked."
       : !isChecked(link.monitor, scope)
         ? "Checks are turned off for this link."
@@ -581,16 +587,17 @@ export async function linkCheck(
   const notProtected = hideProtected ? "AND NOT EXISTS (SELECT 1 FROM links p WHERE p.domain = d.domain AND p.slug = d.slug AND p.password_hash IS NOT NULL)" : "";
   const [rows, users] = await Promise.all([
     env.DB.prepare("SELECT * FROM target_checks WHERE target IN (SELECT value FROM json_each(?1))").bind(JSON.stringify(all)).all<CheckRow>(),
-    env.DB.prepare(`SELECT DISTINCT d.domain, d.slug, d.title, d.url AS target FROM link_destinations d WHERE d.url IN (SELECT value FROM json_each(?1)) AND ${MONITORED("?2", scope)} ${notProtected} ORDER BY d.domain, d.slug`)
+    env.DB.prepare(`SELECT DISTINCT d.domain, d.slug, d.title, d.url AS target, ${PART_SQL} AS part FROM link_destinations d WHERE d.url IN (SELECT value FROM json_each(?1)) AND ${MONITORED("?2", scope)} ${notProtected} ORDER BY d.domain, d.slug`)
       .bind(JSON.stringify(all), now)
-      .all<LinkRef>(),
+      .all<LinkRef & LinkPart>(),
   ]);
   const rowOf = new Map(rows.results.map((r) => [r.target, r]));
-  const dto = (url: string) => toDTO(url, rowOf.get(url), users.results.filter((u) => u.target === url).map(({ domain, slug, title }) => ({ domain, slug, title })));
+  const dto = (url: string) => toDTO(url, rowOf.get(url), users.results.filter((u) => u.target === url).map(({ domain, slug, title, part }) => ({ domain, slug, title, part })));
   const row = rowOf.get(link.target);
   const hidden = hideProtected && link.password_hash !== null;
   return {
-    check: !hidden && (row || !reason) ? dto(link.target) : null,
+    // A file link's target is only its fallback: another link's check of the same address isn't about this one.
+    check: !hidden && !link.file && (row || !reason) ? dto(link.target) : null,
     routed: hidden || reason ? [] : urls.map((u) => dto(u.url)),
     monitored: reason === null,
     reason,

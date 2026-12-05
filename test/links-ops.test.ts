@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { bioButtonUrls, renderBio, validateBio, type BioPage } from "../src/shared/bio";
 import { isFetchableUrl } from "../src/shared/link-check";
 import type { SiteDTO } from "../src/shared/sites";
-import type { LinkDTO, VersionDTO } from "../src/shared/types";
+import type { LinkChecksDTO, LinkDTO, VersionDTO } from "../src/shared/types";
 import { daySaltFor } from "../src/worker/analytics";
 import { BACKUP_TABLE_NAMES, manifest, scheduledBackup } from "../src/worker/backup";
 import { pruneSaltsAndBudget, systemHealth } from "../src/worker/health";
@@ -100,6 +100,99 @@ describe("edits that overlap", () => {
     release.resolve();
     expect((await first).status).toBe(200);
     expect(await kv("order")).toMatchObject({ u: "https://example.com/first", a: 0 });
+  });
+
+  /** env.LINKS, with some calls replaced. */
+  const kvWith = (over: Partial<Record<"put" | "delete", (key: string, value?: string) => Promise<void>>>) => {
+    const real = env.LINKS;
+    return { get: real.get.bind(real), list: real.list.bind(real), put: over.put ?? real.put.bind(real), delete: over.delete ?? real.delete.bind(real) } as unknown as KVNamespace;
+  };
+  const del = (slug: string, over: Partial<Env> = {}) => call(`${API}/links/sh.example/${slug}`, { method: "DELETE", headers: bearer }, over);
+  const ref = (slug: string) => ({ domain: "sh.example", slug });
+
+  it("deletes a link also when KV refuses the second pass over its key, which is tried again", async () => {
+    expect((await call(`${API}/webhooks`, json({ url: "https://hooks.example.com/d", events: ["link.deleted"] }))).status).toBe(201);
+    await create("twice");
+    let calls = 0;
+    const LINKS = kvWith({
+      delete: async (key) => {
+        calls++;
+        // An edit publishes between the two passes, and KV takes one write a second per key.
+        if (calls === 1) return env.LINKS.put(key, JSON.stringify({ u: TARGET, a: 1, e: null, utm: 0, qp: 0 }));
+        if (calls === 2) throw new Error("KV DELETE failed: 429 Too Many Requests");
+        await env.LINKS.delete(key);
+      },
+    });
+    const res = await del("twice", { LINKS });
+    expect(res.status).toBe(200);
+    expect(calls).toBe(3);
+    expect(await row("twice")).toBeNull();
+    expect(await kv("twice")).toBeNull();
+    expect(await env.DB.prepare("SELECT COUNT(*) AS n FROM webhook_deliveries WHERE event_type = 'link.deleted'").first()).toEqual({ n: 1 });
+  });
+
+  it("removes a record republished during the delete also for a link not changed in a while", async () => {
+    await create("stale");
+    // Republish all links, the unsafe backlog and the tracking policy publish without touching updated_at.
+    await env.DB.prepare("UPDATE links SET updated_at = 1 WHERE slug = 'stale'").run();
+    let calls = 0;
+    const LINKS = kvWith({
+      delete: async (key) => {
+        await env.LINKS.delete(key);
+        if (++calls === 1) await env.LINKS.put(key, JSON.stringify({ u: TARGET, a: 1, e: null, utm: 0, qp: 0 }));
+      },
+    });
+    expect((await del("stale", { LINKS })).status).toBe(200);
+    expect(calls).toBe(2);
+    expect(await row("stale")).toBeNull();
+    expect(await kv("stale")).toBeNull();
+  });
+
+  it("leaves a slug alone that is used again before the second try", async () => {
+    await create("reused");
+    let calls = 0;
+    const LINKS = kvWith({
+      delete: async (key) => {
+        if (++calls === 1) return env.LINKS.delete(key);
+        await env.DB.prepare("INSERT INTO links (domain, slug, target, created_at, updated_at) VALUES ('sh.example', 'reused', 'https://example.com/new', 1, 1)").run();
+        await putLink("reused", { u: "https://example.com/new" });
+        throw new Error("KV DELETE failed: 429 Too Many Requests");
+      },
+    });
+    expect((await del("reused", { LINKS })).status).toBe(200);
+    expect(calls).toBe(2);
+    expect(await kv("reused")).toMatchObject({ u: "https://example.com/new" });
+  });
+
+  it("doesn't bring back a link deleted while a bulk action publishes it", async () => {
+    await create("racing", { active: false });
+    const LINKS = kvWith({
+      put: async (key, value) => {
+        expect((await del("racing")).status).toBe(200);
+        await env.LINKS.put(key, value!);
+      },
+    });
+    expect((await call(`${API}/links/bulk`, json({ links: [ref("racing")], action: "enable" }), { LINKS })).status).toBe(200);
+    expect(await row("racing")).toBeNull();
+    expect(await kv("racing")).toBeNull();
+  });
+
+  it("deletes in bulk as it does one by one: what D1 holds is kept, and a late publish removed", async () => {
+    await create("bulkdel", { title: "Read" });
+    let calls = 0;
+    const LINKS = kvWith({
+      delete: async (key) => {
+        if (++calls > 1) return env.LINKS.delete(key);
+        // Saved and published after the bulk action read the link.
+        await env.DB.prepare("UPDATE links SET title = 'Newer' WHERE slug = 'bulkdel'").run();
+        await env.LINKS.put(key, JSON.stringify({ u: TARGET, a: 1, e: null, utm: 0, qp: 0 }));
+      },
+    });
+    const res = await call(`${API}/links/bulk`, json({ links: [ref("bulkdel")], action: "delete" }), { LINKS });
+    expect(await res.json()).toMatchObject({ changed: 1, failed: [] });
+    expect(await kv("bulkdel")).toBeNull();
+    const version = await env.DB.prepare("SELECT action, json_extract(snapshot, '$.title') AS title FROM link_versions WHERE slug = 'bulkdel' ORDER BY id DESC LIMIT 1").first();
+    expect(version).toEqual({ action: "delete", title: "Newer" });
   });
 
   it("refuses an edit based on an older version, and leaves clients without one alone", async () => {
@@ -215,6 +308,18 @@ describe("one rule for destinations", () => {
     const { results } = await env.DB.prepare("SELECT url FROM link_destinations WHERE slug = 'page' ORDER BY url").all<{ url: string }>();
     expect(results.map((r) => r.url)).toEqual(["https://example.com/button", TARGET]);
     expect(bioButtonUrls({ name: "", text: "", avatarKey: null, theme: "auto", accent: "#000000", blocks: [{ type: "text", text: "x" }, { label: "Mine", link: { domain: "sh.example", slug: "a" } }] })).toEqual([]);
+  });
+
+  it("says where in each link a checked destination is, since what fixes it depends on that", async () => {
+    const dead = "https://dead.example.com/page";
+    await create("direct", { target: dead, monitor: true });
+    await create("routed", { monitor: true, routing: { rules: [{ id: "r1", name: "", enabled: true, devices: ["ios"], variants: [{ id: "a", url: dead, weight: 100 }] }] } });
+    await create("page", { monitor: true, bio: { name: "Me", text: "", avatarKey: null, theme: "auto", accent: "#6554c0", blocks: [{ label: "Old", url: dead }] } });
+    const { items } = (await (await call(`${API}/checks`, { headers: bearer })).json()) as LinkChecksDTO;
+    const item = items.find((i) => i.target === dead)!;
+    expect(Object.fromEntries(item.links.map((l) => [l.slug, l.part]))).toEqual({ direct: "target", routed: "routing", page: "bio" });
+    // The page's own address is only its fallback.
+    expect(items.find((i) => i.target === TARGET)!.links.find((l) => l.slug === "page")!.part).toBe("bio");
   });
 
   it("gives HEAD on a flagged link the warning's status and no address", async () => {

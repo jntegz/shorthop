@@ -19,7 +19,7 @@ import { Code, SettingsSection, Snippet } from "./common";
 type StepState = "done" | "attention" | "open";
 
 /** One onboarding step; `status` is the live check result for it, when there is one. */
-function Step({ n, title, state, status, children }: { n: number; title: string; state: StepState; status?: ReactNode; children: ReactNode }) {
+export function Step({ n, title, state, status, children }: { n: number; title: string; state: StepState; status?: ReactNode; children: ReactNode }) {
   return (
     <li className="settings-step" data-state={state}>
       <span className="settings-step-mark" aria-label={state === "done" ? `Step ${n}, done` : state === "attention" ? `Step ${n}, needs attention` : `Step ${n}`}>
@@ -35,7 +35,7 @@ function Step({ n, title, state, status, children }: { n: number; title: string;
 }
 
 /** An external link in running text (opens a new tab; says so to screen readers). */
-function Ext({ href, children }: { href: string; children: ReactNode }) {
+export function Ext({ href, children }: { href: string; children: ReactNode }) {
   return (
     <a className="settings-ext" href={href} target="_blank" rel="noreferrer">
       {children}
@@ -55,12 +55,15 @@ export function DomainsSection({
   adminHost,
   linksPerDomain,
   demo,
+  admin,
 }: {
   domains: string[];
   primary: string;
   adminHost: string;
   linksPerDomain: Record<string, number>;
   demo: DemoDTO | null;
+  /** Removing a domain with everything on it is for admins. */
+  admin: boolean;
 }) {
   const qc = useQueryClient();
   const [draft, setDraft] = useState("");
@@ -169,9 +172,11 @@ export function DomainsSection({
               <Button variant="ghost" size="sm" icon={SearchCheck} onClick={() => checkExisting(d)} loading={check.isPending && check.variables === d} aria-label={`Check ${d}`}>
                 Check
               </Button>
-              <Button variant="ghost" size="sm" icon={Trash2} onClick={() => askRemove(d)} aria-label={`Remove ${d}`}>
-                Remove
-              </Button>
+              {admin ? (
+                <Button variant="ghost" size="sm" icon={Trash2} onClick={() => askRemove(d)} aria-label={`Remove ${d}`}>
+                  Remove
+                </Button>
+              ) : null}
             </li>
           );
         })}

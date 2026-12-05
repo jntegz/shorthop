@@ -8,8 +8,11 @@ import { runSiteAlerts } from "./web/alerts";
 import { isCleanupRun, isRevenueRun, isTrackingRun, isWebRollupRun, scheduledCleanup, scheduledDaily, scheduledDigest, scheduledLinkChecks, scheduledRevenue, scheduledWebRollup } from "./health";
 import { backupPending, isBackupRun, scheduledBackup } from "./backup";
 import { planLimits } from "./plan";
+import { FILE_PATH } from "../shared/files";
 import { PREVIEW_IMAGE_PATH } from "../shared/preview";
 import { servePreviewImage } from "./preview";
+import { serveFile } from "./file-response";
+import { pruneFiles } from "./files";
 import { loginApp } from "./login";
 import { notFoundResponse, serveNotFoundImage } from "./not-found";
 import { serveShare, SHARE_PREFIX } from "./share";
@@ -73,6 +76,9 @@ async function route(request: Request, env: Env, ctx: ExecutionContext): Promise
   if (path === "/health") return new Response("ok", { headers: { "Cache-Control": "no-store", [SERVED_BY_HEADER]: "ok" } });
   if (isPreviewImage && (request.method === "GET" || request.method === "HEAD")) return servePreviewImage(env, url, ctx);
 
+  // The file behind a file link, at the signed address its click was sent to (src/worker/files.ts).
+  if (path.startsWith(FILE_PATH)) return serveFile(request, env, url, site.domain);
+
   // The browser-details page of a link with Advanced tracking reports here (src/worker/tracking.ts). Each report is a D1 write: braked per network.
   if (path === TRACKING_BEACON_PATH) return (await publicLimit(request, env)) ?? handleBeacon(request, env);
   // The email-open pixel of a tracked link (src/worker/tracking.ts). The image always loads; past the brake, opens aren't recorded.
@@ -115,7 +121,10 @@ export default {
       if (isCleanupRun(now)) run("cleanup run", scheduledCleanup(env, now));
       else if (isWebRollupRun(now)) run("website rollup run", scheduledWebRollup(env, now));
       else if (isRevenueRun(now)) run("revenue run", scheduledRevenue(env));
-      else if (isTrackingRun(now)) run("tracking run", scheduledTracking(env));
+      else if (isTrackingRun(now)) {
+        run("tracking run", scheduledTracking(env));
+        if (env.FILES) run("unused files cleanup", pruneFiles(env));
+      }
       // Early mornings copy the weekly backup to R2, when a bucket is bound (BACKUPS) and one is due or unfinished.
       // Once it is complete, the remaining slots check destinations as on any other day.
       else if (isBackupRun(now) && (env as { BACKUPS?: unknown }).BACKUPS && (await backupPending(env, now))) run("backup run", scheduledBackup(env, now, planLimits(env).backupCalls));

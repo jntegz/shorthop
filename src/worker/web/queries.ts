@@ -484,9 +484,9 @@ export async function payments(
   const binds: unknown[] = [site.id, w.start, w.end];
   const q = opts.q?.trim().toLowerCase();
   if (q) {
-    // "!" escapes LIKE's wildcards, so "50%" or "a_b" are searched as typed.
-    binds.push(`%${q.replace(/[%_!]/g, (c) => `!${c}`)}%`);
-    where += ` AND (lower(COALESCE(p.email, '')) LIKE ?4 ESCAPE '!' OR lower(COALESCE(p.customer_id, '')) LIKE ?4 ESCAPE '!' OR lower(p.id) LIKE ?4 ESCAPE '!')`;
+    // Not LIKE: D1 refuses patterns over 50 bytes, and payment ids are often longer.
+    binds.push(q);
+    where += " AND (instr(lower(COALESCE(p.email, '')), ?4) > 0 OR instr(lower(COALESCE(p.customer_id, '')), ?4) > 0 OR instr(lower(p.id), ?4) > 0)";
   }
   const base = `FROM payments p WHERE p.site_id = ?1 AND p.occurred_at >= ?2 AND p.occurred_at < ?3${where}`;
   const [page, count] = await d1.batch<Record<string, unknown>>([

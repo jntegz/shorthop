@@ -340,9 +340,17 @@ export function recoveryCodesPage(opts: { codes: string[]; next: string }): Resp
   return new Response(html, { status: 200, headers: LOGIN_HEADERS });
 }
 
-/** A short message on the login pages' headers (no form). */
+/**
+ * A short message on the login pages' headers. Sign out posts to /_admin/logout, which ends this
+ * session and goes on to Cloudflare Access's own logout, or to the login page where Access isn't in front.
+ */
 export function noticePage(title: string, heading: string, body: string, status: number): Response {
-  const html = page(`${title} · ${APP_NAME}`, heading, escapeHtml(body), { href: "/cdn-cgi/access/logout", label: "Sign out" });
+  const html = shell(
+    `${title} · ${APP_NAME}`,
+    `<h1>${escapeHtml(heading)}</h1>
+  <p>${escapeHtml(body)}</p>
+  <form method="post" action="/_admin/logout"><button type="submit">Sign out</button></form>`,
+  );
   return new Response(html, { status, headers: LOGIN_HEADERS });
 }
 

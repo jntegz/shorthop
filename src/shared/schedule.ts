@@ -35,7 +35,7 @@ export function isRevenueRun(now: Date): boolean {
   return now.getUTCHours() === 3 && now.getUTCMinutes() < 30;
 }
 
-/** The half-hourly cron's 03:30 UTC slot does Advanced tracking's housekeeping: retention and the public VPN lists. */
+/** The half-hourly cron's 03:30 UTC slot does Advanced tracking's housekeeping (retention and the public VPN lists) and deletes uploaded files nothing uses. */
 export function isTrackingRun(now: Date): boolean {
   return now.getUTCHours() === 3 && now.getUTCMinutes() >= 30;
 }

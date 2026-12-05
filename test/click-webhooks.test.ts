@@ -42,6 +42,15 @@ describe("link.clicked", () => {
     expect((await env.DB.prepare("SELECT COUNT(*) AS n FROM webhook_deliveries").first<{ n: number }>())?.n).toBe(0);
   });
 
+  it("names the owner's own site as the source, as the statistics do", async () => {
+    await hook(["link.clicked"]);
+    await putLink("go", { u: "https://example.org/" });
+    // FALLBACK_URL is https://example.com.
+    await call(`${ORIGIN}/go`, { headers: { "User-Agent": PERSON, Referer: "https://blog.example.com/post" }, redirect: "manual" });
+    await vi.waitFor(() => expect(sent).toHaveLength(1));
+    expect((JSON.parse(sent[0]!.body) as { data: unknown }).data).toMatchObject({ source: "site", referrer: "blog.example.com" });
+  });
+
   it("leaves bots out, and webhooks that didn't ask", async () => {
     await hook(["link.created"]);
     await putLink("go", { u: "https://example.com/" });

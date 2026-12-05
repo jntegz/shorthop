@@ -657,6 +657,18 @@ describe("sessions end", () => {
     expect((await call(withCookie(kept, jwt), undefined, LOGIN_ENV)).status).toBe(200);
   });
 
+  it("in this browser on logout, also when D1 can't note it", async () => {
+    mockCerts();
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const jwt = await token({});
+    const cookie = await sessionCookie(jwt);
+    const DB = { prepare: () => { throw new Error("D1 is down"); } } as unknown as D1Database;
+    const res = await call(logout(cookie, jwt), undefined, { ...LOGIN_ENV, DB });
+    expect(res.status).toBe(303);
+    expect(res.headers.get("Set-Cookie")).toContain("Max-Age=0");
+    expect(error).toHaveBeenCalled();
+  });
+
   it("on logout, for every spelling of the cookie's signature", async () => {
     mockCerts();
     const jwt = await token({});

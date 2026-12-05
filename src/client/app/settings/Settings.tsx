@@ -14,6 +14,8 @@ import { num } from "../../lib/format";
 import { useCan, useMe } from "../../lib/me";
 import { ErrorState, Skeleton, SkeletonText, Tabs } from "../ui";
 import { AccountSection, AppearanceSection, BotCheckSection, PasswordOnlyPeople, PeopleSection, SecuritySection, TwoFactorSection } from "./access";
+import { FilesSection } from "./files";
+import { HistorySection } from "./history";
 import { BackupSection, CloudflareSection, DomainsSection, ExportsSection, PublishingSection } from "./general";
 import { ApiKeysSection, ApiSection, WebhooksSection } from "./integrations";
 import { DeadLinkSection, NotFoundSection } from "./pages";
@@ -52,8 +54,10 @@ const TAB_OF: Record<string, SettingsTab> = {
   publishing: "general",
   exports: "general",
   backup: "general",
+  files: "general",
   cloudflare: "general",
   utm: "links",
+  "link-history": "links",
   "not-found": "links",
   "dead-link": "links",
   statistics: "reports",
@@ -167,7 +171,7 @@ export function SettingsPage() {
             <div className="settings-panel">
               {t === "general" && s ? (
                 <>
-                  <DomainsSection domains={s.domains} primary={s.primaryDomain} adminHost={s.adminHost} linksPerDomain={s.linksPerDomain} demo={s.demo} />
+                  <DomainsSection domains={s.domains} primary={s.primaryDomain} adminHost={s.adminHost} linksPerDomain={s.linksPerDomain} demo={s.demo} admin={admin} />
                   {/* Two columns: publishing and exports beside the backup (admins), or beside each other. */}
                   <div className="settings-cols">
                     {admin ? (
@@ -175,6 +179,7 @@ export function SettingsPage() {
                         <div className="settings-col">
                           <PublishingSection resyncing={resyncing} onResync={() => void runResync()} />
                           <ExportsSection />
+                          <FilesSection />
                         </div>
                         <div className="settings-col">
                           <BackupSection />
@@ -184,6 +189,7 @@ export function SettingsPage() {
                       <>
                         <div className="settings-col">
                           <PublishingSection resyncing={resyncing} onResync={() => void runResync()} />
+                          <FilesSection />
                         </div>
                         <div className="settings-col">
                           <ExportsSection />
@@ -199,6 +205,7 @@ export function SettingsPage() {
                   <UtmSection key={s.defaultUtm} defaultUtm={s.defaultUtm} onSaveDefault={(v) => saveUtm.mutate(v)} saving={saveUtm.isPending || resyncing !== null} />
                   <NotFoundSection domain={s.primaryDomain} />
                   <DeadLinkSection domain={s.primaryDomain} />
+                  <HistorySection key={JSON.stringify(s.history)} history={s.history} canChange={admin} />
                 </>
               ) : null}
               {t === "reports" && s ? (

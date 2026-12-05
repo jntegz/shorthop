@@ -75,6 +75,14 @@ describe("advanced tracking", () => {
     expect(n?.n).toBe(0);
   });
 
+  it("names the owner's own site as the source, as the statistics do", async () => {
+    await createLink("own");
+    await setTracking("own", { mode: "details" });
+    // FALLBACK_URL is https://example.com.
+    await hit(visit("/own", { headers: { Referer: "https://www.example.com/about" } }));
+    expect(await env.DB.prepare("SELECT source FROM tracked_clicks").first()).toEqual({ source: "site" });
+  });
+
   it("records every detail but the IP address in details mode", async () => {
     await createLink("cv");
     const put = await setTracking("cv", { mode: "details" });

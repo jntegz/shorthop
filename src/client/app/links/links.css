@@ -588,6 +588,7 @@
 .links-deleted { list-style: none; margin: 0; padding: 0; }
 .links-deleted-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--ui-s-3); padding: var(--ui-s-3) 0; border-top: 1px solid var(--ui-line); }
 .links-deleted-row:first-child { border-top: 0; }
+.links-deleted-more { margin-top: var(--ui-s-3); }
 .links-deleted-main { min-width: 0; flex: 1 1 16rem; }
 .links-deleted-name { margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; color: var(--ui-ink); }
 .links-deleted-title { margin-left: var(--ui-s-2); font-weight: 400; color: var(--ui-ink-2); }

@@ -4,6 +4,7 @@
 
 import { env } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { SLUG_MAX } from "../src/shared/slug";
 import type { ImportResult, LinkDTO } from "../src/shared/types";
 import { API, bearer, call, json, ORIGIN, resetData } from "./helpers";
 import { adminCall } from "./people";
@@ -21,6 +22,16 @@ describe("imports", () => {
     const link = await get("a");
     expect(link).toMatchObject({ importFrom: "bitly", importedClicks: 12, source: "import" });
     expect(link.title).toHaveLength(300);
+  });
+
+  it("take slugs of every length that links can have, also from this workspace's own export", async () => {
+    // One slug the schema refuses fails every row sent with it, so it must not be stricter than the rest.
+    const slug = "s".repeat(SLUG_MAX);
+    expect(await importRows({ rows: [{ slug, target: "https://example.com/long" }, { slug: "short", target: "https://example.com/short" }] })).toMatchObject({ created: 2, errors: 0 });
+    expect((await call(`${ORIGIN}/${slug}`, { redirect: "manual" })).headers.get("Location")).toContain("https://example.com/long");
+    const file = await (await call(`${API}/export/links.json`, { headers: bearer })).text();
+    expect(file).toContain(slug);
+    expect((await call(`${API}/import`, json({ rows: [{ slug: `${slug}s`, target: "https://example.com/" }] }))).status).toBe(400);
   });
 
   it("round-trips every setting through the JSON export, but never the password", async () => {

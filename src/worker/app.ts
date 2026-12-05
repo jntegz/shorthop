@@ -9,6 +9,7 @@ import { csrf } from "hono/csrf";
 import { HTTPException } from "hono/http-exception";
 import { secureHeaders } from "hono/secure-headers";
 import { checksApi } from "./api/checks";
+import { filesApi } from "./api/files";
 import { keysApi } from "./api/keys";
 import { linksApi } from "./api/links";
 import { meApi } from "./api/me";
@@ -42,6 +43,7 @@ export const api = new Hono<AppEnv>()
   .route("/", backupApi)
   .route("/checks", checksApi)
   .route("/previews", previewsApi)
+  .route("/files", filesApi)
   .route("/utm-presets", utmApi)
   .route("/qr", qrApi)
   .route("/webhooks", webhooksApi)
@@ -113,8 +115,11 @@ function executionCtx(c: Context<AppEnv>): WaitUntil | undefined {
 export const app = new Hono<AppEnv>();
 
 app.use("*", secureHeaders({ crossOriginResourcePolicy: "same-origin", referrerPolicy: "no-referrer", strictTransportSecurity: false }));
-// The largest body any route takes is a preview image; uploads check their own tighter caps.
-app.use("*", bodyLimit({ maxSize: MAX_API_BODY, onError: (c) => c.json({ error: "The request is too large" }, 413) }));
+// The largest body most routes take is a preview image; uploads check their own tighter caps.
+const limitBody = bodyLimit({ maxSize: MAX_API_BODY, onError: (c) => c.json({ error: "The request is too large" }, 413) });
+/** A file for a link: streamed to R2 under its own limit, after the sign-in and permission checks (src/worker/api/files.ts). */
+const FILE_UPLOADS: ReadonlySet<string> = new Set(["/api/files", "/_admin/api/files"]);
+app.use("*", (c, next) => (c.req.method === "POST" && FILE_UPLOADS.has(c.req.path) ? next() : limitBody(c, next)));
 app.use("*", async (c, next) => {
   await next();
   c.header("Cache-Control", "no-store");

@@ -276,12 +276,23 @@ function SettingsDialog({
 
 type FixPatch = { broken: true } | { neverCheck: true } | { target: string };
 
-/** Ways out for a failing destination: fix the link, mark it, or stop checking. Applied to every link that uses it. */
+/** Where a link keeps an address that isn't its own destination. */
+const PART_TEXT = { routing: "in its smart routing", bio: "on its bio page" } as const;
+
+/**
+ * Ways out for a failing destination: fix the link, mark it, or stop checking. Sending a
+ * link elsewhere or marking it applies to every link that has this as its destination. Not
+ * to one that only has it in a routing rule or on its bio page: its other destinations
+ * work, and marking it would take them down too.
+ */
 function FixDialog({ item, onClose }: { item: TargetCheckDTO; onClose: () => void }) {
   const [redirectTo, setRedirectTo] = useState<{ key: string; target: string } | null>(null);
   const qc = useQueryClient();
   const label = useLinkLabel();
   const many = item.links.length > 1;
+  const direct = item.links.filter((l) => l.part === "target");
+  const inside = item.links.filter((l) => l.part !== "target");
+  const manyDirect = direct.length > 1;
   const invalidate = () => {
     void qc.invalidateQueries({ queryKey: keys.checks });
     void qc.invalidateQueries({ queryKey: keys.allLinks });
@@ -289,24 +300,26 @@ function FixDialog({ item, onClose }: { item: TargetCheckDTO; onClose: () => voi
   };
   const patchAll = useMutation({
     mutationFn: async (json: FixPatch) => {
+      const links = "neverCheck" in json ? item.links : direct;
       // One link at a time; a failure partway says how far it got.
       let done = 0;
       try {
-        for (const l of item.links) {
+        for (const l of links) {
           await call(api.links[":domain"][":slug"].$patch({ param: { domain: l.domain, slug: l.slug }, json }));
           done++;
         }
       } catch (err) {
         if (done === 0) throw err;
-        throw new Error(`Changed ${done} of ${item.links.length} links; the rest failed: ${errorOf(err)}`);
+        throw new Error(`Changed ${done} of ${links.length} links; the rest failed: ${errorOf(err)}`);
       }
       return json;
     },
     onSuccess: (json) => {
       invalidate();
-      const who = many ? `${item.links.length} links` : label(item.links[0]!);
+      const links = "neverCheck" in json ? item.links : direct;
+      const who = links.length > 1 ? `${links.length} links` : label(links[0]!);
       if ("target" in json) {
-        toast.success(`${who} now ${many ? "go" : "goes"} to ${json.target}`, { description: "Live worldwide within about a minute." });
+        toast.success(`${who} now ${links.length > 1 ? "go" : "goes"} to ${json.target}`, { description: "Live worldwide within about a minute." });
       } else if ("broken" in json) {
         toast.success(`${who} marked as no longer working`, {
           description: "Visitors now see the notice page. Choose a replacement link on the link's page to point them somewhere useful.",
@@ -322,6 +335,8 @@ function FixDialog({ item, onClose }: { item: TargetCheckDTO; onClose: () => voi
     },
   });
   const busy = (k: "target" | "broken" | "neverCheck") => patchAll.isPending && k in (patchAll.variables ?? {});
+  // Which links an action is for, when some only have this address inside.
+  const onlyDirect = inside.length ? `For ${direct.map((l) => label(l)).join(", ")}; ${inside.map((l) => `${label(l)} has it ${PART_TEXT[l.part as keyof typeof PART_TEXT]}`).join(", ")}. ` : "";
 
   return (
     <Dialog open onOpenChange={(o) => !o && onClose()} title={`Fix ${hostOf(item.target)}`} description={problemText(item.problem, item.httpStatus) || STATE_LABEL[item.state]} size="lg" footer={<Button onClick={onClose}>Close</Button>}>
@@ -351,7 +366,11 @@ function FixDialog({ item, onClose }: { item: TargetCheckDTO; onClose: () => voi
         <li>
           <div className="health-fix-text">
             <p className="health-fix-title">The page moved</p>
-            <p className="health-fix-desc">Open the link and change its destination. The short link and its stats stay the same.</p>
+            <p className="health-fix-desc">
+              {direct.length
+                ? "Open the link and change its destination. The short link and its stats stay the same."
+                : `Open the link and change this address ${inside.length === 1 ? PART_TEXT[inside[0]!.part as keyof typeof PART_TEXT] : "where it is used"}. The rest of the link keeps working.`}
+            </p>
           </div>
           <div className="health-fix-act">
             {item.links.slice(0, 3).map((l) => (
@@ -364,41 +383,48 @@ function FixDialog({ item, onClose }: { item: TargetCheckDTO; onClose: () => voi
             ))}
           </div>
         </li>
-        <li>
-          <div className="health-fix-text">
-            <p className="health-fix-title">Redirect to another of my links</p>
-            <p className="health-fix-desc">
-              {many ? "These links take" : "The link takes"} the destination of the link you choose. The short {many ? "links" : "link"} and stats stay the same.
-            </p>
-          </div>
-          <div className="health-fix-act health-fix-pick">
-            <LinkPicker
-              id="fix-redirect"
-              label="Link to redirect to"
-              hideLabel
-              className="health-picker"
-              value={redirectTo?.key ?? ""}
-              onChange={(key, l) => setRedirectTo(l ? { key, target: l.target } : null)}
-              exclude={item.links.map((l) => linkKey(l.domain, l.slug))}
-            />
-            <Button size="sm" onClick={() => redirectTo && patchAll.mutate({ target: redirectTo.target })} loading={busy("target")} disabled={!redirectTo || patchAll.isPending}>
-              Redirect
-            </Button>
-          </div>
-        </li>
-        <li>
-          <div className="health-fix-text">
-            <p className="health-fix-title">The page is gone for good</p>
-            <p className="health-fix-desc">
-              Mark {many ? "these links" : "the link"} as no longer working. Visitors see a short notice instead of an error, and you can point them to a replacement link.
-            </p>
-          </div>
-          <div className="health-fix-act">
-            <Button size="sm" variant="danger" onClick={() => patchAll.mutate({ broken: true })} loading={busy("broken")} disabled={patchAll.isPending}>
-              Mark as no longer working
-            </Button>
-          </div>
-        </li>
+        {direct.length ? (
+          <li>
+            <div className="health-fix-text">
+              <p className="health-fix-title">Redirect to another of my links</p>
+              <p className="health-fix-desc">
+                {onlyDirect}
+                {manyDirect ? "These links take" : "The link takes"} the destination of the link you choose. The short {manyDirect ? "links" : "link"} and stats stay the same.
+              </p>
+            </div>
+            <div className="health-fix-act health-fix-pick">
+              <LinkPicker
+                id="fix-redirect"
+                label="Link to redirect to"
+                hideLabel
+                withTarget
+                className="health-picker"
+                value={redirectTo?.key ?? ""}
+                onChange={(key, l) => setRedirectTo(l ? { key, target: l.target } : null)}
+                exclude={item.links.map((l) => linkKey(l.domain, l.slug))}
+              />
+              <Button size="sm" onClick={() => redirectTo && patchAll.mutate({ target: redirectTo.target })} loading={busy("target")} disabled={!redirectTo || patchAll.isPending}>
+                Redirect
+              </Button>
+            </div>
+          </li>
+        ) : null}
+        {direct.length ? (
+          <li>
+            <div className="health-fix-text">
+              <p className="health-fix-title">The page is gone for good</p>
+              <p className="health-fix-desc">
+                {onlyDirect}
+                Mark {manyDirect ? "these links" : "the link"} as no longer working. Visitors see a short notice instead of an error, and you can point them to a replacement link.
+              </p>
+            </div>
+            <div className="health-fix-act">
+              <Button size="sm" variant="danger" onClick={() => patchAll.mutate({ broken: true })} loading={busy("broken")} disabled={patchAll.isPending}>
+                Mark as no longer working
+              </Button>
+            </div>
+          </li>
+        ) : null}
         <li>
           <div className="health-fix-text">
             <p className="health-fix-title">It works for people</p>
@@ -480,12 +506,14 @@ export function HealthPage() {
     },
     onSuccess: (r, item) => {
       refresh();
-      const state = r.check?.state ?? "unchecked";
+      // The link's own destination, or another address of it that this row is about.
+      const check = [r.check, ...r.routed].find((c) => c?.target === item.target);
+      const state = check?.state ?? "unchecked";
       const host = hostOf(item.target);
-      if (r.check?.confirmedAt) toast.info(`${host} still refuses automated checks`, { description: "It stays listed as working, confirmed by a person." });
-      else if (state === "ok") toast.success(`${host} is working`, { description: r.check?.ms ? `Loaded in ${num(r.check.ms)} ms.` : undefined });
+      if (check?.confirmedAt) toast.info(`${host} still refuses automated checks`, { description: "It stays listed as working, confirmed by a person." });
+      else if (state === "ok") toast.success(`${host} is working`, { description: check?.ms ? `Loaded in ${num(check.ms)} ms.` : undefined });
       else if (state === "blocked") toast.info(`${host} refuses automated checks`, { description: "People can usually still open it." });
-      else toast.error(`${host}: ${problemText(r.check?.problem ?? null, r.check?.httpStatus ?? null) || STATE_LABEL[state]}`);
+      else toast.error(`${host}: ${problemText(check?.problem ?? null, check?.httpStatus ?? null) || STATE_LABEL[state]}`);
     },
     onError: (e) => toast.error(errorOf(e)),
   });

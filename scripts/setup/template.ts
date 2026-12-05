@@ -198,14 +198,18 @@ ${routes}
   // only call this API with the caller's own key. Uncomment, then deploy.
   // Without it, /api/mcp/code says so and the standard /api/mcp works as before.
   // "worker_loaders": [{ "binding": "LOADER" }],
-  // Optional: Workers AI suggests slugs and writes social previews in the link
-  // form (src/worker/ai.ts). 10,000 neurons a day are free on every plan; a
-  // suggestion uses a few. Uncomment to turn it on.
+  // Optional: Workers AI suggests slugs and tags and writes social previews in the
+  // link form (src/worker/ai.ts), and can open the weekly digest with a short
+  // summary (off until you turn it on in Settings). 10,000 neurons a day are free
+  // on every plan; a suggestion uses a few. Uncomment to turn it on.
   // "ai": { "binding": "AI" },
   // Optional: a weekly backup to R2 (src/worker/backup.ts), Sundays from 04:00 UTC,
   // keeping the newest eight. Create the bucket first:
   // npx wrangler r2 bucket create shorthop-backups
   // "r2_buckets": [{ "binding": "BACKUPS", "bucket_name": "shorthop-backups" }],
+  // Optional: links that serve an uploaded file, such as a PDF (src/worker/files.ts).
+  // Create a bucket (npx wrangler r2 bucket create shorthop-files) and add it to
+  // the list above: { "binding": "FILES", "bucket_name": "shorthop-files" }
   // Exact click limits: one counter per capped link, used only by links with a
   // limit (src/worker/click-cap.ts). SQLite-backed, so it works on the Free plan.
   "durable_objects": {
@@ -259,6 +263,10 @@ ${sendEmail}
     // subdomains too; only when every one of them serves HTTPS, since browsers
     // keep it for a year.
     "HSTS": ${j(c.hsts)},
+    // Optional, with the AI binding above: the ID of an AI Gateway on this account.
+    // Workers AI requests then go through it: a repeated suggestion comes from its
+    // cache, and it shows their use (docs/CLOUDFLARE-FREE-TIER.md).
+    // "AI_GATEWAY_ID": "shorthop",
     // Digest and alert delivery: ${PROVIDERS.join(", ")}.
     // Settings → Weekly digest → Set up email overrides the provider and sender
     // without a deploy. API keys and URLs are secrets (docs/SETUP.md#email).

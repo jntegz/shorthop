@@ -3,15 +3,18 @@ import { z } from "zod";
 import { HOSTNAME_RE } from "../../shared/domains";
 import { NOT_FOUND_IMAGE_MAX_BYTES } from "../../shared/not-found";
 import { can } from "../../shared/permissions";
-import { deadLinkSchema, mailSettingsSchema, notFoundSchema, purgeDomainSchema, settingsSchema, turnstileSchema, twoFactorRuleSchema } from "../../shared/schemas";
+import { deadLinkSchema, digestSettingsSchema, historySettingsSchema, mailSettingsSchema, notFoundSchema, purgeDomainSchema, settingsSchema, turnstileSchema, twoFactorRuleSchema } from "../../shared/schemas";
 import { validateUtmTemplate } from "../../shared/target";
 import type { MailSetupDTO, PurgeDomainDTO, SettingsDTO, TurnstileDTO } from "../../shared/types";
 import { aeAvailable } from "../ae";
 import { readCapped } from "../body";
 import { accessConfigured, adminAuthMode, fullTokenScope, seesMisses } from "../auth";
 import { getDefaultUtm, getSetting, nowSec, setSettingStmt, statsSince } from "../db";
+import { historyPolicy, saveHistoryPolicy } from "../history";
 import { getDeadLinkPage, saveDeadLinkSettings } from "../dead-link";
+import { aiAvailable } from "../ai";
 import { digestData, renderDigest, runDigest } from "../digest";
+import { DIGEST_AI_KEY, digestAiOn, digestLines } from "../digest-ai";
 import { autoClearDemo, clearDemo, demoStatus } from "../demo";
 import { checkDomain } from "../dns-check";
 import { purgeDomain } from "../domain-purge";
@@ -24,6 +27,7 @@ import { pendingRollup } from "../rollup";
 import { clearSessionCookie, loginConfig, revokeAllSessions, securitySummary } from "../session";
 import { saveTurnstileStmt, turnstileSecret, turnstileSettings } from "../turnstile";
 import { peopleWithoutTwoFactor, setTwoFactorRequiredStmt, twoFactorRequired } from "../two-factor";
+import { withinLimit } from "./previews";
 
 /** The two-factor rule for Settings → Security, and who doesn't have it yet. */
 async function twoFactorRule(env: Env): Promise<{ require2fa: boolean; peopleWithout2fa: number }> {
@@ -51,7 +55,7 @@ export const settingsApi = new Hono<AppEnv>()
     // Login activity is for admins in the admin, not for a key or token that may sit in a script or on a phone.
     const actor = c.get("actor");
     const admin = actor.role === "admin" && actor.via === "session";
-    const [defaultUtm, lastRolled, rollupPending, lastDigestWeek, security, perDomain, demo, since] = await Promise.all([
+    const [defaultUtm, lastRolled, rollupPending, lastDigestWeek, security, perDomain, demo, since, digestAi, history] = await Promise.all([
       getDefaultUtm(c.env.DB),
       getSetting(c.env.DB, "last_rolled"),
       pendingRollup(c.env),
@@ -60,6 +64,8 @@ export const settingsApi = new Hono<AppEnv>()
       c.env.DB.prepare("SELECT domain, COUNT(*) AS n FROM links GROUP BY domain").all<{ domain: string; n: number }>(),
       demoStatus(c.env.DB),
       statsSince(c.env.DB),
+      digestAiOn(c.env),
+      historyPolicy(c.env.DB),
     ]);
     const list = configuredDomains(c.env);
     const digest = mailerStatus(applyMailSettings(c.env, await mailSettings(c.env.DB)));
@@ -75,6 +81,8 @@ export const settingsApi = new Hono<AppEnv>()
       lastRolled,
       rollupPending,
       lastDigestWeek,
+      digestAi,
+      history,
       digestTo: admin ? c.env.DIGEST_TO : null,
       digestProvider: providerName(digest.provider),
       // It names the secrets that are missing: not for a key or token (like /settings/mail).
@@ -166,6 +174,23 @@ export const settingsApi = new Hono<AppEnv>()
 
   .post("/health/test-alert", async (c) => c.json(await checkAndAlert(c.env, new Date(), true)))
 
+  // How long deleted links and earlier versions are kept. What a shorter time no longer covers goes at the next daily cleanup.
+  .put("/history", validate("json", historySettingsSchema), async (c) => {
+    const history = c.req.valid("json");
+    await saveHistoryPolicy(c.env.DB, history);
+    console.log(JSON.stringify({ message: "link history settings changed", ...history, by: c.get("identity") }));
+    return c.json({ history });
+  })
+
+  // Whether the digest opens with lines written by Workers AI (src/worker/digest-ai.ts).
+  .put("/digest", validate("json", digestSettingsSchema), async (c) => {
+    const { aiSummary } = c.req.valid("json");
+    if (aiSummary && !aiAvailable(c.env)) return c.json({ error: "Workers AI isn't set up: add the AI binding (docs/CLOUDFLARE-FREE-TIER.md)." }, 501);
+    await setSettingStmt(c.env.DB, DIGEST_AI_KEY, aiSummary ? "1" : "0").run();
+    console.log(JSON.stringify({ message: aiSummary ? "digest AI summary on" : "digest AI summary off", by: c.get("identity") }));
+    return c.json({ aiSummary });
+  })
+
   .get("/digest/preview", async (c) => {
     // The digest lists each website's revenue, missed visits and broken destinations:
     // each part only for people who may see it elsewhere in the admin.
@@ -178,7 +203,9 @@ export const settingsApi = new Hono<AppEnv>()
       notWorking: can(actor, "health.manage") ? raw.notWorking : [],
     };
     const { primary } = domainsOf(c.env);
-    return c.json({ ...renderDigest(data, new URL(c.req.url).origin, primary), week: data.week });
+    // Written from what this person may see, so it can differ from the email's. On the same budget as the link form's suggestions.
+    const lines = (await digestAiOn(c.env)) && (await withinLimit(c.env, `ai:${c.get("identity")}`)) ? await digestLines(c.env, data, primary) : [];
+    return c.json({ ...renderDigest(data, new URL(c.req.url).origin, primary, lines), week: data.week });
   })
 
   .post("/digest/test", async (c) => {

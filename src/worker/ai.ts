@@ -1,15 +1,23 @@
-// Optional Workers AI (an `AI` binding): suggests slugs for a destination and
-// writes a social preview's title and description from the page's own. The
-// page is read the way "Start from the destination's preview" reads it
-// (fetchDestinationPreview: public hosts only, size and time capped); only its
-// address, title and description go to the model, which runs on your own
-// Cloudflare account. Without the binding, the admin hides the buttons.
+// Optional Workers AI (an `AI` binding): suggests slugs and tags for a
+// destination and writes a social preview's title and description from the
+// page's own. The page is read the way "Start from the destination's preview"
+// reads it (fetchDestinationPreview: public hosts only, size and time capped);
+// only its address, title and description go to the model (for tags, with the
+// workspace's own tags), which runs on your own Cloudflare account. The weekly
+// digest's opening lines are in src/worker/digest-ai.ts. Without the binding,
+// the admin hides all of it.
+//
+// With AI_GATEWAY_ID set, requests go through that AI Gateway on the same
+// account: a repeated suggestion comes from its cache instead of using neurons.
 
 import { PREVIEW_DESCRIPTION_MAX, PREVIEW_TITLE_MAX } from "../shared/preview";
 import { validateSlug } from "../shared/slug";
 
 /** Small and cheap: a suggestion costs a few of the 10,000 free neurons a day. */
 export const AI_MODEL = "@cf/meta/llama-3.2-3b-instruct";
+
+/** How long an AI Gateway may answer for the same page from its cache. */
+const SUGGESTION_CACHE_SEC = 86_400;
 
 type AiEnv = Env & { AI?: Ai };
 
@@ -41,17 +49,30 @@ function parseAnswer(out: unknown): Record<string, unknown> {
   }
 }
 
-async function ask(env: Env, system: string, user: string, schema: Record<string, unknown>): Promise<Record<string, unknown>> {
+/** One question to the model, answered as JSON. `gateway` says how an AI Gateway (if AI_GATEWAY_ID names one) treats it. */
+export async function ask(
+  env: Env,
+  system: string,
+  user: string,
+  schema: Record<string, unknown>,
+  { maxTokens = 200, gateway = { cacheTtl: SUGGESTION_CACHE_SEC } }: { maxTokens?: number; gateway?: Omit<GatewayOptions, "id"> } = {},
+): Promise<Record<string, unknown>> {
   const ai = (env as AiEnv).AI;
   if (!ai) throw new Error("Workers AI isn't set up");
-  const out = await (ai as unknown as { run: (model: string, input: unknown) => Promise<unknown> }).run(AI_MODEL, {
-    messages: [
-      { role: "system", content: system },
-      { role: "user", content: user },
-    ],
-    response_format: { type: "json_schema", json_schema: schema },
-    max_tokens: 200,
-  });
+  const gatewayId = env.AI_GATEWAY_ID?.trim();
+  const options: AiOptions[] = gatewayId ? [{ gateway: { ...gateway, id: gatewayId } }] : [];
+  const out = await (ai as unknown as { run: (model: string, input: unknown, ...options: AiOptions[]) => Promise<unknown> }).run(
+    AI_MODEL,
+    {
+      messages: [
+        { role: "system", content: system },
+        { role: "user", content: user },
+      ],
+      response_format: { type: "json_schema", json_schema: schema },
+      max_tokens: maxTokens,
+    },
+    ...options,
+  );
   return parseAnswer(out);
 }
 
@@ -79,6 +100,25 @@ export async function suggestSlugs(env: Env, page: PageFacts): Promise<string[]>
     )
     .filter((s) => s.length >= 2 && !validateSlug(s, "native"));
   return [...new Set(clean)].slice(0, 3);
+}
+
+/** Tags the model chooses from: the most used ones, so a long list stays a short prompt. */
+const MAX_TAGS_OFFERED = 100;
+
+/** Up to three of the workspace's own tags (`tags`, most used first) that fit the page. Never a new one. */
+export async function suggestTags(env: Env, page: PageFacts, tags: readonly string[]): Promise<string[]> {
+  const offered = tags.slice(0, MAX_TAGS_OFFERED);
+  if (!offered.length) return [];
+  const answer = await ask(
+    env,
+    'You label short links. Reply with JSON {"tags": [...]} holding the tags from the list that fit the page, at most three, the best first. Copy them exactly as they are in the list. Never make one up; when none fits, reply with an empty list.',
+    `${facts(page)}\nTags: ${offered.join(", ")}`,
+    { type: "object", properties: { tags: { type: "array", items: { type: "string" } } }, required: ["tags"] },
+  );
+  const known = new Map(offered.map((t) => [t.toLowerCase(), t]));
+  const raw = Array.isArray(answer.tags) ? answer.tags : [];
+  const picked = raw.flatMap((t) => known.get(String(t).trim().replace(/^#/, "").toLowerCase()) ?? []);
+  return [...new Set(picked)].slice(0, 3);
 }
 
 /** A social preview's title and description, within the preview limits. */

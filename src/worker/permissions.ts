@@ -123,7 +123,13 @@ export const RULES: Record<string, Rule> = {
   "POST /previews/images": need({ any: ["links.create", "links.edit"] }),
   "POST /previews/fetch": need({ any: ["links.create", "links.edit"] }),
   "POST /previews/ai/slug": need({ any: ["links.create", "links.edit"] }),
+  "POST /previews/ai/tags": need({ any: ["links.create", "links.edit"] }),
   "POST /previews/ai/preview": need({ any: ["links.create", "links.edit"] }),
+  // Files behind links (src/worker/files.ts): uploading one is part of making a link. How much is stored, and deleting what no link uses, is for whoever manages the workspace.
+  "POST /files": need({ any: ["links.create", "links.edit"] }),
+  "GET /files": need("settings.manage"),
+  "PUT /files/settings": need("settings.manage"),
+  "POST /files/free": need("settings.manage"),
   "GET /utm-presets": signedIn,
   "POST /utm-presets": need("settings.manage"),
   "PUT /utm-presets/:id": need("settings.manage"),
@@ -155,6 +161,9 @@ export const RULES: Record<string, Rule> = {
   "GET /settings/health": need("settings.manage"),
   "GET /settings/version": need("settings.manage"),
   "POST /settings/health/test-alert": need("settings.manage"),
+  // Shortening it deletes history for good: admins, from a signed-in session.
+  "PUT /settings/history": session("admin"),
+  "PUT /settings/digest": need("settings.manage"),
   // The digest shows click statistics.
   "GET /settings/digest/preview": need({ all: ["settings.manage", "stats.view"] }),
   "POST /settings/digest/test": need("settings.manage"),

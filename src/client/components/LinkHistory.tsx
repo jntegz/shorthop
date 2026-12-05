@@ -3,7 +3,8 @@ import { ArrowRight, Flag, History, Pencil, Plus, RotateCcw, Trash2, Upload, typ
 import { useState } from "react";
 import { toast } from "sonner";
 import { splitKey } from "../../shared/domains";
-import { BOOLEAN_FIELDS, diffSnapshots, FIELD_LABEL, MONITOR_LABEL, type FieldChange, type HistoryAction, type HistoryField, type Snapshot } from "../../shared/history";
+import { fileSize, parseFile } from "../../shared/files";
+import { BOOLEAN_FIELDS, diffSnapshots, FIELD_LABEL, MONITOR_LABEL, snapshotOfLink, type FieldChange, type HistoryAction, type HistoryField, type Snapshot } from "../../shared/history";
 import { parsePreview } from "../../shared/preview";
 import { describeRouting, parseRouting } from "../../shared/routing";
 import type { LinkDTO, VersionDTO } from "../../shared/types";
@@ -26,30 +27,6 @@ const ACTION: Record<HistoryAction, { icon: LucideIcon; label: string; tone: str
   baseline: { icon: Flag, label: "History started", tone: "bg-surface-2 text-muted" },
 };
 
-/** The current link as a snapshot, to compare versions with. */
-export function snapshotOfLink(l: LinkDTO): Snapshot {
-  return {
-    target: l.target,
-    active: l.active ? 1 : 0,
-    expires_at: l.expiresAt,
-    utm: l.utm ? 1 : 0,
-    utm_template: l.utmTemplate,
-    pass_query: l.passQuery ? 1 : 0,
-    title: l.title,
-    tags: l.tags.join(","),
-    notes: l.notes,
-    broken: l.broken ? 1 : 0,
-    replacement: l.replacement ? `${l.replacement.domain}/${l.replacement.slug}` : null,
-    off_redirect: l.offRedirect === "home" ? "home" : l.offRedirect ? `${l.offRedirect.domain}/${l.offRedirect.slug}` : null,
-    monitor: l.neverCheck ? 2 : l.monitor ? 1 : 0,
-    routing: l.routing ? JSON.stringify(l.routing) : null,
-    preview: l.preview ? JSON.stringify(l.preview) : null,
-    // Only the history's fingerprints are comparable; "set" vs null is enough here.
-    password_hash: l.protected ? "set" : null,
-    max_clicks: l.maxClicks,
-  };
-}
-
 export function actorName(actor: string): string {
   if (actor === "api-token") return "API token";
   if (actor.startsWith("api-token · ")) return `API token · ${actor.slice("api-token · ".length)}`;
@@ -63,7 +40,7 @@ function Value({ field, value, old }: { field: HistoryField; value: Snapshot[His
   if (BOOLEAN_FIELDS.has(field)) return <span className={cls}>{value ? "On" : "Off"}</span>;
   if (field === "monitor") return <span className={cls}>{MONITOR_LABEL[Number(value ?? 1)] ?? "On"}</span>;
   if (value === null || value === "") {
-    const none = field === "expires_at" ? "Never" : field === "routing" || field === "preview" ? "Off" : field === "password_hash" ? "None" : field === "max_clicks" ? "No limit" : field === "replacement" ? "None" : field === "off_redirect" ? "Not-found page" : field === "utm_template" ? "Default" : "Empty";
+    const none = field === "expires_at" ? "Never" : field === "routing" || field === "preview" || field === "file" ? "Off" : field === "password_hash" ? "None" : field === "max_clicks" ? "No limit" : field === "replacement" ? "None" : field === "off_redirect" ? "Not-found page" : field === "utm_template" ? "Default" : "Empty";
     return <span className={cn(cls, "italic")}>{none}</span>;
   }
   if (field === "password_hash") return <span className={cls}>{value ? "Set" : "None"}</span>;
@@ -71,6 +48,10 @@ function Value({ field, value, old }: { field: HistoryField; value: Snapshot[His
   if (field === "preview") {
     const p = parsePreview(String(value));
     return <span className={cls}>{p ? `“${p.title}”${p.image ? " with image" : ""}` : "Off"}</span>;
+  }
+  if (field === "file") {
+    const file = parseFile(value === undefined ? null : String(value));
+    return <span className={cls}>{file ? `${file.name} (${fileSize(file.size)})${file.download ? ", always saved" : ""}` : "Off"}</span>;
   }
   if (field === "routing") return <span className={cls}>{describeRouting(parseRouting(String(value)))}</span>;
   if (field === "expires_at") return <span className={cls}>{whenFull(Number(value))}</span>;
@@ -259,9 +240,9 @@ export function LinkHistory({ link }: { link: LinkDTO }) {
                     {changes.length ? (
                       <ChangeList changes={changes} />
                     ) : v.action === "create" || v.action === "import" || v.action === "baseline" ? (
-                      <p className="mt-1 truncate text-xs text-muted" title={v.snapshot.target}>
-                        {v.action === "baseline" ? "As it was when history began: " : "Pointing to "}
-                        <span className="font-mono text-xs">{v.snapshot.target}</span>
+                      <p className="mt-1 truncate text-xs text-muted" title={parseFile(v.snapshot.file)?.name ?? v.snapshot.target}>
+                        {v.action === "baseline" ? "As it was when history began: " : parseFile(v.snapshot.file) ? "Opening the file " : "Pointing to "}
+                        <span className="font-mono text-xs">{parseFile(v.snapshot.file)?.name ?? v.snapshot.target}</span>
                       </p>
                     ) : v.action === "delete" ? (
                       <p className="mt-1 text-xs text-muted">The link was removed; it was brought back later.</p>

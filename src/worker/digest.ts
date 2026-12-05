@@ -14,6 +14,7 @@ import { domainsOf } from "./domains";
 import { MailerError, mailerStatus, sendMail, withMailSettings } from "./mailer";
 import { ON_SITE } from "./web/queries";
 import { runRollup } from "./rollup";
+import { digestLines } from "./digest-ai";
 import { checkedSql, getCheckSettings } from "./link-check";
 import { ignoredMisses, missesCleared } from "./misses";
 
@@ -180,11 +181,15 @@ function delta(cur: number, prev: number): string {
 
 const fmt = (n: number) => n.toLocaleString("en-US");
 
-/** `origin` is where the admin lives (the admin host); links on `primary` are shown as "/slug", others as "domain/slug". */
+/**
+ * `origin` is where the admin lives (the admin host); links on `primary` are shown as "/slug", others as "domain/slug".
+ * `lines`: the opening lines Workers AI wrote (src/worker/digest-ai.ts), none when that's off.
+ */
 export function renderDigest(
   d: DigestData,
   origin: string,
   primary: string,
+  lines: readonly string[] = [],
 ): { subject: string; html: string; text: string } {
   const subject = `${primary} weekly: ${fmt(d.totals.clicks)} clicks (${delta(d.totals.clicks, d.previous.clicks)})`;
   const adminUrl = `${origin}/_admin/`;
@@ -193,6 +198,7 @@ export function renderDigest(
   const text = [
     `${APP_NAME} · ${primary} — week ${d.week} (${d.from} to ${d.to}, UTC)`,
     "",
+    ...(lines.length ? ["In short (written with AI from this week's figures):", ...lines.map((l) => `- ${l}`), ""] : []),
     `Clicks: ${fmt(d.totals.clicks)} (${delta(d.totals.clicks, d.previous.clicks)} vs previous week)`,
     `Daily uniques (sum): ${fmt(d.totals.uniques)}`,
     `Bots and previews: ${fmt(d.totals.bots)}`,
@@ -238,7 +244,15 @@ export function renderDigest(
 <div style="max-width:600px;margin:0 auto;background:#fff;border:1px solid #e7e5e4;border-radius:12px;padding:24px;">
   <div style="color:#6554c0;font-weight:700;font-size:14px;">${APP_NAME} · ${escapeHtml(primary)}</div>
   <h1 style="font-size:20px;margin:8px 0 4px;">Week ${escapeHtml(d.week)}</h1>
-  <div style="color:#57534e;font-size:13px;margin-bottom:16px;">${escapeHtml(d.from)} to ${escapeHtml(d.to)} (UTC)</div>
+  <div style="color:#57534e;font-size:13px;margin-bottom:16px;">${escapeHtml(d.from)} to ${escapeHtml(d.to)} (UTC)</div>${
+    lines.length
+      ? `
+  <div style="background:#f5f3ff;border-radius:8px;padding:12px 16px;margin-bottom:16px;">
+    <ul style="margin:0;padding-left:18px;font-size:14px;line-height:1.5;">${lines.map((l) => `<li>${escapeHtml(l)}</li>`).join("")}</ul>
+    <div style="font-size:12px;color:#57534e;margin-top:8px;">Written with AI from this week's figures.</div>
+  </div>`
+      : ""
+  }
   <table role="presentation" style="width:100%;border-collapse:separate;border-spacing:8px 0;margin:0 -8px 20px;"><tr>
     ${stat("Clicks", fmt(d.totals.clicks), `${delta(d.totals.clicks, d.previous.clicks)} vs last week`)}
     ${stat("Daily uniques", fmt(d.totals.uniques))}
@@ -335,7 +349,9 @@ export async function runDigest(baseEnv: Env, now: Date = new Date(), force = fa
   } catch (err) {
     console.error(JSON.stringify({ message: "rollup before digest failed", error: String(err) }));
   }
-  const { subject, html, text } = renderDigest(await digestData(env, now), `https://${domainsOf(env).admin}`, domainsOf(env).primary);
+  const data = await digestData(env, now);
+  const { admin, primary } = domainsOf(env);
+  const { subject, html, text } = renderDigest(data, `https://${admin}`, primary, await digestLines(env, data, primary));
   try {
     const result = await sendMail(env, {
       from: { email: env.DIGEST_FROM, name: APP_NAME },

@@ -3,6 +3,76 @@
 What changed in each Shorthop release, and what to do when you upgrade.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [2.0.5] - 2026-12-05
+
+The headline is **file links**: a short link that opens a file you upload, such as a pitch deck or a menu, which you can replace without changing the link. The release also lets admins choose how long link history is kept, adds tag suggestions and a digest summary from Workers AI, and fixes password-protected links and statistics pages, which since 2.0.4 refused the right password in Chrome.
+
+### Added: file links (optional)
+
+A short link can open an uploaded file instead of sending people to another address: a pitch deck, a menu, a CV. For installs with an R2 bucket bound as `FILES` ([docs/SETUP.md](docs/SETUP.md#files)); without it, nothing changes.
+
+- **Create one** by choosing **File** as the link type and dropping a file of up to 95 MB. PDFs, images, audio, video and plain text open in the browser, or are saved if you prefer; everything else is saved.
+- **The link stays the same when the file changes.** Replace it at any time; the link's history can bring an earlier version back.
+- **Each visit is one click,** however many requests a PDF viewer or video player makes. The address a visit leads to works for 12 hours, or 4 on a link with a visit limit; a player still reading after that stops instead of being counted again. Passwords, visit limits, end dates, Advanced tracking and webhooks work as on any link. Turning the link off, changing its password or replacing the file also ends the addresses visitors were given before.
+- **No surprise bill:** all files together may take 8 GB until you change it in Settings → General → **Files**, which also shows what's used and deletes files no link uses any more.
+- **In the API:** `POST /api/files?name=deck.pdf` with the file as the body, then `file: { key }` when creating or changing a link. `target` may be left out; it's the fallback address, the main site by default. Links carry a `file` field, webhooks name the file, the MCP tools show it (a new destination set through them replaces it), and `status=file` lists file links.
+
+The files themselves aren't in backups or exports, only which link opens which file. Destination checks leave file links out.
+
+**Upgrading:** one new database migration, applied by the deploy. File links are off until you turn them on: Settings → General → **Files** shows how, step by step, and so does [docs/SETUP.md](docs/SETUP.md#files).
+
+### Added: more from Workers AI (optional)
+
+For installs with the `AI` binding. Without it, nothing changes.
+
+- **Tag suggestions:** **Suggest** next to Tags in the link form picks up to three of your existing tags that fit the destination. It never makes up a new one, and leaves out tags you may not add. `POST /api/previews/ai/tags` does the same.
+- **An AI summary in the weekly digest,** off until you switch on **Start with a short AI summary** in Settings → Statistics & email → Weekly digest. Up to three sentences above the figures, marked as written with AI. The Worker works out the facts, and the model picks the ones that matter most. Its own wording is used only when it can't mean anything but the fact; otherwise the Worker's sentence is. If the model fails or is slow, the digest goes out as before. The week's figures, revenue included, go to Workers AI on your own account; nothing visitors can write does.
+- **AI Gateway:** set `AI_GATEWAY_ID` to a gateway on your account, and Workers AI requests go through it. A suggestion for the same page then comes from its cache for a day, and the dashboard shows what's used. Gateways log requests' text unless you switch that off; the digest's request asks the gateway not to log it or answer from its cache.
+
+### Added: you choose how long link history is kept
+
+Settings → Links → **Link history**, for admins. A deleted link can be restored for 30, 90 or 180 days, a year or forever, and earlier versions are kept for 90 days, a year, two years or forever. Until you choose, it stays as it was: 90 days and a year. A shorter time deletes what is older at the next daily cleanup, at 02:00 UTC. Links themselves are only deleted when someone deletes them.
+
+In the API: `PUT /settings/history` (admins, signed in), `history` in `GET /settings`, and `workspace.deletedDays` in `GET /me`.
+
+### Fixed
+
+- **Restoring deleted links past the newest 200:** after deleting more than that, the older ones couldn't be brought back although their history was still there. Every one can now, and Recently deleted shows them all, 200 at a time. `GET /deleted` takes `before` and answers with `next`.
+- **One very busy day stopped saved statistics.** A day with more than 10,000 combinations of link, country, device and source couldn't be saved, and the daily rollup tried it again every night without getting to the days after it. It is now saved with its totals right and only its smallest breakdown rows left out. Days still waiting are saved by the next runs, as far back as Analytics Engine keeps them (about 90 days). On Workers Free, a backlog with busy days is now caught up too.
+- **Two scheduled jobs finishing at the same moment** could erase each other's result, so System status showed the wrong one. It happened most easily on Mondays at 07:00 UTC, when the digest and the destination checks run together.
+- **Password-protected links and statistics pages didn't open in browsers such as Chrome** since 2.0.4: the right password answered "Something went wrong. Try again." The form is now recognised as the page's own, and forms on other sites are still refused.
+- **Searching links for more than 48 characters** answered with an error, because D1 refuses longer patterns. The links list and the CSV export now find text of any length.
+- **The history of a deleted link that had a password** showed its destination and notes, as they were before the password was set, to people who can't edit links. It's hidden now, also when the slug is used again.
+- **Switching a new link from Bio page back to Redirect** left your main site filled in as the destination.
+- **Removing a domain** also deletes its links' history, which nothing could restore from and which stayed in the database. Its shared statistics pages end too: an old address could show the statistics of a new link on the same slug.
+- **Stripe one-time payments failed from a site's second one on.** D1 refuses `LIKE` patterns over 50 bytes, and a Checkout Session id has about 66. The webhook answered 500, and the payment wasn't stored. Payments sent to the API under a long id, the payments search, and filters and reports by a long tag had the same problem. **Import past payments** in the connection's setup to bring in what was missed.
+- **Renewals and other payments that name no product were dropped** by a connection with a product filter when another site had a connection without one, also when that was another account of the provider. They are now left to the other site only when both connections share a secret or an event, and never when they renew a subscription the site has.
+- **Re-apply erasures** took the source off the revenue of the people it erased again.
+- **Only about three visitors were credited to a short link** when many people clicked it in the same second, because their click tokens were the same.
+- **Clicks from your own site** (the host of `FALLBACK_URL`) were "referral" instead of "site" in the click webhook, Advanced tracking and the credit of visits and payments.
+- **Destination checks that end at a short link** were counted as people.
+- **An import stopped at a slug longer than 96 characters** instead of reporting that row.
+- **Deleting a link could answer with an error after it was deleted,** without its webhook. Deleting or changing links while a bulk action runs no longer leaves a deleted link redirecting.
+- **Sorting links by clicks** took seconds with several thousand links.
+- **Logging out** works while the database doesn't.
+- **Link health on bio pages and smart routing:** for a dead button or route, **Fix** no longer offers to mark the whole link as no longer working or to change its main destination, and **Check now** reports on that address. Links that open a file or a bio page aren't offered as a destination to copy.
+- **Editing a link while someone else saves it** no longer throws away what you typed when the page reloads its data, and saving sends only what you changed. The form says when that happened.
+- **Link history** offered to restore a version whose bio page or QR design matched the link already, which the server then refused, and hid the button for one that differed only there.
+- **A full restore with a row too long for one statement** (a large setting, a long bio page in a link's history): D1 refused the statement, and with it the whole file. `scripts/restore-backup.ts` now writes such a row as an insert and updates that add the long text in parts, in one file.
+- **Sign out** on notice pages, such as "Your access is paused", now ends the session here too, and works with password-only sign-in, which has no Cloudflare Access page to go to.
+- **In Settings:** the UTM preview shows `{domain}`, **Remove** next to a domain is only there for admins, and the digest's recipient isn't called "Not set" when it's just not shown. A new Gumroad address asks first, since the old one stops working at once.
+
+### Security
+
+- **Gumroad: invented sales.** With an access token set, a ping for a sale that doesn't exist was stored as revenue, because Gumroad says so with HTTP 200 and not 404. It's refused again. A sale Gumroad can't confirm yet is listed and counts as 0 until it does, its visit reference comes from Gumroad, and it can't change a confirmed one. `site.payment` webhooks carry `payment.unverified`.
+- **A full restore forgot that deleted links and older versions had a password.** Brought back from Recently deleted, such a link was open to anyone, and people who can't edit links could see where it went. Backups now record it (manifest version 3), and a restore brings these links back turned off and locked.
+- **`identify` from your server without an email** made an email the visitor's browser had claimed count as your server's word, so a privacy request for that visitor could reach someone else's payments. What the server doesn't send is dropped when it first names a visitor.
+- **Names of people** can't hold line breaks, which added lines to the emails that name them.
+
+### Changed
+
+- On Workers Free, an import looks up 8 new destinations at Cloudflare's security DNS right away instead of 10. The half-hourly run does the rest, as before.
+
 ## [2.0.4] - 2026-11-24
 
 The headline is **two-factor sign-in**: an authenticator app with recovery codes, and passkeys that sign in on their own. The release also adds **Code Mode**, an optional second MCP server for Workers Paid, and fixes from a security review of sign-in, payments and webhooks. Read **Upgrading** before you update.
@@ -547,6 +617,7 @@ A new admin, and the features that make Shorthop a place to move your links to.
 
 First release.
 
+[2.0.5]: https://github.com/jntegz/shorthop/compare/v2.0.4...v2.0.5
 [2.0.4]: https://github.com/jntegz/shorthop/compare/v2.0.3...v2.0.4
 [2.0.3]: https://github.com/jntegz/shorthop/compare/v2.0.2...v2.0.3
 [2.0.2]: https://github.com/jntegz/shorthop/compare/v2.0.1...v2.0.2

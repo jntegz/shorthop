@@ -8,6 +8,7 @@ import type { ReactNode } from "react";
 import { Link } from "react-router";
 import { toast } from "sonner";
 import { DOWN_AFTER_FAILS, problemText, STATE_LABEL, type CheckState } from "../../../shared/link-check";
+import { fileSize, opensInBrowser } from "../../../shared/files";
 import { describeRouting } from "../../../shared/routing";
 import { IMPORT_SOURCE_LABEL, type LinkDTO } from "../../../shared/types";
 import { api, call, keys } from "../../api";
@@ -245,8 +246,16 @@ export function Facts({
   return (
     <Section title="Settings" className="ui-ld-facts" id="settings" aside={onEdit ? <TextButton onClick={onEdit}>Edit settings</TextButton> : undefined}>
       <dl className="ui-ld-facts-list">
-        <CheckFact link={link} onMarkBroken={onMarkBroken} />
-        <Fact label="Destination" wide>
+        {link.file ? null : <CheckFact link={link} onMarkBroken={onMarkBroken} />}
+        {link.file ? (
+          <Fact label="File" wide>
+            {link.file.name}
+            <span className="ui-ld-fact-sub">
+              {fileSize(link.file.size)}, {link.file.download || !opensInBrowser(link.file.type) ? "saved when someone opens the link" : "opens in the browser"}
+            </span>
+          </Fact>
+        ) : null}
+        <Fact label={link.file ? "Fallback address" : "Destination"} wide>
           {link.target ? (
             <a href={link.target} target="_blank" rel="noreferrer noopener" className="ui-ld-fact-link ui-ld-fact-url">
               {link.target}
@@ -270,18 +279,22 @@ export function Facts({
             <span className="ui-ld-fact-quiet">None</span>
           )}
         </Fact>
+        {link.file ? null : (
+          <>
         <Fact label="UTM tags">
           {link.utm ? (link.utmTemplate ? <>Custom template<span className="ui-ld-fact-sub ui-ld-fact-url">{link.utmTemplate}</span></> : "The workspace default") : <span className="ui-ld-fact-quiet">Off</span>}
         </Fact>
         <Fact label="Smart routing">{link.routing ? describeRouting(link.routing) : <span className="ui-ld-fact-quiet">Off: everyone goes to the destination</span>}</Fact>
+          </>
+        )}
         {can("clicks.view") ? <Fact label="Advanced tracking">{trackingFact(link)}</Fact> : null}
         <Fact label="Password">{link.protected ? "Protected: visitors enter a password first" : <span className="ui-ld-fact-quiet">None</span>}</Fact>
         {link.maxClicks ? <CapFact link={link} /> : <Fact label="Visit limit"><span className="ui-ld-fact-quiet">No limit</span></Fact>}
         <Fact label="Expires">
           {link.expiresAt ? <span className={expired ? "ui-ld-fact-warn" : undefined}>{expired ? `Expired ${whenFull(link.expiresAt)}` : whenFull(link.expiresAt)}</span> : <span className="ui-ld-fact-quiet">Never</span>}
         </Fact>
-        <Fact label="Social preview">{link.preview ? <>Custom: “{link.preview.title}”</> : <span className="ui-ld-fact-quiet">From the destination</span>}</Fact>
-        <Fact label="Query parameters">{link.passQuery ? "Passed on to the destination" : <span className="ui-ld-fact-quiet">Not passed on</span>}</Fact>
+        <Fact label="Social preview">{link.preview ? <>Custom: “{link.preview.title}”</> : <span className="ui-ld-fact-quiet">{link.file ? "None" : "From the destination"}</span>}</Fact>
+        {link.file ? null : <Fact label="Query parameters">{link.passQuery ? "Passed on to the destination" : <span className="ui-ld-fact-quiet">Not passed on</span>}</Fact>}
         {can("stats.view") && can("links.edit") ? (
           <Fact label="Shared statistics">
             {activeShares ? `${activeShares} working ${activeShares === 1 ? "page" : "pages"}` : <span className="ui-ld-fact-quiet">Not shared</span>}

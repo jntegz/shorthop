@@ -6,7 +6,7 @@
 
 **Short links on your own domain, and the paying customers they bring, in one Cloudflare Worker you own.**
 
-Put a link in a LinkedIn post or on a printed QR code, then see the clicks, the visits and the Stripe payment it led to. Shorthop runs in your own Cloudflare account, so no shortener's plan decides whether your links keep working or how much history you keep. It sets no cookies and stores no IP addresses, unless you switch on Advanced tracking for a link. For most people it fits in Cloudflare's free allowances.
+Put a link in a LinkedIn post or on a printed QR code, then see the clicks, the visits and the Stripe payment it led to. A link can also open a file you upload, such as a pitch deck or a menu, and you can replace the file without reprinting the code. Shorthop runs in your own Cloudflare account, so no shortener's plan decides whether your links keep working or how much history you keep. It sets no cookies and stores no IP addresses, unless you switch on Advanced tracking for a link. For most people it fits in Cloudflare's free allowances.
 
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/jntegz/shorthop)
 <br><sub>You don't need a terminal: Cloudflare's setup page asks only for an admin password. [What each field means](docs/SETUP.md#deploy-form) · Coming from Bitly, Rebrandly, Short.io or Dub? [Bring your links](#leaving-another-shortener)</sub>
@@ -39,6 +39,9 @@ What users of hosted shorteners keep running into, and what Shorthop does instea
 
 ## What's new in 2.0
 
+- **File links (2.0.5, optional):** a short link can open a file you upload instead of another page: a pitch deck, a menu or a CV, up to 95 MB. When the file changes, replace it and keep the link, even one already printed as a QR code. PDFs, images, audio and video open in the browser, the file stays in your own R2 bucket, and passwords, visit limits and statistics work as on any link. A PDF viewer reading in pieces still counts as one click. [How to turn it on](docs/SETUP.md#files)
+- **Link history kept as long as you need (2.0.5):** choose how long deleted links can be brought back (30 days to forever) and how long earlier versions are kept, in Settings → Links → Link history.
+- **More from Workers AI (2.0.5, optional):** **Suggest** picks up to three of your existing tags for a new link, and the weekly digest can open with a short summary of the week. The Worker works out every figure first, so a summary line can be plain but not wrong. Set `AI_GATEWAY_ID` to send the requests through an AI Gateway, which answers repeat suggestions from its cache.
 - **Two-factor sign-in and passkeys (2.0.4):** after the password, the login asks for a 6-digit code from an authenticator app, and ten one-time recovery codes cover a lost phone. A passkey (fingerprint, face or device PIN) signs in on its own. Admins can require two-factor sign-in for everyone and reset it for someone who lost their phone. It works without Cloudflare Access too. [How to set it up](docs/SETUP.md#two-factor)
 - **Code Mode for AI assistants (2.0.4, Workers Paid):** a second MCP server where the assistant writes JavaScript that calls your API in a sandbox without internet access, so a job over many links takes one run instead of dozens of tool calls. Every request uses the assistant's own key and its permissions. [How to turn it on](docs/SETUP.md#code-mode)
 - **Advanced tracking (2.0.3):** switch on a click log for one link, like an IP logger but on your own Cloudflare account and without any outside service. Each click shows the exact time, city and postal code, network and its name, Tor, VPN and hosting hints, device model and versions, languages, the full referrer and numbered repeat visits, in a list or on a map. Optionally the IP address (encrypted), a few values from the browser, an email-open pixel and an email on the first click. Admins set the rules, a purpose is required, and a guide in the admin walks through the GDPR side. [How it works](docs/ADVANCED-TRACKING.md)
@@ -47,7 +50,7 @@ What users of hosted shorteners keep running into, and what Shorthop does instea
 - **Campaign reports:** one read-only page for a tag or a set of links, optionally with revenue, for sponsors and clients.
 - **Leave another shortener in minutes:** import from Bitly, Rebrandly, Short.io or Dub by file or straight from their API, and move the links onto your domain.
 - **Backups:** everything in one ZIP, plus a weekly copy to R2.
-- **AI assistants:** create links and read statistics from Claude Code, Cursor or VS Code through an MCP server, or install the skill with `npx skills add jntegz/shorthop`. The admin also has an API reference, and Workers AI can suggest slugs and previews if you turn it on.
+- **AI assistants:** create links and read statistics from Claude Code, Cursor or VS Code through an MCP server, or install the skill with `npx skills add jntegz/shorthop`. The admin also has an API reference, and Workers AI can suggest slugs, tags and previews if you turn it on.
 - **Live map and click heatmap:** see where clicks come from right now, and the hours your audience clicks, so you know when to post. A new `link.clicked` webhook sends each click to your own tools.
 - **Bio pages:** a link-in-bio page whose buttons are your own short links, so every tap is counted.
 - **Safety:** a warning page before destinations Cloudflare flags as malware or phishing.
@@ -63,14 +66,15 @@ Earlier releases are in the [changelog](CHANGELOG.md).
 - **Several domains:** each short domain has its own slugs and stats. The admin can live on the primary domain or on a separate host.
 - **Admin at `/_admin`:** create, edit, disable, expire, tag and search links, with custom slugs and a live preview of the short link. Select links to enable, disable, tag or delete them together, and rename or merge tags.
 - **Bio pages:** a link can be a link-in-bio page instead of a redirect, with buttons to your own short links or any address, short texts, section titles, social icons, a share panel and your own colours.
+- **File links (optional):** a link can open an uploaded PDF, image, video or document of up to 95 MB, kept in your own R2 bucket. Replace the file without changing the link. Passwords, visit limits and statistics work as on any link.
 - **Smart routing:** rules by device (iPhone & iPad, Android, desktop, other) and country, first match wins, with A/B splits across up to 10 weighted destinations. A simulator in the editor, and results per rule and variant on the link page. Bots and previews get the default destination; no cookies.
-- **Social previews:** your own title, description and image for LinkedIn, Slack, X, iMessage and other link previews, with mockups while you edit. Workers AI can suggest slugs and write the preview (optional).
+- **Social previews:** your own title, description and image for LinkedIn, Slack, X, iMessage and other link previews, with mockups while you edit. Workers AI can suggest slugs and tags and write the preview (optional).
 - **UTM builder:** one field per parameter, saved presets, and a preview of the URL visitors land on.
 - **QR studio:** colours with a contrast check, dot and corner shapes, a logo, frames with a caption, a live scan test, SVG or PNG up to 4096 px, print sheets, and a ZIP of every link's code. Scans count as their own source.
 - **Password-protected links and click limits:** visitors enter a password first, or a link stops after a set number of clicks, counted exactly by a Durable Object. Bots and previews don't count.
 - **Links that no longer work:** mark one as retired and pick a replacement. Visitors get a page with a button to it, or are sent on to your site after a few seconds. Unknown slugs get your own 404 page, in light and dark.
 - **Unsafe destinations:** a destination Cloudflare's security DNS flags as malware or phishing gets a warning page before the redirect. Every destination counts: the link's own and each one its routing rules send visitors to. "I trust this destination" lifts it.
-- **Link history:** every change is saved as a version with who made it, and any earlier version can be restored. Deleted links can be brought back for 90 days.
+- **Link history:** every change is saved as a version with who made it, and any earlier version can be restored. Deleted links can be brought back for 90 days, or as long as you choose in Settings.
 - **Import and export:** import from Bitly, Rebrandly, Short.io or Dub by their API or their CSV export (old click counts are kept), or any CSV. Export links as CSV, or as JSON with every setting for another Shorthop.
 
 ### Sharing statistics
@@ -118,7 +122,7 @@ Earlier releases are in the [changelog](CHANGELOG.md).
 - **Missed visits:** a report of slugs people tried that don't exist, with scanners and bots kept apart, so you can create the link someone mistyped, send the path to an existing link, or ignore it for good (the ignored list exports and imports as CSV).
 - **System status:** setup checks for storage, analytics, email, domains and sign-in, each with the command that fixes it, the version you run, and an alert email when something breaks.
 - **Backups:** Settings → General → Backup downloads every table as one ZIP, without secrets; bind an R2 bucket for a copy every week ([how](docs/SETUP.md#backup)).
-- **Weekly digest and alerts:** by Cloudflare Email Service, Resend, Emailit, Postmark, SendGrid, Mailgun, any other JSON email API, or a signed webhook. The digest lists each site's visitors and revenue too.
+- **Weekly digest and alerts:** by Cloudflare Email Service, Resend, Emailit, Postmark, SendGrid, Mailgun, any other JSON email API, or a signed webhook. The digest lists each site's visitors and revenue too. With Workers AI, it can start with a short summary (off by default).
 
 ### People, automation and appearance
 
@@ -242,7 +246,7 @@ Read the [changelog](CHANGELOG.md)'s Upgrading notes for each version first.
 
 ## Costs
 
-Shorthop doesn't assume a paid plan. On Workers Free you get 100,000 requests a day, 1,000 KV writes a day (each link save is one), and 10 ms of CPU per request; the setup tunes the admin password hash to fit. Cloudflare Access is free for up to 50 users, and Email Service is free when sending to a verified address in your own account. Workers Paid ($5/month) raises the limits. See [docs/CLOUDFLARE-FREE-TIER.md](docs/CLOUDFLARE-FREE-TIER.md) for every service and its allowance.
+Shorthop doesn't assume a paid plan. On Workers Free you get 100,000 requests a day, 1,000 KV writes a day (each link save is one), and 10 ms of CPU per request; the setup tunes the admin password hash to fit. Cloudflare Access is free for up to 50 users, and Email Service is free when sending to a verified address in your own account. Workers Paid ($5/month) raises the limits. File links keep their files in R2, whose free allowance includes 10 GB of storage; Shorthop stops new uploads at 8 GB until you raise that, which leaves room for the weekly backups. See [docs/CLOUDFLARE-FREE-TIER.md](docs/CLOUDFLARE-FREE-TIER.md) for every service and its allowance.
 
 On Free, the daily requests are a hard cap for the whole account: once they're used up, every short link fails until midnight UTC, and anyone can use them up by sending requests. Add a rate-limiting rule ([SECURITY.md](SECURITY.md#daily-cap)), and choose Paid if your links must not go down.
 
@@ -314,6 +318,7 @@ npm run types            # then regenerate worker-configuration.d.ts
 | `DIGEST_FROM`, `DIGEST_TO` | var | Sender and the only recipient of the digest and alerts |
 | `DIGEST_MAILGUN_DOMAIN`, `DIGEST_MAILGUN_REGION` | var | Mailgun only |
 | `DIGEST_CUSTOM_AUTH`, `DIGEST_CUSTOM_BODY` | var | Custom email API only, optional: auth header and JSON body template ([docs/SETUP.md](docs/SETUP.md#custom)) |
+| `AI_GATEWAY_ID` | var | Optional, with the `AI` binding: the ID of an AI Gateway on your account that Workers AI requests go through. Commented out in the config template |
 | `SAFETY_DNS` | var | `off` makes no lookups at Cloudflare's security DNS (the unsafe-destination warning). Anything else, or unset: on |
 | `DEV_AUTH_BYPASS` | var | `1` only in `.dev.vars`: skips Access on localhost. Ignored on any other host |
 | `DEV_AUTH_EMAIL` | var | With `DEV_AUTH_BYPASS` only: see the admin as this person from Settings → People. Empty: an owner |
@@ -327,15 +332,17 @@ npm run types            # then regenerate worker-configuration.d.ts
 | `RESEND_API_KEY`, `EMAILIT_API_KEY`, `POSTMARK_API_KEY`, `SENDGRID_API_KEY`, `MAILGUN_API_KEY` | secret | Each provider's own API key. An older `DIGEST_API_KEY` still works, for the provider named in `DIGEST_PROVIDER` only |
 | `DIGEST_CUSTOM_URL`, `DIGEST_CUSTOM_API_KEY` | secret | Custom email API only: HTTPS endpoint and key |
 | `DIGEST_WEBHOOK_URL`, `DIGEST_WEBHOOK_SECRET` | secret | Webhook endpoint and its HMAC key |
-| `AI` | binding | Optional Workers AI, for slug and preview suggestions. Commented out in the config template |
+| `AI` | binding | Optional Workers AI, for slug, tag and preview suggestions and the digest's AI summary. Commented out in the config template |
 | `BACKUPS` | binding | Optional R2 bucket for the weekly backup. Commented out in the config template |
+| `FILES` | binding | Optional R2 bucket for links that open an uploaded file ([setup](docs/SETUP.md#files)) |
 
 ## How requests are routed
 
 | Path | Handled by |
 |---|---|
-| `/{slug}` | KV lookup of `<domain>/<slug>`, then a 302 (to the destination smart routing picks), a bio page, or the 404 page (logged as a miss). A destination Cloudflare flags gets a warning page first. A password-protected link shows its password form first (POST to the same path); a link at its click limit shows a "limit reached" page; preview crawlers get the link's social preview. A link marked "no longer working" gets a 410 page: a button to its replacement link, or, without a usable one, a redirect after a few seconds to the site set in Settings |
+| `/{slug}` | KV lookup of `<domain>/<slug>`, then a 302 (to the destination smart routing picks, or to a file link's signed `/_f/` address), a bio page, or the 404 page (logged as a miss). A destination Cloudflare flags gets a warning page first. A password-protected link shows its password form first (POST to the same path); a link at its click limit shows a "limit reached" page; preview crawlers get the link's social preview. A link marked "no longer working" gets a 410 page: a button to its replacement link, or, without a usable one, a redirect after a few seconds to the site set in Settings |
 | `/_og/<key>` | An uploaded social-preview image. Also served on `ADMIN_HOST`, for the editor |
+| `/_f/<slug>/<signature>/<name>` | The file behind a file link, from R2, with range requests. The address is signed for the click that was sent there: it works for 12 hours (4 on a link with a visit limit, and 30 minutes on one with a password in a browser that hasn't entered it), and then leads back to the short link, except for a part of a file, which is refused. The link is read again each time, so turning it off ends it too. Only types that can't run scripts open in the browser; everything else is saved |
 | `/_t/script.js` | The website analytics script, on every host (CORS `*`, cached an hour) |
 | `/_t/e` | Its collector: one event per POST. The Origin and page must belong to the site, bots are dropped, and `COLLECT_LIMITER` brakes floods per network |
 | `/_pay/<provider>/<connection>` | Payment webhooks, checked with the connection's secret; each event is processed once. `PUBLIC_LIMITER` per network before any lookup |
@@ -387,6 +394,7 @@ src/worker/health.ts       System status, setup checks and alert emails
 src/worker/version.ts      the running version and the newest release (System status)
 src/worker/mcp.ts          the MCP server and the JSON-RPC envelope it shares with Code Mode (mcp-code.ts); openapi.ts: the API catalog and openapi.json
 src/worker/backup.ts       full backups and the weekly copy to R2
+src/worker/files.ts        files behind links: storing them in R2 and their signed addresses
 src/worker/safety.ts       the unsafe-destination lookup at Cloudflare's security DNS
 src/worker/import/         reading links from Bitly, Rebrandly, Short.io and Dub
 src/worker/api/            links, stats, settings, checks, previews, UTM, QR, webhooks, people, keys, shares and sites routes
@@ -440,6 +448,9 @@ Yes. Settings → API, MCP & webhooks has the setup for Claude Code, Cursor and 
 
 **What if Cloudflare flags one of my destinations?**
 New and changed destinations, including the ones routing rules send visitors to, are checked at Cloudflare's security DNS. Imports are checked as they arrive, as far as the request's share of lookups goes, and the rest in the next half-hourly runs. A flagged one shows visitors a warning page with a "Continue anyway" link instead of redirecting, and the link is marked in the admin. If you know the site is fine, choose **I trust this destination** in the link form. `SAFETY_DNS = "off"` turns the lookups off.
+
+**Can a short link open a PDF instead of a website?**
+Yes, with file links (an R2 bucket, [set up in a few steps](docs/SETUP.md#files)). Upload the file in the link form, and the short link opens it, in the browser or as a download. Replace the file later and the link, and any QR code printed with it, stays the same.
 
 **Will my Bitly QR codes keep working?**
 Codes on your own branded domain will. Import the links, point the domain to Shorthop, and the same addresses resolve. Codes that contain a `bit.ly` address keep pointing at Bitly.

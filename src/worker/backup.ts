@@ -11,7 +11,7 @@
 // Every column of every table must be classified here; test/backup.test.ts
 // fails on a new column that isn't, so a new secret can't slip into backups.
 
-import { BACKUP_VERSION } from "../shared/backup-restore";
+import { BACKUP_VERSION, TABLE_KEYS } from "../shared/backup-restore";
 import { getSetting, nowSec, setSettingStmt } from "./db";
 
 export interface TableSpec {
@@ -31,46 +31,49 @@ export interface TableSpec {
  * Tables in a backup, in restore order. What can't be rebuilt and stays small
  * comes first, so a backup too big for its runs still holds it; the tables that
  * grow with traffic come last, web_sessions at the very end. No table refers to
- * another, so any order restores. Tables not listed (login lockouts, delivery
+ * another, but what uses an uploaded image or file comes before the list of them
+ * (USES_UPLOADS in src/shared/backup-restore.ts). Tables not listed (login lockouts, delivery
  * logs, raw webhook ids) aren't backed up.
  */
 export const BACKUP_TABLES = {
-  links: { order: "domain, slug", secret: ["password_hash"] },
+  links: { order: TABLE_KEYS.links, secret: ["password_hash"] },
   // Secrets kept as settings rows: the session epoch, daily visitor salts, the SESSION_SECRET and
   // VISITOR_SALT a Deploy to Cloudflare install generates (src/worker/secrets.ts), and logged-out sessions.
   settings: {
-    order: "key",
+    order: TABLE_KEYS.settings,
     where:
       "key NOT IN ('session_epoch', 'generated_session_secret', 'generated_visitor_salt') AND substr(key, 1, 13) != 'visitor_salt:' AND substr(key, 1, 16) != 'revoked_session:' AND substr(key, 1, 12) != 'owner_epoch:'",
   },
-  users: { order: "email", secret: ["password_hash", "session_epoch", "invite_hash", "reset_hash"] },
-  api_keys: { order: "id", secret: ["hash"] },
-  webhooks: { order: "id", secret: ["secret"] },
-  stat_shares: { order: "id", secret: ["secret_hash", "secret_enc", "password_hash"] },
-  utm_presets: { order: "id" },
-  sites: { order: "id" },
-  funnels: { order: "id" },
-  payment_connections: { order: "id", secret: ["webhook_secret", "api_key"] },
-  payments: { order: "id", personal: ["email", "customer_id", "visitor_id"] },
-  subscriptions: { order: "id", personal: ["customer_id"] },
-  privacy_requests: { order: "id" },
+  users: { order: TABLE_KEYS.users, secret: ["password_hash", "session_epoch", "invite_hash", "reset_hash"] },
+  api_keys: { order: TABLE_KEYS.api_keys, secret: ["hash"] },
+  webhooks: { order: TABLE_KEYS.webhooks, secret: ["secret"] },
+  stat_shares: { order: TABLE_KEYS.stat_shares, secret: ["secret_hash", "secret_enc", "password_hash"] },
+  utm_presets: { order: TABLE_KEYS.utm_presets },
+  sites: { order: TABLE_KEYS.sites },
+  funnels: { order: TABLE_KEYS.funnels },
+  payment_connections: { order: TABLE_KEYS.payment_connections, secret: ["webhook_secret", "api_key"] },
+  payments: { order: TABLE_KEYS.payments, personal: ["email", "customer_id", "visitor_id"] },
+  subscriptions: { order: TABLE_KEYS.subscriptions, personal: ["customer_id"] },
+  privacy_requests: { order: TABLE_KEYS.privacy_requests },
   // Keyed hashes only: what a restore has to erase again (src/worker/web/erasure.ts).
-  erasure_ledger: { order: "site_id, kind, hash" },
-  fx_rates: { order: "date, currency" },
-  link_milestones: { order: "domain, slug" },
-  target_checks: { order: "target" },
-  preview_images: { order: "key" },
-  link_versions: { order: "id" },
-  link_clicks: { order: "ref" },
+  erasure_ledger: { order: TABLE_KEYS.erasure_ledger },
+  fx_rates: { order: TABLE_KEYS.fx_rates },
+  link_milestones: { order: TABLE_KEYS.link_milestones },
+  target_checks: { order: TABLE_KEYS.target_checks },
+  link_versions: { order: TABLE_KEYS.link_versions },
+  preview_images: { order: TABLE_KEYS.preview_images },
+  // What was uploaded, not the files themselves: those stay in the FILES bucket.
+  files: { order: TABLE_KEYS.files },
+  link_clicks: { order: TABLE_KEYS.link_clicks },
   // Advanced tracking's click log: people's details as a whole; IP addresses never leave, not even encrypted.
-  tracked_clicks: { order: "id", personalTable: true, secret: ["ip_enc", "ip_key"] },
-  tracked_click_details: { order: "click_id", personalTable: true },
-  site_spikes: { order: "site_id, source, detected_at" },
-  web_daily_events: { order: "site_id, day, kind, name" },
-  web_visitors: { order: "site_id, id", personalTable: true },
-  daily_stats: { order: "date, domain, slug, country, device, source" },
-  daily_dims: { order: "date, domain, slug, dim, value" },
-  web_sessions: { order: "id", personal: ["visitor_id"] },
+  tracked_clicks: { order: TABLE_KEYS.tracked_clicks, personalTable: true, secret: ["ip_enc", "ip_key"] },
+  tracked_click_details: { order: TABLE_KEYS.tracked_click_details, personalTable: true },
+  site_spikes: { order: TABLE_KEYS.site_spikes },
+  web_daily_events: { order: TABLE_KEYS.web_daily_events },
+  web_visitors: { order: TABLE_KEYS.web_visitors, personalTable: true },
+  daily_stats: { order: TABLE_KEYS.daily_stats },
+  daily_dims: { order: TABLE_KEYS.daily_dims },
+  web_sessions: { order: TABLE_KEYS.web_sessions, personal: ["visitor_id"] },
 } as const satisfies Record<string, TableSpec>;
 
 export type BackupTable = keyof typeof BACKUP_TABLES;
@@ -127,11 +130,11 @@ export async function backupPage(db: D1Database, table: BackupTable, cursor: str
   return { rows, next: last ? JSON.stringify(columns.map((c) => last[c])) : null };
 }
 
+/** Without the password's hash, but saying that there was one: a deleted link brought back after a restore must not be open either. */
 function scrubSnapshot(json: string): string {
   try {
-    const s = JSON.parse(json) as Record<string, unknown>;
-    delete s.password_hash;
-    return JSON.stringify(s);
+    const { password_hash: hash, ...s } = JSON.parse(json) as Record<string, unknown>;
+    return JSON.stringify(hash ? { ...s, password_protected: 1 } : s);
   } catch {
     return "{}";
   }
@@ -145,7 +148,7 @@ export const BACKUP_JOB_KEY = "backup_job";
 export const BACKUP_LAST_KEY = "backup_last";
 const JOB_KEY = BACKUP_JOB_KEY;
 /** Which table order and paging a job's position is in. A job from another one starts over. */
-const JOB_ORDER = 3;
+const JOB_ORDER = 5;
 /** A job this old is abandoned, and the next Sunday starts afresh. */
 const JOB_MAX_AGE_SEC = 35 * 86400;
 

@@ -15,8 +15,8 @@ Generated from the server's own catalog (`scripts/skill-reference.ts`). Base URL
 | `GET /links` | List links with clicks in a period (up to 5,000) | any permission |
 | `POST /links` | Create a link (target or url is required). ?format=text returns just the short URL. | links.create |
 | `GET /links/{domain}/{slug}` | One link with all its settings | any permission |
-| `PATCH /links/{domain}/{slug}` | Change any of a link's settings; only the fields sent change. Send the link's `version` to get a 409 instead of editing a newer state | links.edit |
-| `DELETE /links/{domain}/{slug}` | Delete a link (restorable for 90 days) | links.delete |
+| `PATCH /links/{domain}/{slug}` | Change any of a link's settings; only the fields sent change. Send the link's `version` to get a 409 instead of editing a newer state. On a link that opens a file, `target` is only the fallback: send `file: null` too to make it redirect | links.edit |
+| `DELETE /links/{domain}/{slug}` | Delete a link (restorable, for 90 days unless the workspace changed it) | links.delete |
 | `GET /links/{domain}/{slug}/dependents` | Links that send their visitors to this one | any permission |
 | `GET /links/{domain}/{slug}/history` | A link's saved versions | any permission |
 | `POST /links/{domain}/{slug}/history/{id}/restore` | Put a link back the way it was in a version. Its password stays as it is now unless you add ?password=version | links.edit |
@@ -24,7 +24,7 @@ Generated from the server's own catalog (`scripts/skill-reference.ts`). Base URL
 | `POST /links/{domain}/{slug}/cap/reset` | Start a capped link's count again | links.edit |
 | `GET /links/by-target` | Links that already go to a destination | any permission |
 | `POST /links/bulk` | Enable, disable, tag, untag or delete many links (20 per request on Workers Free, 100 on Paid) | links.edit or links.delete |
-| `GET /deleted` | Recently deleted links | any permission |
+| `GET /deleted` | Deleted links that can be restored, 200 at a time; send next back as before | any permission |
 | `POST /deleted/{domain}/{slug}/restore` | Restore a deleted link | links.delete |
 | `GET /tags` | Tags, with how many links have each | any permission |
 | `POST /tags/rename` | Rename a tag on every link, or merge it into another | links.edit |
@@ -95,9 +95,11 @@ Generated from the server's own catalog (`scripts/skill-reference.ts`). Base URL
 
 | Endpoint | What it does | Permission |
 |---|---|---|
+| `POST /files` | Upload a file for a link to serve (raw bytes, up to 95 MB, with a Content-Length). Send the returned `key` as `file: { key }` when creating or changing a link. 501 without the FILES bucket | links.create or links.edit |
 | `POST /previews/images` | Upload a social-preview image (raw bytes, up to 5 MB) | links.create or links.edit |
 | `POST /previews/fetch` | Read a page's own title, description and image | links.create or links.edit |
 | `POST /previews/ai/slug` | Workers AI: slug ideas for a destination (501 without the AI binding) | links.create or links.edit |
+| `POST /previews/ai/tags` | Workers AI: up to three of your existing tags for a destination (501 without the AI binding) | links.create or links.edit |
 | `POST /previews/ai/preview` | Workers AI: a preview title and description (501 without the AI binding) | links.create or links.edit |
 | `GET /utm-presets` | Saved UTM templates | any key |
 | `POST /utm-presets` | Save a UTM template | settings.manage |

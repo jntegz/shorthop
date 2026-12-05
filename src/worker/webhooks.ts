@@ -8,6 +8,7 @@
 // Endpoints must be public https addresses, and redirects aren't followed.
 
 import { linkKey } from "../shared/domains";
+import { parseFile } from "../shared/files";
 import { diffSnapshots, snapshotOf, type HistoryField } from "../shared/history";
 import { isFetchableUrl } from "../shared/link-check";
 import { fromBase64Url, toBase64Url } from "../shared/password";
@@ -117,6 +118,8 @@ export function linkPayload(row: LinkRow): Record<string, unknown> {
     password_protected: Boolean(row.password_hash),
     max_clicks: row.max_clicks,
     smart_routing: Boolean(row.routing),
+    /** The uploaded file's name, when the link serves one. */
+    file: parseFile(row.file)?.name ?? null,
     created_at: iso(row.created_at),
     updated_at: iso(row.updated_at),
   };
@@ -131,6 +134,7 @@ const FIELD_NAMES: Record<HistoryField, string> = {
   password_hash: "password",
   max_clicks: "max_clicks",
   bio: "bio_page",
+  file: "file",
   title: "title",
   active: "active",
   expires_at: "expires_at",
@@ -197,7 +201,7 @@ export async function protectedLinks(db: D1Database): Promise<Set<string>> {
   return new Set(results.map((r) => linkKey(r.domain, r.slug)));
 }
 
-type PayloadLink = { domain: string; slug: string; target?: string; password_protected?: boolean };
+type PayloadLink = { domain: string; slug: string; target?: string; file?: string | null; password_protected?: boolean };
 
 /**
  * A stored event without where password-protected links go: those that had a
@@ -216,6 +220,7 @@ export function withoutProtected(type: string, payload: string, hidden: Readonly
   const isHidden = (l: PayloadLink) => hidden.has(linkKey(l.domain, l.slug));
   if (data?.link && "target" in data.link && (data.link.password_protected || isHidden(data.link))) {
     data.link.target = "";
+    if ("file" in data.link) data.link.file = null;
     return JSON.stringify(event);
   }
   if (data && Array.isArray(data.links) && data.links.some(isHidden)) {

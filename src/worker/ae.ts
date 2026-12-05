@@ -39,7 +39,7 @@ export class AeRowLimitError extends Error {
   }
 }
 
-/** `strict` throws AeRowLimitError on a truncated result (the rollup can't store a partial day); otherwise it is logged. */
+/** `strict` throws AeRowLimitError on a truncated result (the rollup then reads a day at a time); otherwise it is logged. */
 export async function aeQuery<T extends Record<string, unknown>>(env: Env, sql: string, strict = false): Promise<T[]> {
   const res = await fetch(`https://api.cloudflare.com/client/v4/accounts/${env.CF_ACCOUNT_ID}/analytics_engine/sql`, {
     method: "POST",
@@ -237,6 +237,24 @@ export interface MissCutoffs {
 /** A missed path that can be named in an AE query: index1 holds at most 96 bytes. */
 export function isQueryableMiss(domain: string, slug: string): boolean {
   return HOSTNAME_RE.test(domain) && IMPORT_SLUG_RE.test(slug) && slug.length <= 96;
+}
+
+export interface AeDayTotalRow {
+  day: number;
+  domain: string;
+  slug: string;
+  clicks: number;
+  bots: number;
+}
+
+/** Clicks and bots per day and link: far fewer rows than the combinations, so right even when those are cut short. */
+export async function queryDayTotals(env: Env, fromSec: number, toSec: number, filter?: LinkFilter): Promise<AeDayTotalRow[]> {
+  const rows = await aeQuery<Raw>(
+    env,
+    `SELECT ${DAY} AS day, blob17 AS domain, index1 AS slug, ${CLICKS} AS clicks, ${BOTS} AS bots FROM ${dataset(env)}
+WHERE ${where(fromSec, toSec, filter, "blob1 != 'miss'")} GROUP BY day, domain, slug ORDER BY clicks DESC LIMIT ${ROW_LIMIT} FORMAT JSON`,
+  );
+  return rows.map((r) => ({ day: num(r.day), domain: domainOf(env, r.domain), slug: str(r.slug), clicks: num(r.clicks), bots: num(r.bots) }));
 }
 
 /**

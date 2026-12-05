@@ -487,6 +487,17 @@ export async function listPrivacyRequests(db: D1Database, site: SiteDTO, limit =
 const REAPPLY_STEPS = ["copy", "visitors", "visits", "payments", "subscriptions"] as const;
 const KV_PAGE = 20;
 
+interface ReapplyPayment {
+  id: string;
+  provider: string;
+  email: string | null;
+  customer_id: string | null;
+  visitor_id: string | null;
+  proves_identity: number;
+  created_at: number;
+}
+const REAPPLY_PAYMENT_COLS = "id, provider, email, customer_id, visitor_id, proves_identity, created_at";
+
 function parseCursor(raw: string | null | undefined): { step: number; after: string } {
   try {
     const c = JSON.parse(raw ?? "") as { step?: unknown; after?: unknown };
@@ -532,6 +543,11 @@ export async function reapplyErasures(env: Env, site: SiteDTO, rawCursor: string
   };
   const email = async (v: string | null, since: number) => (v ? has({ kind: "email", value: v.toLowerCase() }, since) : false);
   const customer = async (provider: string, id: string | null, since: number) => (id ? has({ kind: "customer", value: customerKey(provider, id) }, since) : false);
+  const erasedPayment = async (r: ReapplyPayment) =>
+    (await has({ kind: "payment", value: r.id })) ||
+    (await email(r.email, r.created_at)) ||
+    (await customer(r.provider, r.customer_id, r.created_at)) ||
+    Boolean(r.visitor_id && r.proves_identity && (await has({ kind: "visitor", value: r.visitor_id }, r.created_at)));
   let last: string | null;
   if (name === "visitors") {
     last = await scan<{ id: string; email: string | null; trust: string; first_seen: number }>(
@@ -546,14 +562,10 @@ export async function reapplyErasures(env: Env, site: SiteDTO, rawCursor: string
       (r) => has({ kind: "visitor", value: r.id }),
     );
   } else if (name === "payments") {
-    last = await scan<{ id: string; provider: string; email: string | null; customer_id: string | null; visitor_id: string | null; proves_identity: number; created_at: number }>(
-      "SELECT id, provider, email, customer_id, visitor_id, proves_identity, created_at FROM payments WHERE site_id = ?1 AND id > ?2 AND personal_cleared_at IS NULL ORDER BY id LIMIT ?3",
+    last = await scan<ReapplyPayment>(
+      `SELECT ${REAPPLY_PAYMENT_COLS} FROM payments WHERE site_id = ?1 AND id > ?2 AND personal_cleared_at IS NULL ORDER BY id LIMIT ?3`,
       person.paymentIds,
-      async (r) =>
-        (await has({ kind: "payment", value: r.id })) ||
-        (await email(r.email, r.created_at)) ||
-        (await customer(r.provider, r.customer_id, r.created_at)) ||
-        Boolean(r.visitor_id && r.proves_identity && (await has({ kind: "visitor", value: r.visitor_id }, r.created_at))),
+      erasedPayment,
     );
   } else {
     last = await scan<{ id: string; provider: string; customer_id: string; started_at: number }>(
@@ -561,6 +573,15 @@ export async function reapplyErasures(env: Env, site: SiteDTO, rawCursor: string
       person.subscriptionIds,
       (r) => customer(r.provider, r.customer_id, r.started_at),
     );
+  }
+  // Their own payments go with them, as in the first erasure: erasePerson takes any other payment matched
+  // to these visitors for someone else's and unlinks it from the visit it is credited to.
+  if (person.visitorIds.length) {
+    const { results } = await db
+      .prepare(`SELECT ${REAPPLY_PAYMENT_COLS} FROM payments WHERE site_id = ?1 AND visitor_id IN (SELECT value FROM json_each(?2)) AND personal_cleared_at IS NULL`)
+      .bind(site.id, JSON.stringify(person.visitorIds))
+      .all<ReapplyPayment>();
+    for (const r of results) if (await erasedPayment(r)) person.paymentIds.push(r.id);
   }
   if (!person.visitorIds.length && !person.paymentIds.length && !person.subscriptionIds.length) return result(last, ledger.unreadable);
   const { counts } = await erasePerson(env, site, person, `${by} · re-applied after a restore`, now, { record: false });

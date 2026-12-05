@@ -264,6 +264,7 @@ export function PreviewEditor({
   value,
   onChange,
   destination,
+  forFile = false,
   domain,
   problems,
 }: {
@@ -271,6 +272,8 @@ export function PreviewEditor({
   onChange: (p: LinkPreview | null) => void;
   /** The validated destination URL, to start from its own preview; null while invalid. */
   destination: string | null;
+  /** The link opens a file: there is no destination page to take a preview from. */
+  forFile?: boolean;
   domain: string;
   problems: PreviewProblem[];
 }) {
@@ -311,13 +314,17 @@ export function PreviewEditor({
     return (
       <div className="space-y-3">
         <p className="text-xs leading-relaxed text-muted">
-          Without a custom preview, LinkedIn, Slack, X and messaging apps show the destination's own title and image. Set your own to control exactly what people see before they click.
+          {forFile
+            ? "A file has no title or image of its own for LinkedIn, Slack, X and messaging apps to show. Set them here to control what people see before they click."
+            : "Without a custom preview, LinkedIn, Slack, X and messaging apps show the destination's own title and image. Set your own to control exactly what people see before they click."}
         </p>
         <div className="flex flex-wrap gap-2">
-          <Button type="button" variant="outline" size="sm" disabled={!destination} loading={load.isPending} onClick={() => destination && load.mutate(destination)} title={destination ? undefined : "Enter the destination URL first"}>
-            {load.isPending ? null : <DownloadCloud />} Start from the destination's preview
-          </Button>
-          {ai ? (
+          {forFile ? null : (
+            <Button type="button" variant="outline" size="sm" disabled={!destination} loading={load.isPending} onClick={() => destination && load.mutate(destination)} title={destination ? undefined : "Enter the destination URL first"}>
+              {load.isPending ? null : <DownloadCloud />} Start from the destination's preview
+            </Button>
+          )}
+          {ai && !forFile ? (
             <Button type="button" variant="outline" size="sm" disabled={!destination} loading={write.isPending} onClick={() => destination && write.mutate(destination)} title={destination ? undefined : "Enter the destination URL first"}>
               {write.isPending ? null : <Sparkles />} Write with AI
             </Button>
@@ -369,15 +376,25 @@ export function PreviewEditor({
         </div>
         <ImageField value={value} onChange={(image) => onChange({ ...value, image })} problem={problem("image")} remoteOk={remoteOk} onLoadRemote={() => setLoadedImage(remote)} />
         <div className="flex flex-wrap items-center gap-2 border-t border-line pt-3">
-          <Button type="button" variant="ghost" size="sm" disabled={!destination} loading={load.isPending} onClick={() => destination && load.mutate(destination)}>
-            {load.isPending ? null : <RefreshCw />} Reload from destination
-          </Button>
-          {ai ? (
+          {forFile ? null : (
+            <Button type="button" variant="ghost" size="sm" disabled={!destination} loading={load.isPending} onClick={() => destination && load.mutate(destination)}>
+              {load.isPending ? null : <RefreshCw />} Reload from destination
+            </Button>
+          )}
+          {ai && !forFile ? (
             <Button type="button" variant="ghost" size="sm" disabled={!destination} loading={write.isPending} onClick={() => destination && write.mutate(destination)}>
               {write.isPending ? null : <Sparkles />} Rewrite with AI
             </Button>
           ) : null}
-          <Button type="button" variant="ghost" size="sm" onClick={() => onChange(null)}>
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            onClick={() => {
+              setOrigin(null);
+              onChange(null);
+            }}
+          >
             Remove custom preview
           </Button>
         </div>

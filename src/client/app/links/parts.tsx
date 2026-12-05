@@ -1,7 +1,7 @@
 // Pieces of the links list: one link row and the skeleton rows. The sortable
 // head, the pager and the tick box are ui/ components (SortTH, Pager, Checkbox).
 
-import { BarChart3, Copy, Ellipsis, ExternalLink, Gauge, LayoutList, Lock, Power, QrCode, Radar, Split } from "lucide-react";
+import { BarChart3, Copy, Ellipsis, ExternalLink, FileText, Gauge, LayoutList, Lock, Power, QrCode, Radar, Split } from "lucide-react";
 import type { MouseEvent, ReactNode } from "react";
 import { Link, useNavigate } from "react-router";
 import { IMPORT_SOURCE_LABEL, type LinkListItem } from "../../../shared/types";
@@ -11,13 +11,15 @@ import { fullNum, hostOf, num } from "../../lib/format";
 import { linkKey, linkPath, linkState, useLinkLabel } from "../../lib/links";
 import { Badge, Checkbox, IconButton, Menu, Skeleton, TD, TR, type MenuItem } from "../ui";
 import { bioButtonCount } from "../../../shared/bio";
+import { fileSize, type LinkFile } from "../../../shared/files";
+import { warnsVisitors } from "../../../shared/link-type";
 
 // ---- Status: only what means something ----
 
 /** Whether a row has a status worth a badge (StatusBadges renders something). */
 export function hasStatus(l: LinkListItem): boolean {
   const s = linkState(l);
-  return l.unsafe === "flagged" || s === "expired" || s === "disabled" || s === "broken" || Boolean(l.check && (l.check.state === "down" || l.check.state === "warning")) || Boolean(l.shares);
+  return warnsVisitors(l) || s === "expired" || s === "disabled" || s === "broken" || Boolean(l.check && (l.check.state === "down" || l.check.state === "warning")) || Boolean(l.shares);
 }
 
 /** Badges for a row: nothing for a plain working link. */
@@ -25,7 +27,7 @@ export function StatusBadges({ l }: { l: LinkListItem }) {
   const label = useLinkLabel();
   const s = linkState(l);
   const out: ReactNode[] = [];
-  if (l.unsafe === "flagged") out.push(<span key="u" title="Cloudflare's security service lists the destination as malware or phishing: visitors see a warning first"><Badge tone="danger">Unsafe?</Badge></span>);
+  if (warnsVisitors(l)) out.push(<span key="u" title="Cloudflare's security service lists the destination as malware or phishing: visitors see a warning first"><Badge tone="danger">Unsafe?</Badge></span>);
   if (s === "expired") out.push(<Badge key="s" tone="warn">Expired</Badge>);
   else if (s === "disabled") {
     const where = l.offRedirect === "home" ? "Visitors go to the main site" : l.offRedirect ? `Visitors go to ${label(l.offRedirect)}` : "Visitors see the “not found” page";
@@ -52,7 +54,14 @@ export function StatusBadges({ l }: { l: LinkListItem }) {
 
 // ---- Destination: host first, the rest quieter ----
 
-export function Destination({ url }: { url: string }) {
+export function Destination({ url, file }: { url: string; file?: LinkFile | null }) {
+  if (file) {
+    return (
+      <span className="links-dest" title={`${file.name} (${fileSize(file.size)})`} translate="no">
+        <span className="links-host">{file.name}</span> {fileSize(file.size)}
+      </span>
+    );
+  }
   // Empty: a password-protected link, for someone who can't edit links.
   if (!url) return <span className="links-dest">Hidden (password-protected)</span>;
   const host = hostOf(url);
@@ -108,7 +117,7 @@ export function LinkRow({ l, first, bios, canSelect, checked, onCheck, seesClick
   const items: (MenuItem | "separator")[] = [
     { label: "Copy short link", icon: Copy, onSelect: onCopy },
     { label: "QR code", icon: QrCode, onSelect: onQr },
-    ...(l.target ? [{ label: "Open destination", icon: ExternalLink, onSelect: () => window.open(l.target, "_blank", "noopener,noreferrer") }] : []),
+    ...(l.target && !l.file ? [{ label: "Open destination", icon: ExternalLink, onSelect: () => window.open(l.target, "_blank", "noopener,noreferrer") }] : []),
     ...(seesClicks ? [{ label: "Statistics", icon: BarChart3, onSelect: () => navigate(`${to}#stats`) }] : []),
     ...(canEdit ? ["separator" as const, { label: l.active ? "Disable" : "Enable", icon: Power, disabled: toggling, onSelect: onToggle }] : []),
   ];
@@ -133,12 +142,13 @@ export function LinkRow({ l, first, bios, canSelect, checked, onCheck, seesClick
           {l.tracking ? <span className="links-mark" title={l.tracking.mode === "ip" ? "Advanced tracking, with IP addresses" : "Advanced tracking"}><Radar aria-hidden /><span className="ui-sr">Advanced tracking</span></span> : null}
           {l.routing ? <span className="links-mark" title={`Smart routing: ${describeRouting(l.routing)}`}><Split aria-hidden /><span className="ui-sr">Smart routing</span></span> : null}
           {l.bio && !bios ? <span className="links-mark" title={`A link-in-bio page with ${bioButtonCount(l.bio)} ${bioButtonCount(l.bio) === 1 ? "button" : "buttons"}`}><LayoutList aria-hidden /><span className="ui-sr">Bio page</span></span> : null}
+          {l.file ? <span className="links-mark" title={`Opens a file: ${l.file.name}`}><FileText aria-hidden /><span className="ui-sr">File</span></span> : null}
           <span className="links-status-inline"><StatusBadges l={l} /></span>
         </span>
         {l.title ? <span className="links-sub links-sub-title" title={l.title}>{l.title}</span> : null}
-        <span className="links-sub links-sub-dest"><Destination url={l.target} /></span>
+        <span className="links-sub links-sub-dest"><Destination url={l.target} file={l.file} /></span>
       </TD>
-      <TD className="links-c-dest"><Destination url={l.target} /></TD>
+      <TD className="links-c-dest"><Destination url={l.target} file={l.file} /></TD>
       <TD className="links-c-tags">
         {l.tags.length ? (
           <span className="links-tags">

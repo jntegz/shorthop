@@ -36,6 +36,7 @@ export function LinkUtm({
   onTemplate,
   target,
   slug,
+  domain,
   onClose,
 }: {
   custom: boolean;
@@ -44,6 +45,8 @@ export function LinkUtm({
   onTemplate: (template: string, problem: string | null) => void;
   target: string;
   slug: string;
+  /** The link's domain, for the preview's {domain}. */
+  domain: string;
   /** Closes the form (before leaving for Settings). */
   onClose: () => void;
 }) {
@@ -113,7 +116,7 @@ export function LinkUtm({
 
       {custom ? (
         <>
-          <UtmBuilder id="link-utm" value={template} onChange={onTemplate} target={target} slug={slug} />
+          <UtmBuilder id="link-utm" value={template} onChange={onTemplate} target={target} slug={slug} domain={domain} />
           {matching ? (
             <p className="text-xs text-muted">Uses a copy of “{matching.name}”: editing the preset later won't change this link.</p>
           ) : template && manage ? (
@@ -158,7 +161,7 @@ export function LinkUtm({
             <span>Follows the default, including later changes to it:</span>
             {defaultTemplate ? <TemplateChips template={defaultTemplate} /> : null}
           </div>
-          <UtmPreview target={target} template={defaultTemplate} slug={slug} />
+          <UtmPreview target={target} template={defaultTemplate} slug={slug} domain={domain} />
           {manage ? (
             <Link to="/settings#utm" className="inline-block text-xs font-medium text-accent hover:underline" onClick={onClose}>
               Change the default or manage presets in Settings

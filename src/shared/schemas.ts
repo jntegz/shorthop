@@ -1,14 +1,16 @@
 import { z } from "zod";
 import { BIO_SOCIAL_PLACES, BIO_THEMES, MAX_BIO_BLOCKS, MAX_BIO_SOCIALS, SOCIAL_NETWORK_IDS } from "./bio";
 import { isDay } from "./dates";
+import { FILE_KEY_RE, FILE_NAME_MAX, FILES_LIMIT_MAX_GB } from "./files";
 import { DEAD_LINK_MAX_DELAY, DEAD_LINK_MIN_DELAY } from "./dead-link";
 import { HOSTNAME_RE } from "./domains";
 import { CHECK_SCOPES, MAX_EVERY_HOURS, MIN_EVERY_HOURS } from "./link-check";
+import { DELETED_DAYS, VERSION_DAYS } from "./history";
 import { HEX_COLOR_RE } from "./not-found";
 import { PERMISSIONS, ROLES } from "./permissions";
 import { LINK_PASSWORD_MAX, LINK_PASSWORD_MIN, MAX_CLICK_LIMIT } from "./protection";
 import { ROUTE_DEVICES } from "./routing";
-import { IMPORT_SLUG_RE } from "./slug";
+import { IMPORT_SLUG_RE, SLUG_MAX } from "./slug";
 import { trackingSchema } from "./tracking";
 import { BULK_ACTIONS, DIGEST_PROVIDERS, IMPORT_SOURCES, IMPORT_VENDORS, MAX_REPORT_LINKS, LIST_PERIODS, MISS_RETENTION_DAYS, NOISE_LIMITS, RANGES, REAL_MISS_LIMITS, SHARE_RANGES } from "./types";
 
@@ -102,11 +104,23 @@ export const bioSchema = z.object({
   iconColor: z.string().max(7).nullable().default(null),
 });
 
+/** An uploaded file for a link to serve: the `key` POST /files returned. Type and size are the upload's own. */
+export const linkFileSchema = z.object({
+  key: z.string().regex(FILE_KEY_RE, "Upload the file first, then send the key you got."),
+  /** What visitors see and save it as; the uploaded name when left out. */
+  name: z.string().trim().min(1).max(FILE_NAME_MAX).optional(),
+  /** Save it instead of opening it in the browser (default false). */
+  download: z.boolean().optional(),
+});
+
+export const uploadFileQuerySchema = z.object({ name: z.string().min(1).max(500) });
+export const filesSettingsSchema = z.object({ limitGb: z.number().int().min(1).max(FILES_LIMIT_MAX_GB) });
+
 export const createLinkSchema = z
   .object({
     /** Defaults to the primary short domain. */
     domain: domain.optional(),
-    slug: z.string().trim().max(96).optional(),
+    slug: z.string().trim().max(SLUG_MAX).optional(),
     target: z.string().max(4096).optional(),
     /** Alias for target, for iOS Shortcuts and scripts. */
     url: z.string().max(4096).optional(),
@@ -130,10 +144,12 @@ export const createLinkSchema = z
     maxClicks: z.number().int().min(1).max(MAX_CLICK_LIMIT).nullish(),
     /** A link-in-bio page shown instead of redirecting (validateBio checks it); target stays as the fallback. */
     bio: bioSchema.nullish(),
+    /** An uploaded file served instead of redirecting. target may be left out then: the workspace's main site is the fallback. */
+    file: linkFileSchema.nullish(),
     /** Advanced tracking on from the start (as PUT /links/:domain/:slug/tracking takes it); needs See click logs. */
     tracking: trackingSchema.optional(),
   })
-  .refine((v) => v.target || v.url, { message: "target is required", path: ["target"] });
+  .refine((v) => v.target || v.url || v.file, { message: "target is required", path: ["target"] });
 
 export const updateLinkSchema = z.object({
   target: z.string().max(4096).optional(),
@@ -161,6 +177,8 @@ export const updateLinkSchema = z.object({
   trustDestination: z.boolean().optional(),
   /** A link-in-bio page; null turns the link back into an ordinary redirect. */
   bio: bioSchema.nullish(),
+  /** An uploaded file; null turns the link back into an ordinary redirect. */
+  file: linkFileSchema.nullish(),
   broken: z.boolean().optional(),
   /** The link visitors are pointed to while this one is marked broken; null for none. */
   replacement: z.object({ domain: z.string().regex(HOSTNAME_RE), slug: z.string().regex(IMPORT_SLUG_RE) }).nullish(),
@@ -190,6 +208,8 @@ export const importConfigSchema = z.object({
   // From 2.0.3. A file without these leaves them alone when it overwrites a link.
   /** A link-in-bio page, checked row by row (validateBio), so one bad page doesn't refuse the whole batch. */
   bio: z.record(z.string(), z.unknown()).nullish(),
+  /** The link served a file. The file itself isn't in the export: kept only when this workspace still has it. */
+  file: z.record(z.string(), z.unknown()).nullish(),
   broken: z.boolean().optional(),
   replacement: z.object({ domain: z.string().regex(HOSTNAME_RE), slug: z.string().regex(IMPORT_SLUG_RE) }).nullish(),
   offRedirect: z.union([z.literal("home"), z.object({ domain: z.string().regex(HOSTNAME_RE), slug: z.string().regex(IMPORT_SLUG_RE) })]).nullish(),
@@ -202,7 +222,7 @@ export const importConfigSchema = z.object({
 export const importRowSchema = z.object({
   /** Falls back to the batch's defaultDomain, then the primary domain. */
   domain: domain.nullish(),
-  slug: z.string().trim().min(1).max(96),
+  slug: z.string().trim().min(1).max(SLUG_MAX),
   target: z.string().trim().min(1).max(4096),
   // A long title from another service is shortened rather than failing the whole batch.
   title: z
@@ -259,7 +279,7 @@ export const exportQuerySchema = z.object({
   domain: domain.optional(),
   q: z.string().max(200).optional(),
   tag: z.string().max(100).optional(),
-  status: z.enum(["all", "active", "disabled", "expired", "broken", "failing", "shared", "bio"]).default("all"),
+  status: z.enum(["all", "active", "disabled", "expired", "broken", "failing", "shared", "bio", "file"]).default("all"),
   links: z.string().max(60_000).optional(),
 });
 
@@ -267,7 +287,7 @@ export const listQuerySchema = z.object({
   domain: domain.optional(),
   q: z.string().max(200).optional(),
   tag: z.string().max(100).optional(),
-  status: z.enum(["all", "active", "disabled", "expired", "broken", "failing", "shared", "bio"]).default("all"),
+  status: z.enum(["all", "active", "disabled", "expired", "broken", "failing", "shared", "bio", "file"]).default("all"),
   sort: z.enum(["created", "updated", "slug", "clicks"]).default("created"),
   period: z.enum(LIST_PERIODS).default("7d"),
 });
@@ -395,6 +415,21 @@ export const notFoundSchema = z.object({
   darkAccent: hexColor.default("#9a8cf0"),
 });
 
+/** Where a page of deleted links starts: the previous page's `next`. */
+export const deletedQuerySchema = z.object({ before: z.coerce.number().int().positive().optional() });
+
+/** How long link history is kept, in days; null keeps it for good. */
+export const historySettingsSchema = z.object({
+  deletedDays: z.literal(DELETED_DAYS).nullable(),
+  versionDays: z.literal(VERSION_DAYS).nullable(),
+});
+
+/** The weekly digest's own settings (its email service is mailSettingsSchema). */
+export const digestSettingsSchema = z.object({
+  /** Open the digest with up to three lines written by Workers AI. */
+  aiSummary: z.boolean(),
+});
+
 /** The "no longer working" page's wording and where it sends visitors without a replacement. */
 export const deadLinkSchema = z.object({
   replacedHeading: z.string().trim().min(1, "Add a heading").max(120),
@@ -434,10 +469,12 @@ export type MailSettings = z.infer<typeof mailSettingsSchema>;
 /** An email as Access reports it: trimmed and lowercased. */
 const email = z.string().trim().toLowerCase().max(254).pipe(z.email("Enter an email address"));
 const permissionList = z.array(z.enum(PERMISSIONS)).max(PERMISSIONS.length);
+/** No control characters: names go into email subjects and plain-text mails, where a line break would start a line of its own. */
+const personName = z.string().trim().max(80).regex(/^[^\p{Cc}]*$/u, "Use letters, numbers and punctuation only");
 
 export const personSchema = z.object({
   email,
-  name: z.string().trim().max(80).default(""),
+  name: personName.default(""),
   role: z.enum(ROLES),
   permissions: permissionList.default([]),
   /** Also email the invite link to them (when email can reach people). */
@@ -447,7 +484,7 @@ export const personSchema = z.object({
 export const reinviteSchema = z.object({ sendEmail: z.boolean().default(false) });
 
 export const personUpdateSchema = z.object({
-  name: z.string().trim().max(80).optional(),
+  name: personName.optional(),
   role: z.enum(ROLES).optional(),
   permissions: permissionList.optional(),
 });

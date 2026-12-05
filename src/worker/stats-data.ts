@@ -3,6 +3,7 @@
 
 import { addDays, dayStartSec, daysBetween, periodBounds, utcDate } from "../shared/dates";
 import { linkKey } from "../shared/domains";
+import { parseFile } from "../shared/files";
 import { isProbePath } from "../shared/slug";
 import {
   DIMS,
@@ -342,7 +343,7 @@ export async function overview(env: Env, period: Period, now = new Date(), opts:
 
   const top = [...perLink.values()].sort((a, b) => b.clicks - a.clicks || b.bots - a.bots).slice(0, 20);
   const targets = await targetsFor(env, top);
-  const topLinks: TopLink[] = top.map((t) => ({ ...t, target: targets.get(linkKey(t.domain, t.slug)) ?? null }));
+  const topLinks: TopLink[] = top.map((t) => ({ ...t, target: targets.get(linkKey(t.domain, t.slug))?.target ?? null, fileName: parseFile(targets.get(linkKey(t.domain, t.slug))?.file)?.name ?? null }));
 
   const series = agg.seriesList(w.from, w.to);
   const summary: OverviewDTO = {
@@ -362,16 +363,16 @@ export async function overview(env: Env, period: Period, now = new Date(), opts:
   return { ...summary, dims: Object.fromEntries(DIMS.map((d) => [d, agg.breakdown(d)])) as Record<Dim, BreakdownRow[]> };
 }
 
-/** Targets keyed by linkKey. */
-async function targetsFor(env: Env, links: Link[]): Promise<Map<string, string>> {
+/** Where links lead, keyed by linkKey. */
+async function targetsFor(env: Env, links: Link[]): Promise<Map<string, { target: string; file: string | null }>> {
   if (links.length === 0) return new Map();
   const { results } = await env.DB.prepare(
-    `SELECT l.domain, l.slug, l.target FROM json_each(?1) j
+    `SELECT l.domain, l.slug, l.target, l.file FROM json_each(?1) j
      JOIN links l ON l.domain = json_extract(j.value, '$[0]') AND l.slug = json_extract(j.value, '$[1]')`,
   )
     .bind(JSON.stringify(links.map((l) => [l.domain, l.slug])))
-    .all<{ domain: string; slug: string; target: string }>();
-  return new Map(results.map((r) => [linkKey(r.domain, r.slug), r.target]));
+    .all<{ domain: string; slug: string; target: string; file: string | null }>();
+  return new Map(results.map((r) => [linkKey(r.domain, r.slug), r]));
 }
 
 /** Display cap when real misses have no limit. */

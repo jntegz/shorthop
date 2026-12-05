@@ -12,7 +12,7 @@ import { addDays, dayStartSec } from "../shared/dates";
 import { formatMoney } from "../shared/sites";
 import { MAX_REPORT_LINKS, SHARE_RANGES, type BreakdownRow, type CampaignStatsDTO, type LinkStatsDTO, type RecentHit, type SeriesPoint, type ShareDTO, type ShareRange } from "../shared/types";
 import { aeAvailable, queryRecent } from "./ae";
-import { getLink, nowSec } from "./db";
+import { getLink, hasTag, nowSec } from "./db";
 import { domainsOf, isDevHost } from "./domains";
 import { checkPasswordForm, equal, hmac } from "./link-password";
 import { publicLimit } from "./redirect";
@@ -105,11 +105,8 @@ export async function shareToDTO(env: Env, row: ShareRow, origin: string, opts: 
 /** The links a campaign report covers right now: the tag's links, or the picked ones that still exist. */
 async function reportLinks(env: Env, row: ShareRow): Promise<{ domain: string; slug: string; title: string | null }[]> {
   if (row.scope === "tag") {
-    const pattern = `%,${(row.tag ?? "").replace(/[\\%_]/g, (m) => `\\${m}`)},%`;
-    const { results } = await env.DB.prepare(
-      `SELECT domain, slug, title FROM links WHERE (',' || tags || ',') LIKE ?1 ESCAPE '\\' ORDER BY created_at LIMIT ${MAX_REPORT_LINKS}`,
-    )
-      .bind(pattern)
+    const { results } = await env.DB.prepare(`SELECT domain, slug, title FROM links WHERE ${hasTag("?1")} ORDER BY created_at LIMIT ${MAX_REPORT_LINKS}`)
+      .bind(row.tag ?? "")
       .all<{ domain: string; slug: string; title: string | null }>();
     return results;
   }
@@ -137,6 +134,13 @@ const BASE_HEADERS = {
 function html(body: string, status: number, extra: Record<string, string> = {}): Response {
   return new Response(body, { status, headers: { ...BASE_HEADERS, ...extra } });
 }
+
+/**
+ * The password form. With no-referrer, browsers would send it with "Origin: null",
+ * which looks like another site's (link-password.ts); same-origin still never
+ * passes the address, and the secret in it, to anyone else.
+ */
+const askPassword = (error: string | null, status: number, extra: Record<string, string> = {}) => html(passwordCard(error), status, { "Referrer-Policy": "same-origin", ...extra });
 
 /** "abc12345.secret" → its parts; null when the path can't be a share. */
 export function parseSharePath(path: string): { id: string; secret: string } | null {
@@ -198,10 +202,10 @@ export async function serveShare(request: Request, env: Env, ctx: ExecutionConte
         // A meta refresh rather than a 303, for the same reason as protected links (protection-pages.ts).
         return html(card("Unlocked", "Unlocked", "Opening the statistics.", { refresh: path }), 200, { "Set-Cookie": await accessCookie(env, row, path) });
       }
-      if (attempt.reason === "limited") return html(passwordCard("Too many tries. Wait a minute, then try again."), 429, { "Retry-After": "60" });
-      return html(passwordCard(attempt.reason === "wrong" ? "That password isn't right. Check it and try again." : "Something went wrong. Try again."), 401);
+      if (attempt.reason === "limited") return askPassword("Too many tries. Wait a minute, then try again.", 429, { "Retry-After": "60" });
+      return askPassword(attempt.reason === "wrong" ? "That password isn't right. Check it and try again." : "Something went wrong. Try again.", 401);
     }
-    if (!(await hasAccess(request, env, row))) return html(passwordCard(null), 200);
+    if (!(await hasAccess(request, env, row))) return askPassword(null, 200);
   } else if (request.method === "POST") {
     return new Response("Method not allowed", { status: 405, headers: { Allow: "GET, HEAD" } });
   }
@@ -352,14 +356,15 @@ const STYLE = `
 export const SHARE_THEMES = ["auto", "light", "dark"] as const;
 export type ShareTheme = (typeof SHARE_THEMES)[number];
 
-function doc(title: string, body: string, head = "", theme: ShareTheme = "auto"): string {
+/** `referrer`: the password form's page needs same-origin; a meta tag overrides the header (see askPassword). */
+function doc(title: string, body: string, head = "", theme: ShareTheme = "auto", referrer = "no-referrer"): string {
   return `<!doctype html>
 <html lang="en"${theme === "auto" ? "" : ` data-theme="${theme}"`}>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex, nofollow">
-<meta name="referrer" content="no-referrer">
+<meta name="referrer" content="${referrer}">
 <title>${escapeHtml(title)}</title>${head}
 <style>${STYLE}</style>
 </head>
@@ -380,6 +385,9 @@ function passwordCard(error: string | null): string {
 ${error ? `<p class="err" role="alert">${escapeHtml(error)}</p>` : ""}
 <form method="post"><label for="pw">Password</label><input id="pw" name="password" type="password" autocomplete="current-password" required autofocus><button type="submit">View statistics</button></form>
 </div></div>`,
+    "",
+    "auto",
+    "same-origin",
   );
 }
 

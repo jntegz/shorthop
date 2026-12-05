@@ -465,7 +465,7 @@ function PaymentRow({ p, site, onVisitor, fmt }: { p: SitePaymentDTO; site: Site
           {p.testMode ? " · test" : ""}
         </span>
         {p.unverified ? (
-          <span className="ui-table-sub ui-site-warn" title={`Gumroad didn't confirm this: its connection has no access token, or Gumroad couldn't be asked or didn't show it when it arrived. Anyone who knows the webhook address could have sent it.${p.kind === "charge" ? "" : " Unless its sale is unverified too, it doesn't count in net revenue until it is confirmed."}`}>
+          <span className="ui-table-sub ui-site-warn" title={`Gumroad didn't confirm this: its connection has no access token, or Gumroad couldn't be asked or didn't show it when it arrived. Anyone who knows the webhook address could have sent it.${p.kind === "charge" ? (p.amountSiteMinor === 0 && p.amountMinor !== 0 ? " It doesn't count in revenue until it is confirmed." : "") : " Unless its sale counts unverified too, it doesn't count in net revenue until it is confirmed."}`}>
             Unverified
           </span>
         ) : null}

@@ -5,7 +5,8 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { ConnectionDTO, SiteDTO } from "../src/shared/sites";
 import { splitOwnParams } from "../src/shared/target";
 import { readCapped } from "../src/worker/body";
-import { findMatch, rematchAll, tokenLike, type PaymentRow } from "../src/worker/revenue/match";
+import { storePayment } from "../src/worker/revenue/ingest";
+import { findMatch, hasRef, rematchAll, type PaymentRow } from "../src/worker/revenue/match";
 import { globalLockedUntil, loginEventStmt, recordGlobalFailure } from "../src/worker/session";
 import { GLOBAL_MIN_NETWORKS } from "../src/shared/login-policy";
 import { listSites } from "../src/worker/web/sites";
@@ -88,11 +89,31 @@ describe("payment connection secrets", () => {
 
 describe("payment matching", () => {
   it("treats _ and % in a ref as themselves", async () => {
-    const like = (value: string, ref: string) => env.DB.prepare("SELECT (' ' || ?1 || ' ') LIKE ?2 ESCAPE '!' AS m").bind(value, tokenLike(ref)).first<{ m: number }>();
-    expect((await like("abcd cs_123", "____"))?.m).toBe(0);
-    expect((await like("abcd cs_123", "cs%"))?.m).toBe(0);
-    expect((await like("abcd cs_123", "cs_123"))?.m).toBe(1);
-    expect((await like("a!b", "a!b"))?.m).toBe(1);
+    const has = async (value: string, ref: string) => (await env.DB.prepare(`SELECT ${hasRef("?2")} AS m FROM (SELECT ?1 AS order_ref)`).bind(value, ref).first<{ m: number }>())?.m;
+    expect(await has("abcd cs_123", "____")).toBe(0);
+    expect(await has("abcd cs_123", "cs%")).toBe(0);
+    expect(await has("abcd cs_123", "cs_12")).toBe(0);
+    expect(await has("abcd cs_123", "cs_123")).toBe(1);
+    expect(await has("a!b", "a!b")).toBe(1);
+  });
+
+  // D1's LIKE refuses a pattern of over 50 bytes, and a Stripe Checkout Session id has about 66.
+  it("stores every Stripe checkout of a site, with ids as long as real ones", async () => {
+    const site = await createSite();
+    const id = (n: string) => `pi_3P${n.repeat(22)}`;
+    const session = (n: string) => `cs_live_${n.repeat(58)}`;
+    const base = { occurredAt: now(), amountMinor: 5000, currency: "USD", productIds: [], testMode: false };
+    for (const n of ["a", "b", "c"]) {
+      expect(await storePayment(env.DB, site, "stripe", null, { ...base, kind: "charge", billing: "one_time", providerId: id(n), refs: [session(n)] })).toBe(`stripe:charge:${id(n)}`);
+    }
+    // A refund that names only the session finds its charge.
+    const refund = await storePayment(env.DB, site, "stripe", null, { ...base, kind: "refund", billing: null, providerId: "ch_b", refs: [], parentRef: session("b") });
+    expect(await env.DB.prepare("SELECT parent_id FROM payments WHERE id = ?1").bind(refund).first()).toEqual({ parent_id: `stripe:charge:${id("b")}` });
+    // The same for a payment sent to the API, and for searching by its id.
+    const own = `order-${"9".repeat(60)}`;
+    expect((await call(`${API}/sites/${site.id}/payments`, json({ id: own, amount: 5, currency: "USD" }))).status).toBe(201);
+    const found = await (await call(`${API}/sites/${site.id}/payments/search`, json({ range: "7d", q: own }))).json<{ total: number }>();
+    expect(found.total).toBe(1);
   });
 
   it("gives every unmatched payment its turn, not the same newest ones every day", async () => {

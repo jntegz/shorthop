@@ -62,6 +62,7 @@ export async function resetData(): Promise<void> {
     env.DB.prepare("DELETE FROM target_checks"),
     env.DB.prepare("DELETE FROM link_versions"),
     env.DB.prepare("DELETE FROM preview_images"),
+    env.DB.prepare("DELETE FROM files"),
     env.DB.prepare("DELETE FROM utm_presets"),
     env.DB.prepare("DELETE FROM webhook_deliveries"),
     env.DB.prepare("DELETE FROM webhooks"),

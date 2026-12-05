@@ -8,8 +8,24 @@
 
 export type BackupRow = Record<string, unknown>;
 
-/** manifest.json's version. From 2, links say whether they had a password. */
-export const BACKUP_VERSION = 2;
+/** manifest.json's version. From 2, links say whether they had a password; from 3, their history and deleted links do too. */
+export const BACKUP_VERSION = 3;
+/** An older backup's links would come back open. */
+export const LINK_PASSWORDS_VERSION = 2;
+
+/** Tables that say which uploaded images and files are in use, and the lists of those. */
+const USES_UPLOADS = ["links", "settings", "link_versions"];
+const UPLOADS = ["preview_images", "files"];
+
+/**
+ * The order to load a backup's tables in. Loading can take days on Workers Free, and
+ * the daily cleanup deletes images and files nothing uses: their lists come after
+ * everything that does. Backups from before version 3 have link_versions later.
+ */
+export function restoreOrder(tables: string[]): string[] {
+  const rank = (t: string) => (USES_UPLOADS.includes(t) ? 0 : UPLOADS.includes(t) ? 2 : 1);
+  return tables.map((t, i) => ({ t, i })).sort((a, b) => rank(a.t) - rank(b.t) || a.i - b.i).map(({ t }) => t);
+}
 
 /** A visitor id that belongs to nobody: matching and identify ignore it (ERASED_VISITOR_PREFIX in src/worker/revenue/match.ts). */
 export const NOBODY_VISITOR_PREFIX = "erased_";
@@ -43,11 +59,25 @@ export function newRestoreContext(now: number, random: () => string): RestoreCon
 }
 
 const RULES: Record<string, (row: BackupRow, c: RestoreContext) => BackupRow | null> = {
-  // A link that had a password must not come back open to anyone with the address.
+  // A link that had a password must not come back open to anyone with the address, nor show where it goes to
+  // people who can't edit links. It is off, and has a password no one can enter until a new one is set.
   links: ({ password_protected: hadPassword, ...row }, c) => {
     if (!hadPassword) return row;
     c.report.passwordLinks.push(`${String(row.domain)}/${String(row.slug)}`);
-    return { ...row, active: 0 };
+    return { ...row, active: 0, password_hash: NO_SECRET };
+  },
+  // The same for its saved versions. A deleted link is brought back from its delete version, so that one is off too.
+  // Not the others: History restores a version's on/off as it was, and with a password no one can enter, or the link's own.
+  link_versions: (row) => {
+    let snapshot: Record<string, unknown>;
+    try {
+      snapshot = JSON.parse(String(row.snapshot)) as Record<string, unknown>;
+    } catch {
+      return row;
+    }
+    const { password_protected: hadPassword, ...rest } = snapshot;
+    if (!hadPassword) return row;
+    return { ...row, snapshot: JSON.stringify({ ...rest, ...(row.action === "delete" ? { active: 0 } : {}), password_hash: NO_SECRET }) };
   },
   settings: (row) => (SKIPPED_SETTINGS.has(String(row.key)) ? null : row),
   // A new epoch: no session from before the restore fits it. They get a password through a new invite.
@@ -97,6 +127,90 @@ function sqlValue(v: unknown): string {
 export function insertSql(table: string, row: BackupRow): string {
   const cols = Object.keys(row);
   return `INSERT OR REPLACE INTO ${identifier(table)} (${cols.map(identifier).join(", ")}) VALUES (${cols.map((c) => sqlValue(row[c])).join(", ")});`;
+}
+
+/** Each backed-up table's primary key, in order: backups page along it (src/worker/backup.ts), and a restore finds a row by it (rowSql). */
+export const TABLE_KEYS = {
+  links: "domain, slug",
+  settings: "key",
+  users: "email",
+  api_keys: "id",
+  webhooks: "id",
+  stat_shares: "id",
+  utm_presets: "id",
+  sites: "id",
+  funnels: "id",
+  payment_connections: "id",
+  payments: "id",
+  subscriptions: "id",
+  privacy_requests: "id",
+  erasure_ledger: "site_id, kind, hash",
+  fx_rates: "date, currency",
+  link_milestones: "domain, slug",
+  target_checks: "target",
+  link_versions: "id",
+  preview_images: "key",
+  files: "key",
+  link_clicks: "ref",
+  tracked_clicks: "id",
+  tracked_click_details: "click_id",
+  site_spikes: "site_id, source, detected_at",
+  web_daily_events: "site_id, day, kind, name",
+  web_visitors: "site_id, id",
+  daily_stats: "date, domain, slug, country, device, source",
+  daily_dims: "date, domain, slug, dim, value",
+  web_sessions: "id",
+} as const;
+
+/** D1 refuses a longer statement. */
+export const MAX_STATEMENT = 100_000;
+
+const utf8 = new TextEncoder();
+const bytes = (s: string) => utf8.encode(s).length;
+/** What one character adds to sqlValue's text: a quote is doubled, and a NUL is spliced in as char(0). */
+const quoted = (ch: string) => (ch === "'" ? 2 : ch === "\0" ? 18 : bytes(ch));
+
+/**
+ * One row as statements D1 takes. Almost always one INSERT; a row too long for that (a large
+ * setting, a bio page with many buttons in a version) is inserted with its longest texts left
+ * empty, and UPDATEs add them back a part at a time. `keys`: the table's primary key, which the
+ * UPDATEs find the row by. Load them together: the INSERT starts the row afresh, so the group
+ * can run again.
+ */
+export function rowSql(table: string, row: BackupRow, keys: readonly string[], max = MAX_STATEMENT): string[] {
+  const whole = insertSql(table, row);
+  if (bytes(whole) <= max || !keys.length || keys.some((k) => row[k] === undefined)) return [whole];
+  const first: BackupRow = { ...row };
+  const later: [string, string][] = [];
+  const texts = Object.keys(row)
+    .filter((col) => !keys.includes(col) && typeof row[col] === "string")
+    .sort((a, b) => bytes(String(row[b])) - bytes(String(row[a])));
+  for (const col of texts) {
+    if (bytes(insertSql(table, first)) <= max) break;
+    later.push([col, String(row[col])]);
+    first[col] = "";
+  }
+  const where = ` WHERE ${keys.map((k) => `${identifier(k)} = ${sqlValue(row[k])}`).join(" AND ")};`;
+  const out = [insertSql(table, first)];
+  for (const [col, value] of later) {
+    const head = `UPDATE ${identifier(table)} SET ${identifier(col)} = ${identifier(col)} || `;
+    // Room for the text itself: what the statement holds besides it, its quotes and a margin.
+    const room = max - bytes(head) - bytes(where) - 64;
+    let part = "";
+    let size = 0;
+    // By code point, so no character is cut in two.
+    for (const ch of value) {
+      if (size + quoted(ch) > room && part) {
+        out.push(`${head}${sqlValue(part)}${where}`);
+        part = "";
+        size = 0;
+      }
+      part += ch;
+      size += quoted(ch);
+    }
+    if (part) out.push(`${head}${sqlValue(part)}${where}`);
+  }
+  return out;
 }
 
 /** Last of a restore: sessions from before it stop working (logged-out ones aren't in a backup). */

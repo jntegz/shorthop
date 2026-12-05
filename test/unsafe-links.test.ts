@@ -2,6 +2,7 @@ import { env } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { LinkDTO } from "../src/shared/types";
 import { checkUnsafeBacklog } from "../src/worker/health";
+import { FREE } from "../src/worker/plan";
 import { API, bearer, call, json, ORIGIN, resetData } from "./helpers";
 
 const ON = { SAFETY_DNS: "" } as Partial<Env>;
@@ -302,15 +303,16 @@ describe("unsafe destinations in an import", () => {
   });
 
   it("looks up each host once across the batch, up to the plan's share, and leaves the rest to the next backlog run", async () => {
+    const share = FREE.inlineLookups;
     const rows = [
-      ...Array.from({ length: 12 }, (_, i) => ({ slug: `c${i}`, target: `https://h${i}.imp-cap.example/` })),
+      ...Array.from({ length: share + 2 }, (_, i) => ({ slug: `c${i}`, target: `https://h${i}.imp-cap.example/` })),
       { slug: "same1", target: "https://h0.imp-cap.example/a" },
-      { slug: "same2", target: "https://h11.imp-cap.example/b" },
+      { slug: "same2", target: `https://h${share + 1}.imp-cap.example/b` },
     ];
     await importRows({ rows }, { WORKERS_PLAN: "free" });
-    expect(asked.sort()).toEqual(Array.from({ length: 10 }, (_, i) => `h${i}.imp-cap.example`).sort());
+    expect(asked.sort()).toEqual(Array.from({ length: share }, (_, i) => `h${i}.imp-cap.example`).sort());
     const waiting = await env.DB.prepare("SELECT slug FROM links WHERE unsafe_at IS NULL ORDER BY slug").all<{ slug: string }>();
-    expect(waiting.results.map((r) => r.slug)).toEqual(["c10", "c11", "same2"]);
+    expect(waiting.results.map((r) => r.slug)).toEqual([`c${share}`, `c${share + 1}`, "same2"]);
     // The next half-hourly run takes links never looked up before the ones whose lookup failed earlier.
     await env.DB.prepare("INSERT INTO links (domain, slug, target, unsafe_tried_at, created_at, updated_at) VALUES ('sh.example', 'aaa', 'https://a.tried-before.example/', 5, 1, 1)").run();
     expect(await backlog(2)).toEqual({ checked: 3, flagged: 0, unknown: 0 });

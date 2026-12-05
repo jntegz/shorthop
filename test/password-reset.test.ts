@@ -142,7 +142,12 @@ describe("forgot password, without email to people", () => {
     await addUser(ANNA, "user", [], { password: PASSWORD });
     await addUser("ben@example.com", "user", [], { password: PASSWORD });
     await env.DB.prepare("UPDATE users SET paused_at = ? WHERE email = 'ben@example.com'").bind(nowSec()).run();
-    expect((await open("/_admin/forgot", "ben@example.com")).status).toBe(403);
+    const notice = await open("/_admin/forgot", "ben@example.com");
+    expect(notice.status).toBe(403);
+    // Signing out ends this session too, and works without Cloudflare Access in front.
+    const html = await notice.text();
+    expect(html).toContain('<form method="post" action="/_admin/logout">');
+    expect(html).not.toContain("cdn-cgi");
 
     const mail = mailbox();
     await open("/_admin/forgot", ANNA, { PEOPLE_MAIL: mail.binding } as Partial<Env>, {});

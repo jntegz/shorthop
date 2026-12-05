@@ -7,6 +7,7 @@
 
 import { z } from "zod";
 import {
+  deletedQuerySchema,
   bulkSchema,
   byTargetQuerySchema,
   checkConfirmSchema,
@@ -23,6 +24,7 @@ import {
   tagRenameSchema,
   updateLinkSchema,
   updateShareSchema,
+  uploadFileQuerySchema,
   utmPresetSchema,
 } from "../shared/schemas";
 import { apiIdentifySchema, apiPaymentSchema, breakdownQuerySchema, createSiteSchema, eventListQuerySchema, funnelSchema, goalPropsQuerySchema, paymentsQuerySchema, paymentsSearchSchema, peakQuerySchema, siteQuerySchema, updateSiteSchema } from "../shared/sites";
@@ -34,6 +36,8 @@ interface Route {
   tag: string;
   query?: z.ZodType;
   body?: z.ZodType;
+  /** The body is a file's raw bytes. */
+  upload?: true;
   /** The response isn't JSON. */
   produces?: "text/csv" | "text/plain";
 }
@@ -45,8 +49,8 @@ export const CATALOG: Record<string, Route> = {
   "GET /links": { tag: "Links", summary: "List links with clicks in a period (up to 5,000)", query: listQuerySchema },
   "POST /links": { tag: "Links", summary: "Create a link (target or url is required). ?format=text returns just the short URL.", body: createLinkSchema },
   "GET /links/:domain/:slug": { tag: "Links", summary: "One link with all its settings" },
-  "PATCH /links/:domain/:slug": { tag: "Links", summary: "Change any of a link's settings; only the fields sent change. Send the link's `version` to get a 409 instead of editing a newer state", body: updateLinkSchema },
-  "DELETE /links/:domain/:slug": { tag: "Links", summary: "Delete a link (restorable for 90 days)" },
+  "PATCH /links/:domain/:slug": { tag: "Links", summary: "Change any of a link's settings; only the fields sent change. Send the link's `version` to get a 409 instead of editing a newer state. On a link that opens a file, `target` is only the fallback: send `file: null` too to make it redirect", body: updateLinkSchema },
+  "DELETE /links/:domain/:slug": { tag: "Links", summary: "Delete a link (restorable, for 90 days unless the workspace changed it)" },
   "GET /links/:domain/:slug/dependents": { tag: "Links", summary: "Links that send their visitors to this one" },
   "GET /links/:domain/:slug/history": { tag: "Links", summary: "A link's saved versions" },
   "POST /links/:domain/:slug/history/:id/restore": { tag: "Links", summary: "Put a link back the way it was in a version. Its password stays as it is now unless you add ?password=version" },
@@ -66,7 +70,7 @@ export const CATALOG: Record<string, Route> = {
   "POST /clicks/by-ip/erase": { tag: "Advanced tracking", summary: "Erase every tracked click from one IP address (a person's erasure request)", body: ipSchema },
   "GET /links/by-target": { tag: "Links", summary: "Links that already go to a destination", query: byTargetQuerySchema },
   "POST /links/bulk": { tag: "Links", summary: "Enable, disable, tag, untag or delete many links (20 per request on Workers Free, 100 on Paid)", body: bulkSchema },
-  "GET /deleted": { tag: "Links", summary: "Recently deleted links" },
+  "GET /deleted": { tag: "Links", summary: "Deleted links that can be restored, 200 at a time; send next back as before", query: deletedQuerySchema },
   "POST /deleted/:domain/:slug/restore": { tag: "Links", summary: "Restore a deleted link" },
   "GET /tags": { tag: "Links", summary: "Tags, with how many links have each" },
   "POST /tags/rename": { tag: "Links", summary: "Rename a tag on every link, or merge it into another", body: tagRenameSchema },
@@ -107,9 +111,11 @@ export const CATALOG: Record<string, Route> = {
   "GET /checks/links/:domain/:slug": { tag: "Link health", summary: "One link's destination checks" },
   "POST /checks/links/:domain/:slug": { tag: "Link health", summary: "Check one link's destinations now" },
 
+  "POST /files": { tag: "Tools", summary: "Upload a file for a link to serve (raw bytes, up to 95 MB, with a Content-Length). Send the returned `key` as `file: { key }` when creating or changing a link. 501 without the FILES bucket", query: uploadFileQuerySchema, upload: true },
   "POST /previews/images": { tag: "Tools", summary: "Upload a social-preview image (raw bytes, up to 5 MB)" },
   "POST /previews/fetch": { tag: "Tools", summary: "Read a page's own title, description and image", body: fetchPreviewSchema },
   "POST /previews/ai/slug": { tag: "Tools", summary: "Workers AI: slug ideas for a destination (501 without the AI binding)", body: fetchPreviewSchema },
+  "POST /previews/ai/tags": { tag: "Tools", summary: "Workers AI: up to three of your existing tags for a destination (501 without the AI binding)", body: fetchPreviewSchema },
   "POST /previews/ai/preview": { tag: "Tools", summary: "Workers AI: a preview title and description (501 without the AI binding)", body: fetchPreviewSchema },
   "GET /utm-presets": { tag: "Tools", summary: "Saved UTM templates" },
   "POST /utm-presets": { tag: "Tools", summary: "Save a UTM template", body: utmPresetSchema },
@@ -185,6 +191,9 @@ export const INTERNAL = new Set([
   "PUT /settings",
   "GET /settings/not-found",
   "PUT /settings/not-found",
+  "GET /files",
+  "PUT /files/settings",
+  "POST /files/free",
   "GET /settings/not-found/image",
   "PUT /settings/not-found/image",
   "DELETE /settings/not-found/image",
@@ -193,6 +202,8 @@ export const INTERNAL = new Set([
   "POST /settings/rollup",
   "GET /settings/health",
   "POST /settings/health/test-alert",
+  "PUT /settings/history",
+  "PUT /settings/digest",
   "GET /settings/digest/preview",
   "POST /settings/digest/test",
   "GET /settings/mail",
@@ -285,6 +296,7 @@ export function openApiDocument(origin: string, include: (key: string) => boolea
       summary: route.summary,
       description: `${route.summary}.${permissionText(key)}`,
       parameters: [...params, ...queryParams],
+      ...(route.upload ? { requestBody: { required: true, content: { "application/octet-stream": { schema: { type: "string", format: "binary" } } } } } : {}),
       ...(route.body ? { requestBody: { required: true, content: { "application/json": { schema: jsonSchema(route.body) } } } } : {}),
       responses: {
         "200": { description: "OK", content: { [route.produces ?? "application/json"]: { schema: route.produces ? { type: "string" } : { type: "object" } } } },

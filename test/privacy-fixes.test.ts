@@ -146,6 +146,24 @@ describe("a checkout reference doesn't say who paid", () => {
   });
 });
 
+describe("a browser's identify and the server's", () => {
+  it("doesn't pass a browser's email off as the server's word", async () => {
+    const site = await createSite();
+    const s = await visit(site, PLANTER);
+    await collect(site, { t: "identify", v: PLANTER, e: { email: "victim@example.com", name: "Victim" } });
+    expect(await row("SELECT email, trust FROM web_visitors WHERE id = ?1", PLANTER)).toEqual({ email: "victim@example.com", trust: "client" });
+    expect((await identify(site, { ref: s, userId: "user-42" })).status).toBe(200);
+    expect(await row("SELECT email, name, user_id, trust FROM web_visitors WHERE id = ?1", PLANTER)).toEqual({ email: null, name: null, user_id: "user-42", trust: "server" });
+    // The victim's payment is neither matched to that visitor nor theirs to export.
+    await pay(site, { id: "v1", email: "victim@example.com" });
+    expect(await row("SELECT session_id, proves_identity FROM payments WHERE id = 'api:charge:v1'")).toEqual({ session_id: null, proves_identity: 0 });
+    expect(await lookup(site, { visitorId: PLANTER })).toMatchObject({ payments: 0 });
+    // What the server sends later adds to what it sent before.
+    await identify(site, { ref: s, email: "own@example.com" });
+    expect(await row("SELECT email, user_id FROM web_visitors WHERE id = ?1", PLANTER)).toEqual({ email: "own@example.com", user_id: "user-42" });
+  });
+});
+
 describe("who a privacy request reaches", () => {
   it("doesn't reach the victim's payment from the visitor that planted the reference", async () => {
     const site = await createSite();
@@ -470,7 +488,7 @@ describe("re-applying erasures after a restore", () => {
   async function restoreOld(site: SiteDTO) {
     await env.DB.batch([
       env.DB.prepare("INSERT INTO web_visitors (site_id, id, first_seen, email, trust) VALUES (?1, ?2, 1, 'buyer@example.com', 'server')").bind(site.id, BUYER),
-      env.DB.prepare("INSERT INTO web_sessions (id, site_id, visitor_id, started_at, last_seen_at) VALUES ('restoredvisit0001', ?1, ?2, 1, 1)").bind(site.id, BUYER),
+      env.DB.prepare("INSERT INTO web_sessions (id, site_id, visitor_id, started_at, last_seen_at, source) VALUES ('restoredvisit0001', ?1, ?2, 1, 1, 'newsletter')").bind(site.id, BUYER),
       env.DB.prepare("DELETE FROM payments WHERE id = 'api:charge:p1'"),
       env.DB.prepare(
         `INSERT INTO payments (id, site_id, provider, kind, occurred_at, amount_minor, currency, email, customer_id, visitor_id, session_id, credited_session_id, matched_by, confidence, proves_identity, created_at)
@@ -499,6 +517,9 @@ describe("re-applying erasures after a restore", () => {
     expect(await row("SELECT email, customer_id, personal_cleared_at FROM payments WHERE id = 'api:charge:p1'")).toMatchObject({ email: null, customer_id: null, personal_cleared_at: expect.any(Number) });
     expect(await row("SELECT amount_minor FROM payments WHERE id = 'api:charge:p1'")).toEqual({ amount_minor: 5000 });
     expect(await row("SELECT email FROM payments WHERE id = 'api:charge:other'")).toEqual({ email: "other@example.com" });
+    // Revenue by source still adds up: credited to a visit that belongs to nobody now.
+    expect(await bySource(site)).toEqual([{ source: "newsletter", total: 5000 }]);
+    expect(await row("SELECT credited_session_id = 'restoredvisit0001' AS old FROM payments WHERE id = 'api:charge:p1'")).toEqual({ old: 0 });
   });
 
   it("leaves someone who came back afterwards and gave their details again", async () => {

@@ -12,6 +12,10 @@ declare namespace Cloudflare {
     TRACKING_NET?: string;
     /** Code Mode's sandbox (worker_loaders, Workers Paid): commented out in the default config. */
     LOADER?: WorkerLoader;
+    /** Uploaded files behind short links (an R2 bucket): commented out in the default config. */
+    FILES?: R2Bucket;
+    /** An AI Gateway on the account, for Workers AI requests (src/worker/ai.ts). */
+    AI_GATEWAY_ID?: string;
   }
 }
 interface Env {
@@ -20,6 +24,8 @@ interface Env {
   ENCRYPTION_KEY?: string;
   TRACKING_NET?: string;
   LOADER?: WorkerLoader;
+  FILES?: R2Bucket;
+  AI_GATEWAY_ID?: string;
 }
 
 // The qrcode package's encoder alone (src/worker/qr-svg.ts); @types/qrcode covers only the entry.

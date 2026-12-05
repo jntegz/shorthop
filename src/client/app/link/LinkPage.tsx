@@ -10,6 +10,8 @@ import { ArrowLeft, Copy, Ellipsis, ExternalLink, History, Pencil, Power, QrCode
 import { lazy, Suspense, useEffect, useState, type ReactNode } from "react";
 import { Link, useLocation, useNavigate, useParams } from "react-router";
 import { toast } from "sonner";
+import { fileSize } from "../../../shared/files";
+import { restorableFor } from "../../../shared/history";
 import type { LinkDTO } from "../../../shared/types";
 import { api, call, keys } from "../../api";
 import { PeakHours } from "../hits/PeakHours";
@@ -19,7 +21,7 @@ import { LinkPower } from "../../components/LinkPower";
 import { ShareStats, useShares } from "../../components/ShareStats";
 import { includesToday, StatsFreshness } from "../hits/freshness";
 import { linkPath, linkState, useLinkLabel } from "../../lib/links";
-import { useCan } from "../../lib/me";
+import { useCan, useDeletedDays } from "../../lib/me";
 import { copy } from "../../lib/utils";
 import { usePeriod, type Metric } from "../data";
 import { PeriodBar, RowsSkeleton } from "../parts";
@@ -102,7 +104,7 @@ function NotFound({ domain, slug }: { domain: string; slug: string }) {
         <h1 className="ui-h1 ui-ld-slug" translate="no">{label}</h1>
         <p className="ui-state-title">There’s no link at this address.</p>
         <div className="ui-state-body">
-          <p>It may have been deleted (Recently deleted on the links page keeps it for 90 days), or the address has a typo.</p>
+          <p>It may have been deleted (look in Recently deleted on the links page), or the address has a typo.</p>
         </div>
         <div className="ui-ld-state-actions">
           <Button asChild variant={can("links.create") ? "secondary" : "primary"}>
@@ -187,6 +189,7 @@ function Loaded({ link }: { link: LinkDTO }) {
   }, [hash, navigate, edits]);
 
   const undelete = useRestoreDeleted();
+  const deletedDays = useDeletedDays();
   const remove = useMutation({
     mutationFn: () => call(api.links[":domain"][":slug"].$delete({ param: { domain, slug } })),
     onSuccess: () => {
@@ -282,6 +285,12 @@ function Loaded({ link }: { link: LinkDTO }) {
               <span className="ui-ld-dest">
                 <span className="ui-ld-arrow" aria-hidden>→</span>
                 <span className="ui-ld-dest-text">Destination hidden (password-protected)</span>
+              </span>
+            ) : link.file ? (
+              <span className="ui-ld-dest" title={link.file.name}>
+                <span className="ui-ld-arrow" aria-hidden>→</span>
+                <span className="ui-sr">File: </span>
+                <span className="ui-ld-dest-text" translate="no">{link.file.name} ({fileSize(link.file.size)})</span>
               </span>
             ) : (
             <a href={link.target} target="_blank" rel="noreferrer noopener" className="ui-ld-dest" title={link.target}>
@@ -412,7 +421,7 @@ function Loaded({ link }: { link: LinkDTO }) {
         onOpenChange={setConfirmDelete}
         size="sm"
         title={`Delete ${label}?`}
-        description="The short link stops working and its slug becomes free. Stats already collected stay. You can restore it from Recently deleted for 90 days; to stop a link for a while, disable it instead."
+        description={`The short link stops working and its slug becomes free. Stats already collected stay. You can restore it from Recently deleted ${restorableFor(deletedDays)}; to stop a link for a while, disable it instead.`}
         footer={
           <>
             <Button onClick={() => setConfirmDelete(false)}>Cancel</Button>

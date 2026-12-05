@@ -93,6 +93,17 @@ describe("removing a domain", () => {
     expect(await count("SELECT COUNT(*) AS n FROM daily_dims WHERE domain = 'sh.example'")).toBe(2);
   });
 
+  it("ends the shared statistics pages of the domain's links, for good", async () => {
+    await addLinks("alt.example", ["guide"]);
+    await addLinks("sh.example", ["guide"]);
+    const share = (id: string, domain: string) =>
+      env.DB.prepare("INSERT OR REPLACE INTO stat_shares (id, domain, slug, secret_hash, secret_enc, created_by, created_at) VALUES (?, ?, 'guide', 'hash', 'enc', 'owner', 1)").bind(id, domain);
+    await env.DB.batch([share("gone", "alt.example"), share("kept", "sh.example")]);
+    await purgeAll("alt.example");
+    // Otherwise whoever has the old address would see the statistics of a new link on the same slug.
+    expect(await rows("SELECT id, revoked_at IS NOT NULL AS revoked FROM stat_shares ORDER BY id")).toEqual([{ id: "gone", revoked: 1 }, { id: "kept", revoked: 0 }]);
+  });
+
   it("leaves a subdomain alone when its parent domain is removed", async () => {
     await addLinks("sh.example", ["guide"]);
     await addLinks("go.sh.example", ["guide"]);

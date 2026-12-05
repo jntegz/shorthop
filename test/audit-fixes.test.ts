@@ -139,7 +139,15 @@ describe("password forms of links", () => {
         undefined,
         { LINK_PASSWORD_LIMITER: ALLOW_ALL },
       );
-    const foreign: Record<string, string>[] = [{ "Sec-Fetch-Site": "cross-site" }, { "Sec-Fetch-Site": "same-site" }, { Origin: "https://evil.example" }];
+    const foreign: Record<string, string>[] = [
+      { "Sec-Fetch-Site": "cross-site" },
+      { "Sec-Fetch-Site": "same-site" },
+      { Origin: "https://evil.example" },
+      // A page without an origin of its own (a sandboxed frame), in browsers with and without Sec-Fetch-Site.
+      { Origin: "null" },
+      { Origin: "null", "Sec-Fetch-Site": "cross-site" },
+      { Origin: "https://evil.example", "Sec-Fetch-Site": "same-origin" },
+    ];
     for (const headers of foreign) {
       // Refused as a bad request, not checked as a guess.
       expect(await (await post(headers)).text(), JSON.stringify(headers)).toContain("Something went wrong");
@@ -148,6 +156,30 @@ describe("password forms of links", () => {
     // The page's own form still counts.
     expect(await (await post({ "Sec-Fetch-Site": "same-origin", Origin: ORIGIN })).text()).toContain("That password isn&#39;t right");
     expect((await env.DB.prepare("SELECT COUNT(*) AS n FROM auth_failures").first<{ n: number }>())?.n).toBeGreaterThan(0);
+  });
+
+  it("take the right password as browsers send it, on links and on statistics pages", async () => {
+    expect((await call(`${API}/links`, json({ slug: "secret", target: "https://example.com/private-doc", password: "open sesame" }))).status).toBe(201);
+    const { share } = (await (await call(`${API}/links/sh.example/secret/shares`, json({ name: "For a client", password: "open sesame" }))).json()) as { share: { url: string } };
+    for (const address of [`${ORIGIN}/secret`, share.url]) {
+      // The policy decides what the browser puts in Origin: with no-referrer it is "null", on the page's own form too.
+      const page = await call(new Request(address, { headers: { "User-Agent": "Mozilla/5.0 Chrome/130.0" } }));
+      expect(page.headers.get("Referrer-Policy"), address).toBe("same-origin");
+      // A <meta name="referrer"> overrides the header, so the page mustn't carry a no-referrer one either.
+      expect(await page.text(), address).not.toMatch(/name="referrer" content="no-referrer"/);
+      for (const Origin of [ORIGIN, "null"]) {
+        const res = await call(
+          new Request(address, {
+            method: "POST",
+            headers: { "User-Agent": "Mozilla/5.0 Chrome/130.0", "CF-Connecting-IP": "198.51.100.7", "Content-Type": "application/x-www-form-urlencoded", "Sec-Fetch-Site": "same-origin", Origin },
+            body: new URLSearchParams({ password: "open sesame" }),
+          }),
+          undefined,
+          { LINK_PASSWORD_LIMITER: ALLOW_ALL },
+        );
+        expect([res.status, (await res.text()).includes("Unlocked")], `${address} ${Origin}`).toEqual([200, true]);
+      }
+    }
   });
 });
 

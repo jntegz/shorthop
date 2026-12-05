@@ -136,12 +136,14 @@ describe("Workers Free: at most 45 subrequests per invocation", () => {
     await addHook(["link.created"]);
     await addHook(["link.created", "link.updated"]);
     fetchRoute = dnsAnswer;
-    const rows = Array.from({ length: 20 }, (_, i) => ({ slug: `dns${i}`, target: `https://host${i}.sub-import.example/` }));
+    const key = (i: number) => String(i).padStart(24, "0");
+    await env.DB.prepare("INSERT INTO files (key, name, type, bytes, created_at, created_by, claimed_at) SELECT value, 'a.pdf', 'application/pdf', 1, 1, 'x', 1 FROM json_each(?)").bind(JSON.stringify(Array.from({ length: 20 }, (_, i) => key(i)))).run();
+    const rows = Array.from({ length: 20 }, (_, i) => ({ slug: `dns${i}`, target: `https://host${i}.sub-import.example/`, tags: ["a"], config: { file: { key: key(i), name: "a.pdf", type: "application/pdf", size: 1 } } }));
     const c = counting({ SAFETY_DNS: "" } as Partial<Env>);
     const res = await call(`${API}/import`, json({ rows }), c.env);
     expect(((await res.json()) as ImportResult).created).toBe(20);
-    expect(c.calls.filter((x) => x.includes(DNS_HOST))).toHaveLength(10);
-    expect((await env.DB.prepare("SELECT COUNT(*) AS n FROM links WHERE unsafe_at IS NULL").first<{ n: number }>())?.n).toBe(10);
+    expect(c.calls.filter((x) => x.includes(DNS_HOST))).toHaveLength(FREE.inlineLookups);
+    expect((await env.DB.prepare("SELECT COUNT(*) AS n FROM links WHERE unsafe_at IS NULL").first<{ n: number }>())?.n).toBe(20 - FREE.inlineLookups);
     expect(c.count(), c.calls.join("\n")).toBeLessThanOrEqual(FREE_MAX);
   });
 
@@ -305,9 +307,16 @@ describe("Workers Free: at most 45 subrequests per invocation", () => {
   it("sends the Monday digest without rolling up twice", async () => {
     const queries = mockAeSql([]);
     await env.DB.prepare("INSERT INTO settings (key, value) VALUES ('last_rolled', ?)").bind(addDays(utcDate(new Date()), -3)).run();
+    // With the AI summary on, which adds a setting, a query and the model.
+    await env.DB.batch([
+      env.DB.prepare("INSERT INTO settings (key, value) VALUES ('digest_ai', '1')"),
+      env.DB.prepare("INSERT INTO daily_dims (date, domain, slug, dim, value, clicks, uniques, bots) VALUES (?, 'sh.example', 'a', 'total', '', 5, 5, 0)").bind(addDays(utcDate(new Date()), -5)),
+    ]);
     const c = counting({ ...AE_ENV, ...MAIL_ENV });
-    await cron(c.env, "0 7 * * MON", todayAt(7, 0));
+    const AI = { run: async () => (c.calls.push("AI run"), { response: { lines: ["Clicks rose to 5."] } }) } as unknown as Ai;
+    await cron({ ...c.env, AI } as Env, "0 7 * * MON", todayAt(7, 0));
     expect(c.calls.some((x) => x.includes("api.resend.com")), c.calls.join("\n")).toBe(true);
+    expect(c.calls).toContain("AI run");
     // One rollup's worth of Analytics Engine queries, not two.
     expect(queries.length).toBeLessThanOrEqual(15);
     expect(c.count(), c.calls.join("\n")).toBeLessThanOrEqual(FREE_MAX);

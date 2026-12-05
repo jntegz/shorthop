@@ -104,7 +104,7 @@ Leave `slug` out for a random one. Optional fields:
 ## Good practice
 
 - **Before creating a link, check for an existing one.** Use `GET /api/links/by-target?url=…`. Offer the existing link unless the user wants another, for example to track a different channel with a source tag: add `?s=newsletter` to the short URL.
-- **Deleting is restorable for 90 days.** Restore with `POST /api/deleted/{domain}/{slug}/restore`.
+- **Deleting is restorable,** for 90 days unless the workspace changed it (`workspace.deletedDays` in `GET /api/me`; `null` means forever). Restore with `POST /api/deleted/{domain}/{slug}/restore`.
 - **Disabling is often better than deleting.** `PATCH` with `{"active":false}` keeps the statistics and the slug.
 - **Errors are JSON `{ "error": "…" }`.**
   - A 403 means the key lacks the permission. Say which one is needed rather than retrying.

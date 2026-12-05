@@ -52,10 +52,11 @@ function signed(env: Env, domain: string, slug: string, hash: string, exp: numbe
 /** Cookie path: this link only ("/guide" doesn't match "/guide2"). */
 const cookiePath = (slug: string) => `/${encodeURIComponent(slug)}`;
 
-export async function accessCookie(env: Env, domain: string, slug: string, hash: string, now = Date.now()): Promise<string> {
+/** `path`: another one to send it to, for a file link's own address (src/worker/file-response.ts). */
+export async function accessCookie(env: Env, domain: string, slug: string, hash: string, now = Date.now(), path = cookiePath(slug)): Promise<string> {
   const exp = Math.floor(now / 1000) + LINK_ACCESS_HOURS * 3600;
   const value = `${exp}.${await signed(env, domain, slug, hash, exp)}`;
-  return `${COOKIE}=${value}; Path=${cookiePath(slug)}; Max-Age=${LINK_ACCESS_HOURS * 3600}; HttpOnly; Secure; SameSite=Lax`;
+  return `${COOKIE}=${value}; Path=${path}; Max-Age=${LINK_ACCESS_HOURS * 3600}; HttpOnly; Secure; SameSite=Lax`;
 }
 
 export async function hasAccess(request: Request, env: Env, domain: string, slug: string, hash: string): Promise<boolean> {
@@ -100,8 +101,10 @@ export async function checkPasswordForm(
   // (form posts need no CORS) and use up their network's tries and lock them out.
   const fetchSite = request.headers.get("Sec-Fetch-Site");
   if (fetchSite && fetchSite !== "same-origin" && fetchSite !== "none") return { ok: false, reason: "bad_request" };
+  // "null" is what browsers send from a page with a no-referrer policy, its own form included; there Sec-Fetch-Site,
+  // which no page can set, has to vouch for it. The password pages send same-origin, so others get the real Origin.
   const origin = request.headers.get("Origin");
-  if (origin && origin !== new URL(request.url).origin) return { ok: false, reason: "bad_request" };
+  if (origin && origin !== new URL(request.url).origin && !(origin === "null" && fetchSite === "same-origin")) return { ok: false, reason: "bad_request" };
   const ip = request.headers.get("CF-Connecting-IP");
   if (ip) {
     try {

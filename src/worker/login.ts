@@ -994,7 +994,12 @@ loginApp.post("/_admin/logout", async (c) => {
   const access = await verifyIdentity(c.req.raw, c.env);
   if (cfg && access.ok) {
     const session = await parseSessionCookie(c.req.raw, cfg, access.email, nowSec());
-    if (session) await revokeSession(c.env.DB, session);
+    try {
+      if (session) await revokeSession(c.env.DB, session);
+    } catch (err) {
+      // Logging out of this browser must work without D1 too: the cookies go either way.
+      console.error(JSON.stringify({ message: "session not revoked at logout", error: String(err) }));
+    }
   }
   // Ends the Access session too, except where Access isn't in front (local dev hosts, password-only mode).
   const host = new URL(c.req.url).hostname;

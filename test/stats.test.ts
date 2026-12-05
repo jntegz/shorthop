@@ -2,7 +2,7 @@ import { env } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { addDays, dayStartSec, utcDate } from "../src/shared/dates";
 import type { AccountStatsDTO, LinkStatsDTO, MissRow, OverviewDTO, RecentHit, SettingsDTO } from "../src/shared/types";
-import { AeRowLimitError, dataset } from "../src/worker/ae";
+import { dataset } from "../src/worker/ae";
 import { digestData, renderDigest, runDigest } from "../src/worker/digest";
 import { jsonChunks, setSettingStmt } from "../src/worker/db";
 import { getMissPolicy, isProbeCleared, missesCleared, resetMissPolicyCache } from "../src/worker/misses";
@@ -157,7 +157,7 @@ describe("rollup", () => {
     expect(await rows("SELECT COUNT(*) AS n FROM daily_dims WHERE dim = 'city' AND slug = 'guide' AND value = '(other)' AND date = ?", YESTERDAY)).toEqual([{ n: 1 }]);
   });
 
-  it("goes a day at a time when a week doesn't fit in one query, and never saves a cut-off day", async () => {
+  it("goes a day at a time when a week doesn't fit in one query, and back to weeks once caught up", async () => {
     mockAeSql(store);
     const real = vi.mocked(globalThis.fetch).getMockImplementation()!;
     let maxSpan = 7 * 86400;
@@ -179,12 +179,53 @@ describe("rollup", () => {
       { slug: "cv", clicks: 1 },
       { slug: "guide", clicks: 3 },
     ]);
+    // Not remembered once it has caught up.
+    expect(await rows("SELECT value FROM settings WHERE key = 'rollup_day_by_day'")).toEqual([]);
+  });
 
-    await resetData();
-    maxSpan = 0;
-    await expect(runRollup(e, NOW)).rejects.toBeInstanceOf(AeRowLimitError);
-    expect(await rows("SELECT value FROM settings WHERE key = 'last_rolled'")).toEqual([]);
-    expect(await rows("SELECT COUNT(*) AS n FROM daily_stats")).toEqual([{ n: 0 }]);
+  it("saves a day with more rows than a query returns, with its totals right, and goes on to the next", async () => {
+    mockAeSql(store);
+    const real = vi.mocked(globalThis.fetch).getMockImplementation()!;
+    const busy = dayStartSec(YESTERDAY);
+    vi.mocked(globalThis.fetch).mockImplementation(async (input, init) => {
+      const sql = typeof init?.body === "string" ? init.body : "";
+      const [from = 0, to = 0] = [...sql.matchAll(/toDateTime\((\d+)\)/g)].map((m) => Number(m[1]));
+      // Yesterday alone has too many combinations of country, device and source: the query returns the first 10,000.
+      if (/blob8 AS device, blob12 AS source/.test(sql) && to > busy && from <= busy) {
+        return Response.json({ data: Array.from({ length: 10000 }, (_, i) => ({ day: busy, domain: "sh.example", slug: "guide", country: "US", device: "mobile", source: `s${i}`, clicks: "1", uniques: "1", bots: "0" })) });
+      }
+      return real(input, init);
+    });
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const res = await runRollup({ ...env, ...AE_ENV }, NOW);
+    expect(res.rolled.at(-1)).toBe(YESTERDAY);
+    expect(await rows("SELECT value FROM settings WHERE key = 'last_rolled'")).toEqual([{ value: YESTERDAY }]);
+    // The totals come from their own query: the real clicks of both links, not the 10,000 rows that fitted.
+    expect(await rows("SELECT slug, clicks FROM daily_dims WHERE dim = 'total' AND date = ? ORDER BY slug", YESTERDAY)).toEqual([
+      { slug: "cv", clicks: 1 },
+      { slug: "guide", clicks: 3 },
+    ]);
+    expect(error.mock.calls.some(([m]) => String(m).includes("rollup day over the AE row limit"))).toBe(true);
+    error.mockRestore();
+    expect((await runRollup({ ...env, ...AE_ENV }, NOW)).rolled).toEqual([]);
+  });
+
+  it("carries on a day at a time in the next run on Workers Free, so a backlog with busy days is caught up", async () => {
+    mockAeSql(store);
+    const real = vi.mocked(globalThis.fetch).getMockImplementation()!;
+    vi.mocked(globalThis.fetch).mockImplementation(async (input, init) => {
+      const sql = typeof init?.body === "string" ? init.body : "";
+      const [from = 0, to = 0] = [...sql.matchAll(/toDateTime\((\d+)\)/g)].map((m) => Number(m[1]));
+      if (/blob8 AS device/.test(sql) && to - from > 86400) {
+        return Response.json({ data: Array.from({ length: 10000 }, (_, i) => ({ day: from, domain: "sh.example", slug: `x${i}`, clicks: "1", bots: "0" })) });
+      }
+      return real(input, init);
+    });
+    const free = { ...env, ...AE_ENV, WORKERS_PLAN: "free" } as Env;
+    const perRun: number[] = [];
+    for (let i = 0; i < 5; i++) perRun.push((await runRollup(free, NOW)).rolled.length);
+    // The first run finds out (one of its two reads is spent on the week that doesn't fit); the next ones know.
+    expect(perRun).toEqual([1, 2, 2, 2, 0]);
   });
 
   it("keeps a day's real misses however busy the scanners were", () => {

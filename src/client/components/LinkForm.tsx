@@ -1,11 +1,14 @@
 import { ChevronDown, Link2, MessageSquareText, Radar, ShieldCheck, Sparkles, Split } from "lucide-react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Link } from "react-router";
 import { toast } from "sonner";
 import { checkoutProvider } from "../../shared/checkout";
 import { DEFAULT_BIO, validateBio, type BioPage } from "../../shared/bio";
 import { BioEditor } from "./BioEditor";
+import { FileField } from "./FileField";
+import type { LinkFile } from "../../shared/files";
+import { sameAddress, targetAfterSwitch, type LinkType } from "../../shared/link-type";
 import { PROVIDER_INFO } from "../../shared/sites";
 import { validateSlug } from "../../shared/slug";
 import { validatePreview, type LinkPreview } from "../../shared/preview";
@@ -82,6 +85,11 @@ interface FormState {
   maxClicks: string;
   /** A link-in-bio page instead of a redirect; null for an ordinary link. */
   bio: BioPage | null;
+  /** An uploaded file instead of a redirect, and the file once there is one. */
+  asFile: boolean;
+  file: LinkFile | null;
+  /** The form filled the target in itself, as a bio page's or a file's fallback. */
+  autoTarget: boolean;
 }
 
 function initial(link?: LinkDTO, slug = "", domain = "", target = "", title = ""): FormState {
@@ -111,6 +119,9 @@ function initial(link?: LinkDTO, slug = "", domain = "", target = "", title = ""
     capOn: Boolean(link?.maxClicks),
     maxClicks: link?.maxClicks ? String(link.maxClicks) : "100",
     bio: link?.bio ?? null,
+    asFile: Boolean(link?.file),
+    file: link?.file ?? null,
+    autoTarget: false,
   };
 }
 
@@ -118,6 +129,7 @@ function initial(link?: LinkDTO, slug = "", domain = "", target = "", title = ""
 function fieldsOf(f: FormState) {
   return {
     bio: f.bio,
+    file: f.asFile && f.file ? { key: f.file.key, name: f.file.name.trim(), download: f.file.download } : null,
     target: f.target.trim(),
     title: f.title.trim() || null,
     tags: f.tags,
@@ -162,6 +174,8 @@ export function LinkForm({ open, onOpenChange, link, initialSlug, initialDomain,
   const checkAll = useMe().data?.workspace.checkScope === "all";
   const fallbackUrl = useMe().data?.workspace.fallbackUrl ?? "";
   const [f, setF] = useState<FormState>(() => initial(link, initialSlug, initialDomain, initialTarget, initialTitle));
+  const filesOn = useMe().data?.workspace.filesAvailable ?? false;
+  const [uploading, setUploading] = useState(false);
   const [touched, setTouched] = useState(false);
   const [advanced, setAdvanced] = useState(false);
   const [routingOpen, setRoutingOpen] = useState(false);
@@ -169,18 +183,31 @@ export function LinkForm({ open, onOpenChange, link, initialSlug, initialDomain,
   const [protectionOpen, setProtectionOpen] = useState(false);
   /** A flagged destination the owner trusts: visitors aren't warned. */
   const [trust, setTrust] = useState(link?.unsafe === "trusted");
-  useEffect(() => {
-    if (open) setTrust(link?.unsafe === "trusted");
-  }, [open, link]);
+  /** The link as this form loaded it. A save sends what differs from it, so a field someone else changed meanwhile keeps their change. */
+  const [base, setBase] = useState(link);
+  /** The state the form was last filled in with: while `f` is that very object, nothing has been typed. */
+  const loaded = useRef<FormState | null>(null);
+  const linkId = link ? linkKey(link.domain, link.slug) : null;
 
+  const fill = (l: LinkDTO | undefined) => {
+    const start = initial(l, initialSlug, initialDomain, initialTarget, initialTitle);
+    const next: FormState = {
+      ...start,
+      ...(l && markBroken ? { broken: true } : {}),
+      ...(!l && asBio ? { bio: { ...DEFAULT_BIO, name: start.title }, target: start.target || fallbackUrl, autoTarget: !start.target } : {}),
+      // Saved with the main site as its fallback: nobody's choice of destination either, should it become a redirect.
+      ...(l && (l.file || l.bio) ? { autoTarget: sameAddress(l.target, fallbackUrl) } : {}),
+    };
+    loaded.current = next;
+    setF(next);
+    setBase(l);
+    setTrust(l?.unsafe === "trusted");
+  };
+
+  // Opened, or for another link. Not when the same link is loaded again: that is the next effect's.
   useEffect(() => {
     if (open) {
-      const start = initial(link, initialSlug, initialDomain, initialTarget, initialTitle);
-      setF({
-        ...start,
-        ...(link && markBroken ? { broken: true } : {}),
-        ...(!link && asBio ? { bio: { ...DEFAULT_BIO, name: start.title }, target: start.target || fallbackUrl } : {}),
-      });
+      fill(link);
       setTouched(false);
       setAdvanced(Boolean(link));
       setRoutingOpen(Boolean(link?.routing));
@@ -189,7 +216,14 @@ export function LinkForm({ open, onOpenChange, link, initialSlug, initialDomain,
       setTracking(trackingDraft());
       setTrackingOpen(false);
     }
-  }, [open, link, initialSlug, initialDomain, initialTarget, initialTitle, asBio, markBroken]);
+  }, [open, linkId, initialSlug, initialDomain, initialTarget, initialTitle, asBio, markBroken]);
+
+  // The same link loaded again: someone saved it, or the window came back into focus. Taken in only
+  // while nothing has been typed here; otherwise what was typed stays, and the notice says so.
+  useEffect(() => {
+    if (open && link && link !== base && f === loaded.current) fill(link);
+  }, [link]);
+  const changedElsewhere = Boolean(open && link && base && link.version !== base.version);
 
   const domain = f.domain || primary;
 
@@ -225,11 +259,12 @@ export function LinkForm({ open, onOpenChange, link, initialSlug, initialDomain,
   const sameTarget = useQuery({
     queryKey: [...keys.allLinks, "by-target", lookupTarget],
     queryFn: () => call(api.links["by-target"].$get({ query: { url: lookupTarget } })),
-    enabled: open && Boolean(lookupTarget) && lookupTarget !== link?.target,
+    enabled: open && !f.asFile && Boolean(lookupTarget) && lookupTarget !== link?.target,
     staleTime: 60_000,
   });
-  const checkout = checkoutHint(normalizedTarget);
-  const aiOn = useMe().data?.workspace.aiAvailable ?? false;
+  const checkout = f.asFile ? null : checkoutHint(normalizedTarget);
+  // Suggestions come from the destination page, which a file link doesn't have.
+  const aiOn = (useMe().data?.workspace.aiAvailable ?? false) && !f.asFile;
   const suggest = useMutation({
     mutationFn: (url: string) => call(api.previews.ai.slug.$post({ json: { url } })),
     onSuccess: (r) => {
@@ -237,7 +272,20 @@ export function LinkForm({ open, onOpenChange, link, initialSlug, initialDomain,
     },
     onError: (e) => toast.error(e.message),
   });
-  const duplicates = (sameTarget.data?.links ?? []).filter((l) => !(link && l.domain === link.domain && l.slug === link.slug));
+  const suggestTags = useMutation({
+    mutationFn: (url: string) => call(api.previews.ai.tags.$post({ json: { url } })),
+    onSuccess: (r) => {
+      if (!r.tags.some((t) => !hasTag(f.tags, t))) toast.info("None of your other tags seems to fit this page.");
+    },
+    onError: (e) => toast.error(e.message),
+  });
+  const tagIdeas = (aiOn ? (suggestTags.data?.tags ?? []) : []).filter((t) => !hasTag(f.tags, t));
+  // Ideas are about the page they were asked for: gone with the next form, and with another destination.
+  useEffect(() => {
+    suggest.reset();
+    suggestTags.reset();
+  }, [open, normalizedTarget]);
+  const duplicates = (f.asFile ? [] : (sameTarget.data?.links ?? [])).filter((l) => !(link && l.domain === link.domain && l.slug === link.slug));
   const routingCheck = f.rules.length ? validateRouting({ rules: f.rules }, { selfHosts: domains }) : null;
   const routingErrors = routingCheck && !routingCheck.ok ? routingCheck.errors : [];
   const previewCheck = f.preview ? validatePreview(f.preview) : null;
@@ -247,9 +295,11 @@ export function LinkForm({ open, onOpenChange, link, initialSlug, initialDomain,
   const capError = f.capOn && (!Number.isInteger(capNumber) || capNumber < 1 || capNumber > MAX_CLICK_LIMIT) ? `Enter a whole number from 1 to ${MAX_CLICK_LIMIT.toLocaleString("en")}.` : null;
   const bioCheck = f.bio ? validateBio(f.bio, { selfHosts: domains }) : null;
   const bioProblems = bioCheck && !bioCheck.ok ? bioCheck.problems.map((p) => p.message) : [];
+  const fileError = !f.asFile ? null : uploading ? "Wait for the upload to finish." : !f.file && !filesOn ? "File links aren't turned on yet." : !f.file ? "Choose the file this link opens." : !f.file.name.trim() ? "Give the file a name." : null;
   const trackingError = canTrack ? trackingProblem(tracking, policyQ.data?.policy, can("clicks.ip")) : null;
   const valid =
     !trackingError &&
+    !fileError &&
     bioProblems.length === 0 &&
     !errors.target && !errors.slug && !errors.utmTemplate && !errors.replacement && routingErrors.length === 0 && previewProblems.length === 0 && !passwordError && !capError;
 
@@ -259,22 +309,23 @@ export function LinkForm({ open, onOpenChange, link, initialSlug, initialDomain,
       if (link) {
         // Only what was changed here: someone else may be editing the other fields.
         const json = {
-          ...changedFields(editFieldsOf(f), editFieldsOf(initial(link))),
+          ...changedFields(editFieldsOf(f), editFieldsOf(initial(base ?? link))),
           ...password,
           ...(link.unsafe && f.target.trim() === link.target ? { trustDestination: trust } : {}),
         };
         return (await call(api.links[":domain"][":slug"].$patch({ param: { domain: link.domain, slug: link.slug }, json }))).link;
       }
-      // On create a redirect sends no bio.
-      const { bio, ...fields } = fieldsOf(f);
+      // On create a redirect sends no bio and no file.
+      const { bio, file, ...fields } = fieldsOf(f);
       const track = canTrack ? trackingPayload(tracking) : null;
-      return (await call(api.links.$post({ json: { ...fields, ...(bio ? { bio } : {}), ...password, domain: domain || undefined, slug: f.slug.trim() || undefined, ...(track ? { tracking: track } : {}) } }))).link;
+      return (await call(api.links.$post({ json: { ...fields, ...(bio ? { bio } : {}), ...(file ? { file } : {}), ...password, domain: domain || undefined, slug: f.slug.trim() || undefined, ...(track ? { tracking: track } : {}) } }))).link;
     },
     onSuccess: (saved) => {
       void qc.invalidateQueries({ queryKey: keys.allLinks });
       void qc.invalidateQueries({ queryKey: keys.cap(saved.domain, saved.slug) });
       qc.setQueryData(keys.link(saved.domain, saved.slug), { link: saved });
-      const stopped = link && ((link.active && !saved.active) || (!link.protected && saved.protected));
+      const before = base ?? link;
+      const stopped = before && ((before.active && !saved.active) || (!before.protected && saved.protected));
       toast.success(editing ? "Link updated" : "Link created", {
         description: stopped ? STOP_DELAY_NOTE : "Live worldwide within about a minute.",
         action: editing ? undefined : { label: "Copy", onClick: () => void copy(saved.shortUrl) },
@@ -310,32 +361,51 @@ export function LinkForm({ open, onOpenChange, link, initialSlug, initialDomain,
     <Dialog
       open={open}
       onOpenChange={onOpenChange}
-      title={link ? `Edit ${label(link)}` : f.bio ? "Create a bio page" : "Create a new link"}
-      description={editing ? "Update your destination and link preferences." : f.bio ? "A page of buttons at one short address, for a profile or a bio." : "A shorter link. A lasting connection."}
+      title={link ? `Edit ${label(link)}` : f.bio ? "Create a bio page" : f.asFile ? "Create a file link" : "Create a new link"}
+      description={editing ? "Update your destination and link preferences." : f.bio ? "A page of buttons at one short address, for a profile or a bio." : f.asFile ? "A short link that opens your file: a deck, a menu, a CV." : "A shorter link. A lasting connection."}
       wide={(routingOpen && f.rules.length) || (previewOpen && f.preview) || f.bio ? "xl" : true}
     >
       <form onSubmit={submit} className="space-y-4" noValidate>
+        {changedElsewhere ? <Notice>Someone saved this link while you were editing it. Saving changes only what you changed here; reopen the form to see their changes.</Notice> : null}
         {prefilledFromLink && !editing ? <Notice>This form was filled in by the link that opened it. Check the destination and title before you create it.</Notice> : null}
-        <Segmented<"redirect" | "bio">
+        <Segmented<LinkType>
           label="Link type"
-          value={f.bio ? "bio" : "redirect"}
+          value={f.bio ? "bio" : f.asFile ? "file" : "redirect"}
           onChange={(t) =>
-            setF((s) =>
-              t === "bio"
-                ? { ...s, bio: s.bio ?? { ...DEFAULT_BIO, name: s.title }, target: s.target || fallbackUrl }
-                : { ...s, bio: null },
-            )
+            setF((s) => {
+              const { target, auto } = targetAfterSwitch(t, { target: s.target, auto: s.autoTarget }, fallbackUrl);
+              return { ...s, bio: t === "bio" ? (s.bio ?? { ...DEFAULT_BIO, name: s.title }) : null, asFile: t === "file", target, autoTarget: auto };
+            })
           }
           options={[
             { value: "redirect", label: "Redirect" },
             { value: "bio", label: "Bio page" },
+            // Not turned on yet: only for who can, with how (FileField).
+            ...(filesOn || link?.file || manageSettings ? [{ value: "file" as const, label: "File" }] : []),
           ]}
         />
+        {f.asFile ? (
+          <FileField
+            value={f.file}
+            onChange={(file) =>
+              setF((s) => ({
+                ...s,
+                file,
+                // A new link's upload is a first title; renaming the file, or replacing it later, isn't.
+                title: s.title || (!editing && file && file.key !== s.file?.key ? file.name.replace(/\.[^.]+$/, "") : ""),
+              }))
+            }
+            onUploading={setUploading}
+            available={filesOn}
+            onLeave={() => onOpenChange(false)}
+            error={touched ? fileError : null}
+          />
+        ) : null}
         {f.bio ? <BioEditor value={f.bio} onChange={(b) => set("bio", b)} domain={domain} slug={f.slug} problems={touched ? bioProblems : []} /> : null}
         <Field
-          label={f.bio ? "Fallback address" : "Destination URL"}
+          label={f.bio || f.asFile ? "Fallback address" : "Destination URL"}
           htmlFor="target"
-          hint={f.bio ? "Where anything that can't show the page goes, such as an older Worker." : "Where should this link take people?"}
+          hint={f.bio ? "Where anything that can't show the page goes, such as an older Worker." : f.asFile ? "Where visitors go if the file can't be found, for example after its storage was removed." : "Where should this link take people?"}
           info={LINK_HELP.target}
           error={touched || f.target ? errors.target : null}
         >
@@ -345,10 +415,10 @@ export function LinkForm({ open, onOpenChange, link, initialSlug, initialDomain,
             aria-required="true"
             aria-invalid={Boolean((touched || f.target) && errors.target)}
             inputMode="url"
-            autoFocus={!editing}
+            autoFocus={!editing && !f.asFile}
             placeholder="https://example.com/…"
             value={f.target}
-            onChange={(e) => set("target", e.target.value)}
+            onChange={(e) => setF((s) => ({ ...s, target: e.target.value, autoTarget: false }))}
             // "example.com/page" becomes the address that will be saved, once the field is left.
             onBlur={() => {
               if (addsScheme) set("target", normalizedTarget);
@@ -362,7 +432,8 @@ export function LinkForm({ open, onOpenChange, link, initialSlug, initialDomain,
           {checkout ? <p className="mt-1.5 text-xs text-muted">{checkout}</p> : null}
           {link?.unsafe && f.target.trim() === link.target ? (
             <div className="mt-2 rounded-md border border-danger/30 bg-danger-soft px-3 py-2 text-xs text-danger">
-              Cloudflare's security service lists this destination as malware or phishing{trust ? "" : ", so visitors see a warning before going on"}.
+              Cloudflare's security service lists this {f.asFile ? "address" : "destination"} as malware or phishing
+              {trust ? "" : f.asFile ? ". Visitors who are sent here because the file is missing see a warning first" : ", so visitors see a warning before going on"}.
               <label className="mt-1.5 flex items-center gap-2 text-fg">
                 <input type="checkbox" checked={trust} onChange={(e) => setTrust(e.target.checked)} />I trust this destination: don't warn visitors
               </label>
@@ -455,7 +526,7 @@ export function LinkForm({ open, onOpenChange, link, initialSlug, initialDomain,
                 </button>
               ) : null}
             </div>
-            {suggest.data?.slugs.length ? (
+            {aiOn && suggest.data?.slugs.length ? (
               <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
                 <span className="text-xs text-muted">Ideas from the destination page:</span>
                 {suggest.data.slugs.map((s) => (
@@ -473,10 +544,36 @@ export function LinkForm({ open, onOpenChange, link, initialSlug, initialDomain,
             <Input id="title" value={f.title} onChange={(e) => set("title", e.target.value)} />
           </Field>
           <Field label="Tags" htmlFor="tags" hint="Comma-separated" info={LINK_HELP.tags}>
-            <Input id="tags" placeholder="linkedin, ebook" value={f.tags} onChange={(e) => set("tags", e.target.value)} />
+            <div className={aiOn ? "flex gap-2" : undefined}>
+              <Input id="tags" placeholder="linkedin, ebook" value={f.tags} onChange={(e) => set("tags", e.target.value)} />
+              {aiOn ? (
+                <button
+                  type="button"
+                  className="flex shrink-0 items-center gap-1 rounded-lg border border-line px-3 text-xs font-medium text-accent hover:bg-accent-soft disabled:opacity-50"
+                  disabled={!normalizedTarget || suggestTags.isPending}
+                  onClick={() => suggestTags.mutate(normalizedTarget)}
+                  aria-label="Suggest tags"
+                  title={normalizedTarget ? "Suggest from your existing tags with Workers AI" : "Enter the destination first"}
+                >
+                  <Sparkles className="size-3.5" aria-hidden /> {suggestTags.isPending ? "Thinking…" : "Suggest"}
+                </button>
+              ) : null}
+            </div>
+            {tagIdeas.length ? (
+              <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                <span className="text-xs text-muted">From your tags:</span>
+                {tagIdeas.map((t) => (
+                  <button key={t} type="button" aria-label={`Add the tag ${t}`} className="rounded-full border border-line px-2 py-0.5 text-xs hover:border-accent hover:text-accent" onClick={() => set("tags", [f.tags.trim().replace(/,$/, ""), t].filter(Boolean).join(", "))}>
+                    {t}
+                  </button>
+                ))}
+              </div>
+            ) : null}
           </Field>
         </div>
 
+        {/* A file link doesn't use these. Rules with mistakes stay in view, since they still stop the form from saving. */}
+        {f.asFile && !routingErrors.length ? null : (
         <details open={routingOpen} onToggle={(e) => setRoutingOpen(e.currentTarget.open)} className="group/routing rounded-md border border-line bg-bg">
           <summary className="flex list-none items-center gap-2 px-4 py-3 text-sm font-medium [&::-webkit-details-marker]:hidden">
             <Split className="size-4 shrink-0 text-accent" aria-hidden />
@@ -491,6 +588,7 @@ export function LinkForm({ open, onOpenChange, link, initialSlug, initialDomain,
             <RoutingEditor rules={f.rules} onChange={(rules) => set("rules", rules)} fallback={targetCheck?.ok ? targetCheck.url : f.target.trim()} errors={touched ? routingErrors : []} />
           </div>
         </details>
+        )}
 
         <details open={previewOpen} onToggle={(e) => setPreviewOpen(e.currentTarget.open)} className="group/preview rounded-md border border-line bg-bg">
           <summary className="flex list-none items-center gap-2 px-4 py-3 text-sm font-medium [&::-webkit-details-marker]:hidden">
@@ -498,7 +596,7 @@ export function LinkForm({ open, onOpenChange, link, initialSlug, initialDomain,
             <span className="whitespace-nowrap">Social preview</span>
             <InfoTip help={LINK_HELP.preview} />
             <span className={cn("mr-3 ml-auto hidden min-w-0 truncate text-xs font-normal sm:block", previewProblems.length && touched ? "text-danger" : "text-muted")}>
-              {previewProblems.length && touched ? "Needs attention" : f.preview ? `Custom: ${f.preview.title || "untitled"}` : "Destination's own"}
+              {previewProblems.length && touched ? "Needs attention" : f.preview ? `Custom: ${f.preview.title || "untitled"}` : f.asFile ? "None" : "Destination's own"}
             </span>
             <ChevronDown className="ml-auto size-4 shrink-0 transition-transform group-open/preview:rotate-180 sm:ml-0" />
           </summary>
@@ -507,6 +605,7 @@ export function LinkForm({ open, onOpenChange, link, initialSlug, initialDomain,
               value={f.preview}
               onChange={(p) => set("preview", p)}
               destination={targetCheck?.ok ? targetCheck.url : null}
+              forFile={f.asFile}
               domain={link?.domain ?? domain}
               problems={touched ? previewProblems : []}
             />
@@ -659,6 +758,8 @@ export function LinkForm({ open, onOpenChange, link, initialSlug, initialDomain,
               )}
             </div>
           ) : null}
+          {f.asFile && !errors.utmTemplate ? null : (
+            <>
           <Switch
             id="utm"
             checked={f.utm}
@@ -675,6 +776,7 @@ export function LinkForm({ open, onOpenChange, link, initialSlug, initialDomain,
               onTemplate={(t, problem) => setF((s) => ({ ...s, utmTemplate: t, utmProblem: problem }))}
               target={targetCheck?.ok ? targetCheck.url : ""}
               slug={link?.slug ?? f.slug.trim()}
+              domain={link?.domain ?? domain}
               onClose={() => onOpenChange(false)}
             />
           ) : null}
@@ -711,6 +813,8 @@ export function LinkForm({ open, onOpenChange, link, initialSlug, initialDomain,
             description="Keeps it out of destination checks, even when Link health checks every link. For pages behind a login, or that block automated visitors."
             info={LINK_HELP.neverCheck}
           />
+            </>
+          )}
         </div>
 
           </div>
@@ -726,6 +830,11 @@ export function LinkForm({ open, onOpenChange, link, initialSlug, initialDomain,
       </form>
     </Dialog>
   );
+}
+
+/** Whether the comma-separated tags as typed already hold `tag` (saved in lower case, spaces as hyphens). */
+function hasTag(typed: string, tag: string): boolean {
+  return typed.split(",").some((t) => t.trim().toLowerCase().replace(/\s+/g, "-") === tag.toLowerCase());
 }
 
 /** What happens to sales when a link points straight at a hosted checkout page. */

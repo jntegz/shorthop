@@ -1,7 +1,8 @@
 // Response shapes of the admin API, shared by the Worker and the SPA.
 
-import type { HistoryAction, StoredSnapshot } from "./history";
+import type { HistoryAction, HistoryPolicy, StoredSnapshot } from "./history";
 import type { BioPage } from "./bio";
+import type { LinkFile } from "./files";
 import type { CheckProblem, CheckScope, CheckState } from "./link-check";
 import type { Actor, Permission, Role } from "./permissions";
 import type { LinkPreview } from "./preview";
@@ -52,6 +53,8 @@ export interface LinkDTO {
   unsafe: "flagged" | "trusted" | null;
   /** A link-in-bio page shown instead of redirecting; null for an ordinary link. */
   bio: BioPage | null;
+  /** An uploaded file served instead of redirecting; null for an ordinary link. */
+  file: LinkFile | null;
   /** Marked "no longer working": visitors see a notice instead of the target. */
   broken: boolean;
   /** The link that notice points to; null sends visitors to the site set in Settings. */
@@ -95,6 +98,20 @@ export interface LinkListItem extends LinkDTO {
   shares: number;
 }
 
+/** Uploaded files behind short links (Settings → General → Files). */
+export interface FilesDTO {
+  /** An R2 bucket is bound as FILES. */
+  available: boolean;
+  /** One is bound as BACKUPS: R2 is on for this account, and the config has an r2_buckets list. */
+  backups: boolean;
+  /** All files together may take this much. */
+  limitGb: number;
+  files: number;
+  bytes: number;
+  /** Not used by any link now: kept so history and deleted links can be restored, or never saved. */
+  unused: { files: number; bytes: number };
+}
+
 /** Link health → destination checks. */
 export interface CheckSettings {
   /** Check destinations on a schedule (off until someone turns it on). */
@@ -127,7 +144,8 @@ export interface TargetCheckDTO {
   /** When the state last changed. */
   since: number | null;
   nextAt: number | null;
-  links: { domain: string; slug: string; title: string | null }[];
+  /** The links that lead there. `part`: as their destination, by a smart-routing rule, or from a bio page (a button, or the page's fallback). */
+  links: { domain: string; slug: string; title: string | null; part: "target" | "routing" | "bio" }[];
 }
 
 export interface LinkChecksDTO {
@@ -184,7 +202,18 @@ export interface DeletedLinkDTO {
   deletedAt: number;
   actor: string;
   target: string;
+  /** The file it served, when it did; null also when its destination is hidden. */
+  fileName: string | null;
   title: string | null;
+}
+
+/** A page of deleted links (GET /deleted). */
+export interface DeletedLinksDTO {
+  links: DeletedLinkDTO[];
+  /** Send it back as `before` for the next page; null on the last one. */
+  next: number | null;
+  /** How many days a deleted link can be brought back; null: for good. */
+  keepDays: number | null;
 }
 
 export interface WebhookDTO {
@@ -347,6 +376,8 @@ export interface TopLink extends Totals {
   domain: string;
   slug: string;
   target: string | null;
+  /** The file it opens, when it does. */
+  fileName: string | null;
 }
 
 export interface OverviewDTO {
@@ -545,10 +576,14 @@ export interface MeDTO {
     bulkRows: number;
     /** Workers AI is bound: slug and preview suggestions are offered. */
     aiAvailable: boolean;
+    /** An R2 bucket is bound as FILES: links can serve uploaded files. */
+    filesAvailable: boolean;
     /** The Worker Loader is bound (Workers Paid): Code Mode at /api/mcp/code works. */
     codeMode: boolean;
     /** Which links Link health checks (the link form explains its switches by it). */
     checkScope: CheckScope;
+    /** How many days a deleted link can be brought back; null: for good. */
+    deletedDays: number | null;
     /** Where "the main site" sends visitors (FALLBACK_URL). */
     fallbackUrl: string;
   };
@@ -661,6 +696,10 @@ export interface SettingsDTO {
   /** Finished days the next rollup would summarize; null when up to date. */
   rollupPending: { from: string; to: string; days: number } | null;
   lastDigestWeek: string | null;
+  /** The digest opens with lines written by Workers AI. */
+  digestAi: boolean;
+  /** How long link history is kept. */
+  history: HistoryPolicy;
   /** Null for the API token, which doesn't see the recipient. */
   digestTo: string | null;
   /** Display name of the delivery provider (DIGEST_PROVIDER). */

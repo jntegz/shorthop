@@ -6,8 +6,10 @@ import { factorNameSchema, factorParamSchema, passkeyRegisterSchema, passwordCha
 import type { MeDTO, TwoFactorDTO } from "../../shared/types";
 import { adminAuthMode, fullTokenScope, legacyApiToken } from "../auth";
 import { getDefaultUtm, nowSec, statsSince } from "../db";
+import { historyPolicy } from "../history";
 import { demoStatus } from "../demo";
 import { configuredAdminHost, configuredDomains } from "../domains";
+import { filesAvailable } from "../files";
 import { validate, type AppEnv } from "../hono";
 import { registrationOptions, relyingParty, verifyRegistration } from "../passkeys";
 import { planLimits } from "../plan";
@@ -80,7 +82,7 @@ async function commitChange(c: Context<AppEnv>, cfg: LoginConfig, now: number, s
 export const meApi = new Hono<AppEnv>()
   .get("/", async (c) => {
     const actor = c.get("actor");
-    const [defaultUtm, since, demo, checks] = await Promise.all([getDefaultUtm(c.env.DB), statsSince(c.env.DB), demoStatus(c.env.DB), getCheckSettings(c.env.DB)]);
+    const [defaultUtm, since, demo, checks, history] = await Promise.all([getDefaultUtm(c.env.DB), statsSince(c.env.DB), demoStatus(c.env.DB), getCheckSettings(c.env.DB), historyPolicy(c.env.DB)]);
     const list = configuredDomains(c.env);
     const me: MeDTO = {
       email: actor.email,
@@ -104,8 +106,10 @@ export const meApi = new Hono<AppEnv>()
         importRows: planLimits(c.env).importRows,
         bulkRows: planLimits(c.env).bulkRows,
         aiAvailable: aiAvailable(c.env),
+        filesAvailable: filesAvailable(c.env),
         codeMode: Boolean(c.env.LOADER),
         checkScope: checks.scope,
+        deletedDays: history.deletedDays,
         fallbackUrl: c.env.FALLBACK_URL,
       },
     };

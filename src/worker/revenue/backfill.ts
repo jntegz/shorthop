@@ -203,7 +203,8 @@ const gumroadPage: PageFn = async (c, since, cursor) => {
     set("email", sale.email);
     set("purchaser_id", sale.purchaser_id);
     set("subscription_id", sale.subscription_id);
-    set("is_recurring_charge", sale.is_recurring_billing);
+    // Not is_recurring_billing: that says the product is a subscription, also on its first payment.
+    set("is_recurring_charge", sale.recurring_charge);
     set("product_id", sale.product_id);
     set("product_permalink", sale.product_permalink);
     set("order_number", sale.order_id);

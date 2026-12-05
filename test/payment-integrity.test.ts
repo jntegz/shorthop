@@ -63,7 +63,8 @@ beforeEach(async () => {
       gumroadCalls.push(id);
       if (gumroadOutage) return gumroadOutage();
       const sale = gumroadSales[id];
-      return sale ? Response.json({ success: true, sale }) : Response.json({ success: false }, { status: 404 });
+      // Gumroad's own answer for a sale it doesn't have: not a 404.
+      return sale ? Response.json({ success: true, sale }) : Response.json({ success: false, message: "The sale was not found." });
     }
     if (url.startsWith("https://hooks.example.com/")) return new Response("ok");
     return realFetch(input, init);
@@ -271,7 +272,7 @@ describe("references on checkout links", () => {
   it("doesn't let a visitor set the reference of a pass-through checkout link", async () => {
     const site = await createSite();
     await connect(site, { provider: "gumroad" });
-    await putLink("buy", { u: "https://jan.gumroad.com/l/book?plan=gold", qp: 1 });
+    await putLink("buy", { u: "https://creator.gumroad.com/l/book?plan=gold", qp: 1 });
     for (const param of ["sh_ref=attackerref123456", "sh%5Fref=attackerref123456"]) {
       const url = await go(`buy?${param}&plan=free&color=red`);
       const refs = url.searchParams.getAll("sh_ref");
@@ -287,7 +288,7 @@ describe("references on checkout links", () => {
   it("keeps a reference the owner put in the link", async () => {
     const site = await createSite();
     await connect(site, { provider: "gumroad" });
-    await putLink("own", { u: "https://jan.gumroad.com/l/book?sh_ref=ownersref12345", qp: 1 });
+    await putLink("own", { u: "https://creator.gumroad.com/l/book?sh_ref=ownersref12345", qp: 1 });
     expect((await go("own?sh_ref=attackerref123456")).searchParams.getAll("sh_ref")).toEqual(["ownersref12345"]);
     expect(await row("SELECT COUNT(*) AS n FROM link_clicks")).toEqual({ n: 0 });
   });
@@ -344,6 +345,7 @@ describe("Gumroad", () => {
     ["a server error", () => new Response("Bad gateway", { status: 502 }), 503],
     ["rate limiting", () => new Response("slow down", { status: 429 }), 503],
     ["a token that can't read sales", () => Response.json({ success: false, message: "scope" }, { status: 403 }), 200],
+    ["a refusal that isn't \"not found\", as a 200", () => Response.json({ success: false, message: "The access token doesn't have the view_sales scope." }), 200],
     ["a 404 that isn't Gumroad's", () => new Response("<html>not here</html>", { status: 404 }), 200],
     ["a timeout", () => { throw new DOMException("timed out", "TimeoutError"); }, 503],
   ] as const)("doesn't lose a sale to %s", async (_name, outage, status) => {
@@ -352,6 +354,8 @@ describe("Gumroad", () => {
     gumroadOutage = outage;
     expect((await ping(conn, { sale_id: "s-out", price: "1500", email: "b@example.com", sale_timestamp: new Date().toISOString() })).status).toBe(status);
     expect(await paymentRow("gumroad:charge:s-out")).toMatchObject({ amount_minor: 1500, unverified: 1 });
+    // There is a token to confirm it with, so it counts once Gumroad does.
+    expect(await row("SELECT amount_site_minor FROM payments WHERE id = 'gumroad:charge:s-out'")).toEqual({ amount_site_minor: 0 });
     expect((await row<{ last_error: string }>("SELECT last_error FROM payment_connections WHERE id = ?1", conn.id))!.last_error).toContain("s-out");
     expect((await list(site))[0]).toMatchObject({ unverified: true });
   });
@@ -378,7 +382,69 @@ describe("Gumroad", () => {
     const site = await createSite();
     const conn = await connect(site, { provider: "gumroad", apiKey: "tok" });
     for (const resource_name of ["sale", "refund", "dispute"]) expect((await ping(conn, { resource_name, sale_id: "made-up", price: "100" })).status).toBe(401);
+    expect(gumroadCalls.length).toBeGreaterThan(0);
+    // The same with a 404, should Gumroad change to one.
+    gumroadOutage = () => Response.json({ success: false }, { status: 404 });
+    expect((await ping(conn, { sale_id: "made-up-2", price: "100" })).status).toBe(401);
     expect(await row("SELECT COUNT(*) AS n FROM payments")).toEqual({ n: 0 });
+  });
+
+  it("asks Gumroad only about ids that can be a sale's", async () => {
+    const site = await createSite();
+    const conn = await connect(site, { provider: "gumroad", apiKey: "tok" });
+    // "." would reach the list of sales, which answers without one.
+    for (const sale_id of [".", "..", "a/b", "a?b=c", "x".repeat(200)]) expect((await ping(conn, { sale_id, price: "100" })).status).toBe(401);
+    expect(gumroadCalls).toEqual([]);
+    expect(await row("SELECT COUNT(*) AS n FROM payments")).toEqual({ n: 0 });
+  });
+
+  it("counts an unconfirmed sale, and what is taken back from it, only once Gumroad confirms it", async () => {
+    const site = await createSite();
+    const conn = await connect(site, { provider: "gumroad", apiKey: "tok" });
+    expect((await call(`${API}/webhooks`, json({ url: "https://hooks.example.com/g", events: ["site.payment"] }))).status).toBe(201);
+    const net = async () => (await (await call(`${API}/sites/${site.id}/overview?range=7d`, { headers })).json<SiteOverviewDTO>()).totals.revenue;
+    gumroadOutage = () => new Response("slow down", { status: 429 });
+    expect((await ping(conn, { sale_id: "h1", price: "9000" })).status).toBe(503);
+    expect(await net()).toBe(0);
+    const told = await row<{ payload: string }>("SELECT payload FROM webhook_deliveries WHERE event_type = 'site.payment'");
+    expect((JSON.parse(told!.payload) as { data: { payment: unknown } }).data.payment).toMatchObject({ unverified: true });
+    // Changing the site's currency doesn't let it in either.
+    await reconvertSite(env.DB, site.id, "USD");
+    expect(await net()).toBe(0);
+
+    // Gumroad is back: the refund is confirmed first, then the sale.
+    gumroadOutage = null;
+    gumroadSales.h1 = { id: "h1", price: 9000, currency_symbol: "$", partially_refunded: true, amount_refundable_in_currency: "60.00" };
+    expect((await ping(conn, { resource_name: "refund", sale_id: "h1", price: "9000", refunded: "false" })).status).toBe(200);
+    expect(await net()).toBe(0);
+    await reconvertSite(env.DB, site.id, "USD");
+    expect(await net()).toBe(0);
+    await ageEvents();
+    expect((await ping(conn, { sale_id: "h1", price: "9000" })).status).toBe(200);
+    expect(await net()).toBe(6000);
+  });
+
+  it("takes the visit, the amount and the renewal from Gumroad's sale, not from the ping", async () => {
+    const site = await createSite();
+    const conn = await connect(site, { provider: "gumroad", apiKey: "tok" });
+    const buyer = await visit(site, {}, "198.51.100.91");
+    const forged = await visit(site, {}, "198.51.100.92");
+    // The price is in USD cents whatever the product's own currency is.
+    gumroadSales.u1 = { id: "u1", price: 1000, currency_symbol: "€", subscription_id: "sub-u", recurring_charge: true, url_params: { sh_ref: buyer } };
+    expect((await ping(conn, { sale_id: "u1", price: "99999", "url_params[sh_ref]": forged, is_recurring_charge: "false" })).status).toBe(200);
+    expect(await paymentRow("gumroad:charge:u1")).toMatchObject({ amount_minor: 1000, session_id: buyer, billing: "sub_renewal" });
+  });
+
+  it("doesn't let an unconfirmed ping change a confirmed sale that has its id", async () => {
+    const site = await createSite();
+    const conn = await connect(site, { provider: "gumroad", apiKey: "tok" });
+    gumroadSales.c1 = { id: "c1", price: 1000 };
+    expect((await ping(conn, { sale_id: "c1", price: "1000" })).status).toBe(200);
+    const planted = await visit(site, {}, "198.51.100.93");
+    gumroadOutage = () => new Response("down", { status: 503 });
+    expect((await ping(conn, { sale_id: "other", order_number: "c1", price: "1", email: "x@example.com", "url_params[sh_ref]": planted })).status).toBe(503);
+    expect(await row("SELECT ref, email, session_id FROM payments WHERE id = 'gumroad:charge:c1'")).toEqual({ ref: null, email: null, session_id: null });
+    expect(await row("SELECT COUNT(*) AS n FROM payments")).toEqual({ n: 1 });
   });
 
   it("checks that the access token can read sales", async () => {
@@ -858,6 +924,42 @@ describe("sites sharing one provider account", () => {
     expect(await paymentRow("stripe:charge:pi_nine")).toMatchObject({ site_id: a.id, session_id: onA });
   });
 
+  describe("a filtered connection and a site on another provider account", () => {
+    const lemon = async (conn: ConnectionDTO, secret: string, event: string, type: string, id: string, attributes: Record<string, unknown>) => {
+      const body = JSON.stringify({ meta: { event_name: event }, data: { type, id, attributes: { total: 1000, currency: "USD", status: "paid", user_email: "b@example.com", customer_id: 7, created_at: new Date().toISOString(), ...attributes } } });
+      expect((await call(`${ORIGIN}/_pay/lemonsqueezy/${conn.id}`, { method: "POST", headers: { "Content-Type": "application/json", "X-Signature": bytesToHex(await sign(secret, body)) }, body })).status).toBe(200);
+    };
+    const count = async (site: SiteDTO) => (await row<{ n: number }>("SELECT COUNT(*) AS n FROM payments WHERE site_id = ?1", site.id))!.n;
+    const renewal = (conn: ConnectionDTO, secret: string, id: string, subscription = 55) => lemon(conn, secret, "subscription_payment_success", "subscription-invoices", id, { subscription_id: subscription, billing_reason: "renewal" });
+
+    it("keeps its renewals, which name no product", async () => {
+      const a = await createSite();
+      const b = await createSite("other.example.com");
+      const connA = await connect(a, { provider: "lemonsqueezy", webhookSecret: "secret-a", productFilter: ["111"] });
+      await connect(b, { provider: "lemonsqueezy", webhookSecret: "secret-b" });
+      await lemon(connA, "secret-a", "order_created", "orders", "900", { first_order_item: { product_id: 111, variant_id: 5 } });
+      await renewal(connA, "secret-a", "1");
+      expect(await count(a)).toBe(2);
+    });
+
+    it("leaves them once an event shows that both are one account, except for a subscription it has", async () => {
+      const a = await createSite();
+      const b = await createSite("other.example.com");
+      const connA = await connect(a, { provider: "lemonsqueezy", webhookSecret: "secret-a", productFilter: ["111"] });
+      const connB = await connect(b, { provider: "lemonsqueezy", webhookSecret: "secret-b" });
+      await renewal(connA, "secret-a", "1", 55);
+      expect(await count(a)).toBe(1);
+      const at = new Date().toISOString();
+      for (const [conn, secret] of [[connB, "secret-b"], [connA, "secret-a"]] as const) {
+        await lemon(conn, secret, "order_created", "orders", "901", { created_at: at, first_order_item: { product_id: 222, variant_id: 6 } });
+      }
+      await renewal(connA, "secret-a", "2", 66);
+      expect(await count(a)).toBe(1);
+      await renewal(connA, "secret-a", "3", 55);
+      expect(await count(a)).toBe(2);
+    });
+  });
+
   it("a filter alone on the account changes nothing for payments with no product", async () => {
     const site = await createSite();
     const conn = await connect(site, { provider: "stripe", webhookSecret: "whsec_test", productFilter: ["prod_a"] });
@@ -1206,6 +1308,16 @@ describe("click tokens", () => {
     const site = await createSite();
     const token = await signClickToken(SECRET, { domain: "sh.example", slug: "older", source: "", at: now() });
     expect(await visitWith(site, token, "198.51.100.22")).toMatchObject({ link_slug: "older" });
+  });
+
+  it("credits everyone who clicks the same link in the same second", async () => {
+    const site = await createSite();
+    const at = now();
+    const tokens = await Promise.all(Array.from({ length: 6 }, () => signClickToken(SECRET, { domain: "sh.example", slug: "promo", source: "email", at, site: site.id })));
+    expect(new Set(tokens).size).toBe(6);
+    const slugs: string[] = [];
+    for (const [i, token] of tokens.entries()) slugs.push((await visitWith(site, token, `198.51.100.${60 + i}`))!.link_slug);
+    expect(slugs).toEqual(Array(6).fill("promo"));
   });
 
   it("credits only a few visitors per token", async () => {

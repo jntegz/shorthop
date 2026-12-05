@@ -157,7 +157,7 @@ export function LinkPicker({
   onChange: (key: string, link: LinkDTO | null) => void;
   /** Links not to offer, as linkKeys. */
   exclude?: string[];
-  /** Only links whose destination this person can see (a password-protected link's is hidden without Edit links). */
+  /** Only links whose destination can be copied: one this person can see (a password-protected link's is hidden without Edit links), and not a file link's or a bio page's, which is only its fallback. */
   withTarget?: boolean;
   className?: string;
 }) {
@@ -167,7 +167,7 @@ export function LinkPicker({
     queryFn: () => call(api.links.$get({ query: { sort: "slug", period: "7d" } })),
   });
   const options = (candidates.data?.links ?? []).filter(
-    (l) => linkKey(l.domain, l.slug) === value || (linkState(l) === "active" && !exclude.includes(linkKey(l.domain, l.slug)) && (!withTarget || l.target !== "")),
+    (l) => linkKey(l.domain, l.slug) === value || (linkState(l) === "active" && !exclude.includes(linkKey(l.domain, l.slug)) && (!withTarget || (l.target !== "" && !l.file && !l.bio))),
   );
   return (
     <Select

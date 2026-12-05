@@ -3,7 +3,7 @@
 // and each day is replaced atomically, so re-running is always safe.
 
 import { addDays, dateFromDaySec, dayStartSec, daysBetween, utcDate } from "../shared/dates";
-import { AE_DIMS, AeRowLimitError, aeAvailable, queryCombos, queryDim, queryMisses, queryUniques, type AeDim, type LinkFilter, type MissCutoffs } from "./ae";
+import { AE_DIMS, AeRowLimitError, aeAvailable, queryCombos, queryDayTotals, queryDim, queryMisses, queryUniques, ROW_LIMIT, type AeDim, type LinkFilter, type MissCutoffs } from "./ae";
 import { getSetting, jsonChunks, setSettingStmt } from "./db";
 import { purgedDomains } from "./domain-purge";
 import { isNoise, missesCleared, pruneMisses, savedMissPolicy } from "./misses";
@@ -59,7 +59,7 @@ export async function collectFromAE(
   fromSec: number,
   toSec: number,
   opts: CollectOptions = {},
-): Promise<{ stats: StatsRow[]; dims: DimRow[] }> {
+): Promise<{ stats: StatsRow[]; dims: DimRow[]; truncated: boolean }> {
   const { link, dims: withDims = true, misses: withMisses = link === undefined, missCutoffs, strict = false } = opts;
   const dimNames = withDims ? (Object.keys(AE_DIMS) as AeDim[]) : [];
 
@@ -72,6 +72,9 @@ export async function collectFromAE(
     Promise.all(dimNames.map((d) => queryDim(env, d, fromSec, toSec, link, strict))),
     purgedDomains(env.DB),
   ]);
+  // The combinations of country, device and source were cut off: their sums are too low, so totals get a query of their own.
+  const truncated = combos.length >= ROW_LIMIT;
+  const dayTotals = truncated ? await queryDayTotals(env, fromSec, toSec, link) : null;
   // A removed domain's AE rows stay until they expire; hide them through its purge day.
   const kept = (domain: string, day: number) => dateFromDaySec(day) > (purged[domain] ?? "");
 
@@ -100,8 +103,9 @@ export async function collectFromAE(
     }
   };
 
-  // Totals per day and link: clicks/bots from the combos, uniques counted once per day.
-  for (const r of stats) add({ date: r.date, domain: r.domain, slug: r.slug, dim: "total", value: "", clicks: r.clicks, uniques: 0, bots: r.bots });
+  // Totals per day and link: clicks/bots from the combos (or their own query), uniques counted once per day.
+  const totals = dayTotals ? dayTotals.filter((r) => kept(r.domain, r.day)).map((r) => ({ ...r, date: dateFromDaySec(r.day) })) : stats;
+  for (const r of totals) add({ date: r.date, domain: r.domain, slug: r.slug, dim: "total", value: "", clicks: r.clicks, uniques: 0, bots: r.bots });
   for (const u of uniques) {
     if (!kept(u.domain, u.day)) continue;
     const date = dateFromDaySec(u.day);
@@ -119,7 +123,7 @@ export async function collectFromAE(
     if (kept(m.domain, m.day)) add({ date: dateFromDaySec(m.day), domain: m.domain, slug: m.slug, dim: "miss", value: "", clicks: m.hits, uniques: 0, bots: m.bots });
   }
 
-  return { stats, dims: capDims([...dimMap.values()]) };
+  return { stats, dims: capDims([...dimMap.values()]), truncated };
 }
 
 /**
@@ -205,6 +209,9 @@ async function writeDays(db: D1Database, start: string, end: string, stats: Stat
   return days;
 }
 
+/** Set while catching up a day at a time, after a multi-day window had more rows than one query returns. */
+const NARROW_KEY = "rollup_day_by_day";
+
 export interface RollupResult {
   skipped?: string;
   rolled: string[];
@@ -229,14 +236,16 @@ export async function runRollup(env: Env, now: Date = new Date()): Promise<Rollu
   const pending = await pendingRollup(env, now);
   const rolled: string[] = [];
   if (pending) {
-    const { cutoffs } = await missesCleared(env.DB);
+    const [{ cutoffs }, narrow] = await Promise.all([missesCleared(env.DB), getSetting(env.DB, NARROW_KEY)]);
+    // Several days that don't fit one query are refused and read a day at a time. One day that doesn't fit
+    // is kept as read: reading it again can't change that, and holding it back would stop the rollup for good.
     const collect = (from: string, to: string) =>
-      collectFromAE(env, dayStartSec(from), dayStartSec(addDays(to, 1)), { missCutoffs: cutoffs, strict: true });
+      collectFromAE(env, dayStartSec(from), dayStartSec(addDays(to, 1)), { missCutoffs: cutoffs, strict: from !== to });
     // Each collect is about 14 Analytics Engine queries: a Free-plan run stops after a few and
     // the next run carries on from last_rolled (one day pending, the usual case, is one collect).
     const maxCollects = planLimits(env).rollupCollects;
     let collects = 0;
-    let chunkDays = MAX_CHUNK_DAYS;
+    let chunkDays = narrow ? 1 : MAX_CHUNK_DAYS;
     let start = pending.from;
     while (start <= pending.to) {
       if (collects >= maxCollects) {
@@ -250,17 +259,21 @@ export async function runRollup(env: Env, now: Date = new Date()): Promise<Rollu
         collects++;
         chunk = await collect(start, end);
       } catch (err) {
-        // Too many rows for one query: go a day at a time for the rest of this run. A single day
-        // that still doesn't fit throws, so last_rolled stays put rather than saving a partial day.
-        if (!(err instanceof AeRowLimitError) || start === end) throw err;
+        // Too many rows for one query: go a day at a time, in this run and in the next ones until caught up.
+        // Remembered, or a Free-plan run would spend half its queries finding this out again every night.
+        if (!(err instanceof AeRowLimitError)) throw err;
         chunkDays = 1;
+        await setSettingStmt(env.DB, NARROW_KEY, "1").run();
         end = start;
         collects++;
         chunk = await collect(start, end);
       }
+      if (chunk.truncated) console.error(JSON.stringify({ message: "rollup day over the AE row limit, smallest breakdown rows left out", date: start, limit: ROW_LIMIT }));
       rolled.push(...(await writeDays(env.DB, start, end, chunk.stats, chunk.dims)));
       start = addDays(end, 1);
     }
+    // Caught up: the next backlog starts with week-long windows again.
+    if (start > pending.to && chunkDays === 1) await env.DB.prepare("DELETE FROM settings WHERE key = ?").bind(NARROW_KEY).run();
   }
   // Apply the clears to what was just rolled up, and keep the misses report
   // within the owner's limits and retention once they've chosen them.

@@ -53,6 +53,8 @@ const MIN_ENCRYPTION_KEY = 32;
 const FLAGGED_HOOKS = "*webhooks_flagged";
 /** Likewise: day salts that should have been deleted by now. */
 const OVERDUE_SALTS = "*salts_overdue";
+/** Links that serve an uploaded file. */
+const FILE_LINKS = "*file_links";
 /** The daily cleanup and its retry have both run by this hour (UTC). */
 const SALT_PRUNE_DONE_HOUR = 3;
 /** Attempts at the day-salt prune in the cleanup run, and the wait between them. */
@@ -80,12 +82,20 @@ function parseRuns(raw: string | null): Partial<Record<Job, JobRun>> {
   }
 }
 
-/** Records a job's outcome. Never throws: a failed write must not hide the job's own result. */
+/**
+ * Records a job's outcome. Never throws: a failed write must not hide the job's own result.
+ * Changed in SQL, not read and written back, so two crons finishing together keep both outcomes.
+ */
 export async function recordJob(db: D1Database, job: Job, ok: boolean, error?: string): Promise<void> {
   try {
-    const runs = await jobRuns(db);
-    runs[job] = { ok, at: nowSec(), ...(ok ? {} : { error: String(error ?? "Unknown error").slice(0, 300) }) };
-    await setSettingStmt(db, JOBS_KEY, JSON.stringify(runs)).run();
+    const run: JobRun = { ok, at: nowSec(), ...(ok ? {} : { error: String(error ?? "Unknown error").slice(0, 300) }) };
+    await db
+      .prepare(
+        `INSERT INTO settings (key, value) VALUES (?1, json_object(?2, json(?3)))
+         ON CONFLICT (key) DO UPDATE SET value = json_set(CASE WHEN json_valid(value) THEN value ELSE '{}' END, '$.' || ?2, json(?3))`,
+      )
+      .bind(JOBS_KEY, job, JSON.stringify(run))
+      .run();
   } catch (err) {
     console.error(JSON.stringify({ message: "job record failed", job, error: String(err) }));
   }
@@ -260,12 +270,13 @@ export async function scheduledCleanup(env: Env, now = new Date()): Promise<void
 /** Forgets jobs' last outcomes, such as digest and alert failures that a new mail setup may have fixed. */
 export async function forgetJob(db: D1Database, ...jobs: Job[]): Promise<void> {
   try {
-    const runs = await jobRuns(db);
-    if (!jobs.some((job) => runs[job])) return;
-    for (const job of jobs) delete runs[job];
-    await setSettingStmt(db, JOBS_KEY, JSON.stringify(runs)).run();
+    if (!jobs.length) return;
+    await db
+      .prepare(`UPDATE settings SET value = json_remove(value, ${jobs.map(() => "?").join(", ")}) WHERE key = ? AND json_valid(value)`)
+      .bind(...jobs.map((j) => `$.${j}`), JOBS_KEY)
+      .run();
   } catch (err) {
-    console.error(JSON.stringify({ message: "job record failed", jobs, error: String(err) }));
+    console.error(JSON.stringify({ message: "job forget failed", jobs, error: String(err) }));
   }
 }
 
@@ -336,6 +347,7 @@ export async function systemHealth(env: Env, now = new Date()): Promise<SystemHe
   let collected = 0;
   let flaggedHooks = 0;
   let overdueSalts = 0;
+  let fileLinks = 0;
   let backupLast: string | null = null;
   let backupJob: string | null = null;
   try {
@@ -345,7 +357,8 @@ export async function systemHealth(env: Env, now = new Date()): Promise<SystemHe
     const { results } = await env.DB.prepare(
       `SELECT key, value FROM settings WHERE key IN (?1, ?2, ?3, ?4, ?5, ?6)
        UNION ALL SELECT '${FLAGGED_HOOKS}', COUNT(*) FROM webhooks WHERE key_revoked_at IS NOT NULL
-       UNION ALL SELECT '${OVERDUE_SALTS}', COUNT(*) FROM settings WHERE key > ?7 AND key < ?8`,
+       UNION ALL SELECT '${OVERDUE_SALTS}', COUNT(*) FROM settings WHERE key > ?7 AND key < ?8
+       UNION ALL SELECT '${FILE_LINKS}', COUNT(*) FROM links WHERE file IS NOT NULL AND active = 1`,
     )
       .bind(JOBS_KEY, "last_rolled", "last_digest_week", budgetKey(utcDate(now)), BACKUP_LAST_KEY, BACKUP_JOB_KEY, saltsFrom, saltsTo)
       .all<{ key: string; value: string }>();
@@ -356,6 +369,7 @@ export async function systemHealth(env: Env, now = new Date()): Promise<SystemHe
     collected = Number(setting(budgetKey(utcDate(now))) ?? 0);
     flaggedHooks = Number(setting(FLAGGED_HOOKS) ?? 0);
     overdueSalts = Number(setting(OVERDUE_SALTS) ?? 0);
+    fileLinks = Number(setting(FILE_LINKS) ?? 0);
     backupLast = setting(BACKUP_LAST_KEY);
     backupJob = setting(BACKUP_JOB_KEY);
     alert = runs.alert ?? null;
@@ -453,6 +467,16 @@ export async function systemHealth(env: Env, now = new Date()): Promise<SystemHe
   }
 
   backupCheck(env, backupLast, backupJob, add);
+
+  if (fileLinks > 0 && !env.FILES) {
+    add(
+      "files",
+      "File links",
+      "error",
+      `${fileLinks} ${fileLinks === 1 ? "link serves" : "links serve"} an uploaded file, but this Worker has no FILES bucket, so visitors go to the fallback address instead. Add the bucket back to r2_buckets in your Wrangler config and deploy.`,
+      { docs: "docs/SETUP.md#files" },
+    );
+  }
 
   setupChecks(env, add);
 

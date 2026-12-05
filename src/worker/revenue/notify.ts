@@ -22,6 +22,7 @@ interface Row {
   amount_site_minor: number | null;
   email: string | null;
   test_mode: number;
+  unverified: number;
   matched_by: string | null;
   confidence: string | null;
   proves_identity: number;
@@ -64,6 +65,8 @@ function paymentPayload(site: SiteDTO, r: Row): Record<string, unknown> {
       email: r.email,
       occurred_at: new Date(r.occurred_at * 1000).toISOString(),
       test: r.test_mode === 1,
+      // The webhook's word only: the provider hasn't confirmed this payment (Gumroad).
+      unverified: r.unverified === 1,
     },
     credited: r.channel
       ? { channel: r.channel, source: r.source, campaign: r.campaign || null, short_link: r.link, landing_page: r.landing, country: r.country || null, device: r.device || null }
@@ -85,7 +88,7 @@ export async function announcePayments(baseEnv: Env, site: SiteDTO, ids: string[
   if (!ids.length) return;
   try {
     const { results } = await baseEnv.DB.prepare(
-      `SELECT p.id, p.provider, p.kind, p.billing, p.occurred_at, p.amount_minor, p.currency, p.amount_site_minor, p.email, p.test_mode,
+      `SELECT p.id, p.provider, p.kind, p.billing, p.occurred_at, p.amount_minor, p.currency, p.amount_site_minor, p.email, p.test_mode, p.unverified,
          p.matched_by, p.confidence, p.proves_identity, s.channel, s.source, s.utm_campaign AS campaign,
          CASE WHEN s.link_slug = '' THEN NULL ELSE s.link_domain || '/' || s.link_slug END AS link, s.entry_path AS landing, s.country, s.device,
          (SELECT COUNT(*) FROM web_sessions v WHERE v.site_id = p.site_id AND v.visitor_id = p.visitor_id AND v.started_at <= p.occurred_at) AS visits,
@@ -119,7 +122,11 @@ async function emailPayments(baseEnv: Env, site: SiteDTO, rows: Row[]): Promise<
     const kind = kindLabel(r);
     const subject = `${kind}: ${amount} on ${site.name}`;
     const url = `${adminOrigin(env)}/_admin/sites/${site.id}`;
-    const lines = [`${kind} of ${amount} via ${r.provider}${r.email ? ` from ${r.email}` : ""}.`, `Credited to: ${from}${campaign ? `, campaign ${campaign} (as the visit reported it)` : ""}.`];
+    const lines = [
+      `${kind} of ${amount} via ${r.provider}${r.email ? ` from ${r.email}` : ""}.`,
+      ...(r.unverified ? ["Unverified: Gumroad hasn't confirmed it, and anyone who knows the webhook address could have sent it."] : []),
+      `Credited to: ${from}${campaign ? `, campaign ${campaign} (as the visit reported it)` : ""}.`,
+    ];
     if (r.visits && firstSource && r.first_source !== r.source) lines.push(`First found you through ${firstSource}, ${r.visits} visit${r.visits === 1 ? "" : "s"} before paying.`);
     else if (r.visits) lines.push(`${r.visits} visit${r.visits === 1 ? "" : "s"} before paying.`);
     await sendMail(env, {

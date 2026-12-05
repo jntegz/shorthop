@@ -5,11 +5,12 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Download, Ellipsis, Power, QrCode, Share2, Tag, Trash2, X } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
+import { restorableFor } from "../../../shared/history";
 import type { BulkAction, BulkResult, LinkListItem } from "../../../shared/types";
 import { api, call, downloadFile, keys } from "../../api";
 import { num } from "../../lib/format";
 import { STOP_DELAY_NOTE } from "../../lib/help";
-import { useCan, useMe } from "../../lib/me";
+import { useCan, useDeletedDays, useMe } from "../../lib/me";
 import { Button, Dialog, errorText, IconButton, Input, Menu, type MenuItem } from "../ui";
 
 async function runBulk(links: LinkListItem[], action: BulkAction, tag: string | undefined, part: number, onProgress: (done: number) => void): Promise<BulkResult> {
@@ -38,6 +39,7 @@ const plural = (n: number) => `${num(n)} ${n === 1 ? "link" : "links"}`;
 export function BulkBar({ selected, tags, onClear, onQr, onShare }: { selected: LinkListItem[]; tags: string[]; onClear: () => void; onQr: () => void; onShare?: () => void }) {
   const qc = useQueryClient();
   const can = useCan();
+  const deletedDays = useDeletedDays();
   const part = useMe().data?.workspace.bulkRows ?? 20;
   const [tagging, setTagging] = useState<"addTag" | "removeTag" | null>(null);
   const [tag, setTag] = useState("");
@@ -55,7 +57,7 @@ export function BulkBar({ selected, tags, onClear, onQr, onShare }: { selected: 
       const failed = r.failed.length ? ` ${r.failed.length} failed: ${r.failed.slice(0, 3).map((f) => `${f.slug} (${f.error})`).join(", ")}${r.failed.length > 3 ? "…" : ""}` : "";
       const msg = `${plural(r.changed)} ${DONE[action]}${r.unchanged ? ` · ${num(r.unchanged)} already were` : ""}.`;
       if (r.failed.length) toast.warning(msg, { description: failed, duration: 15_000 });
-      else toast.success(msg, action === "delete" ? { description: "You can bring them back from Recently deleted for 90 days." } : action === "disable" ? { description: STOP_DELAY_NOTE } : undefined);
+      else toast.success(msg, action === "delete" ? { description: `You can bring them back from Recently deleted ${restorableFor(deletedDays)}.` } : action === "disable" ? { description: STOP_DELAY_NOTE } : undefined);
       setConfirm(null);
       setTagging(null);
       setTag("");
@@ -118,7 +120,7 @@ export function BulkBar({ selected, tags, onClear, onQr, onShare }: { selected: 
         title={confirm === "delete" ? `Delete ${plural(n)}?` : `Disable ${plural(n)}?`}
         description={
           confirm === "delete"
-            ? "They stop working and their slugs become free. Their shared statistics pages end. You can restore them from Recently deleted for 90 days."
+            ? `They stop working and their slugs become free. Their shared statistics pages end. You can restore them from Recently deleted ${restorableFor(deletedDays)}.`
             : `Visitors go where each link’s “turned off” setting sends them (the not-found page unless set). Each link is republished: ${num(n)} KV ${n === 1 ? "write" : "writes"}, out of 1,000 a day on Workers Free.`
         }
         footer={

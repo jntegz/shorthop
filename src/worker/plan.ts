@@ -15,6 +15,8 @@ export interface PlanLimits {
   importRows: number;
   /** Links one bulk action (enable, disable, tag, delete) changes: up to one KV call each. */
   bulkRows: number;
+  /** Links a bulk delete removes from KV a second time, the last changed first (sweepDeleted in src/worker/api/links.ts). */
+  bulkSweep: number;
   /** Calls one import pull may make to another shortener's API (a page each, or a click total). */
   pullCalls: number;
   /** Calls one weekly-backup run may make: a D1 read and an R2 write per page of a table. */
@@ -51,7 +53,7 @@ export interface PlanLimits {
   rematchPayments: number;
   /**
    * D1 calls a webhook carrying several events (FastSpring) may have made and still start another
-   * event, which can take about 14. What doesn't fit waits for the provider's retry (revenue/ingest.ts).
+   * event, which can take about 16. What doesn't fit waits for the provider's retry (revenue/ingest.ts).
    */
   webhookBatchCalls: number;
   /** D1 rows website events may write per UTC day (src/worker/web/budget.ts): a typical visit writes about eleven. */
@@ -76,6 +78,7 @@ export const PAID: PlanLimits = {
   bulkPage: 200,
   importRows: 100,
   bulkRows: 100,
+  bulkSweep: 100,
   pullCalls: 200,
   backupCalls: 400,
   unsafeLookups: 20,
@@ -110,12 +113,13 @@ export const FREE: PlanLimits = {
   bulkPage: 40,
   importRows: 20,
   bulkRows: 20,
+  bulkSweep: 10,
   pullCalls: 40,
   backupCalls: 40,
   unsafeLookups: 3,
   unsafePublishes: 3,
-  // A full import leaves about a dozen calls; a link has at most 101 destinations.
-  inlineLookups: 10,
+  // A full import leaves about ten calls; a link has at most 101 destinations.
+  inlineLookups: 8,
   deliveriesNow: 2,
   policyPublishes: 10,
   checkBudget: 20,
@@ -129,8 +133,8 @@ export const FREE: PlanLimits = {
   fxDays: 1,
   fxPending: 5,
   rematchPayments: 2,
-  // 19, one more event (14) and about 17 around them (the connection, recording the event, announcing) make 50.
-  webhookBatchCalls: 19,
+  // 17, one more event (16) and about 17 around them (the connection, recording the event, announcing) make 50.
+  webhookBatchCalls: 17,
   // 60,000 of D1's 100,000 rows written a day: about 5,000 to 6,000 typical visits (about five rows for
   // a visit's first event, three for each later one). The rest stays for logins, links and payments.
   collectRows: 60_000,

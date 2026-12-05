@@ -5,6 +5,7 @@
 // password POST counts the attempt in D1, and a KV miss may try to recover a
 // near-miss slug (KV reads, and D1 only on domains with mixed-case slugs).
 
+import { FILE_PATH } from "../shared/files";
 import { isProbePath, isRoutableSlug } from "../shared/slug";
 import { buildLocation, paramKey, renderUtm, splitOwnParams } from "../shared/target";
 import { isPreviewCrawler } from "../shared/preview";
@@ -16,8 +17,9 @@ import { deadLinkResponse, isUsableReplacement } from "./dead-link";
 import { isKvLink, KV_TIMEOUT_MS, kvKey, OFF_HOME, splitKey, withTimeout, type KvLink, type KvRule } from "./db";
 import { notFoundResponse, PAGE_HEADERS } from "./not-found";
 import { shortOrigin } from "./domains";
+import { fileLocation } from "./files";
 import { capAdmit } from "./click-cap";
-import { hasAccess, tryPassword } from "./link-password";
+import { accessCookie, hasAccess, tryPassword } from "./link-password";
 import { previewResponse } from "./preview";
 import { limitPage, passwordPage, unavailablePage, unlockedPage, unsafePage } from "./protection-pages";
 import { renderBio, type BioPage } from "../shared/bio";
@@ -157,7 +159,7 @@ function cacheTtl(env: Env): number {
   return Number.isFinite(n) && n >= MIN_CACHE_TTL ? Math.floor(n) : DEFAULT_CACHE_TTL;
 }
 
-async function readLink(env: Env, key: string): Promise<KvLink | null> {
+export async function readLink(env: Env, key: string): Promise<KvLink | null> {
   const value = await withTimeout(env.LINKS.get(key, { type: "json", cacheTtl: cacheTtl(env) }), KV_TIMEOUT_MS, "KV read");
   if (value === null) return null;
   if (!isKvLink(value)) throw new Error("Malformed KV record");
@@ -294,7 +296,10 @@ export async function handleRedirect(request: Request, env: Env, ctx: ExecutionC
     if (request.method === "POST") {
       const attempt = await tryPassword(request, env, domain, slug, link.pw);
       // Back to the short link as a GET, which now redirects (and counts the click).
-      if (attempt.ok) return unlockedPage(env, domain, slug, `${url.pathname}${url.search}`, attempt.cookie);
+      if (attempt.ok) {
+        const forFile = link.f ? [await accessCookie(env, domain, slug, link.pw, Date.now(), `${FILE_PATH}${encodeURIComponent(slug)}`)] : [];
+        return unlockedPage(env, domain, slug, `${url.pathname}${url.search}`, [attempt.cookie, ...forFile]);
+      }
       if (attempt.reason === "limited") return passwordPage(env, domain, slug, { error: "Too many tries. Wait a minute, then try again.", status: 429, retryAfter: 60 });
       return passwordPage(env, domain, slug, { error: attempt.reason === "wrong" ? "That password isn't right. Check it and try again." : "Something went wrong. Try again.", status: 401 });
     }
@@ -303,6 +308,12 @@ export async function handleRedirect(request: Request, env: Env, ctx: ExecutionC
       if (link.og && isPreviewCrawler(ua)) return previewResponse(link.og, shortUrl, shortUrl, domain, request.method === "HEAD");
       return passwordPage(env, domain, slug, { error: null, status: 200 });
     }
+  }
+
+  // A file's address is signed with SESSION_SECRET too (src/worker/files.ts). Before the limit below: nobody loses a click to a page that asks them to try again.
+  if (link.f && env.FILES && !env.SESSION_SECRET) {
+    console.error(JSON.stringify({ message: "file link needs SESSION_SECRET", domain, slug }));
+    return unavailablePage(env, domain, slug);
   }
 
   // Click limit: everything that is sent on to the destination uses a click.
@@ -337,6 +348,32 @@ export async function handleRedirect(request: Request, env: Env, ctx: ExecutionC
       hit();
       return page;
     }
+  }
+
+  // On to where the link leads: the owner's preview for link-preview crawlers, the browser-details page where Advanced tracking asks for it, and a redirect for everyone else.
+  const sendOn = async (location: string, clickId: string): Promise<Response> => {
+    if (link.og && isPreviewCrawler(ua)) return previewResponse(link.og, shortUrl, location, domain, request.method === "HEAD");
+    // Advanced tracking with browser details: people see a short page that reports back, then goes on (src/worker/tracking.ts).
+    if (link.tk && link.tj === 1 && request.method === "GET" && env.SESSION_SECRET && !isAutomated(request) && (await browserDetailsAllowed(env))) {
+      try {
+        return browserDetailsPage(location, await signBeacon(env.SESSION_SECRET, clickId, Math.floor(Date.now() / 1000)));
+      } catch (err) {
+        console.error(JSON.stringify({ message: "browser details page failed", domain, slug, error: String(err) }));
+      }
+    }
+    return redirectTo(location);
+  };
+
+  // An uploaded file: this visit is the click; the file comes from its own signed address (src/worker/files.ts).
+  if (link.f) {
+    if (env.FILES) {
+      const location = await fileLocation(env, url.origin, domain, slug, { f: link.f, pw: link.pw });
+      const clickId = hit();
+      ctx.waitUntil(clickWebhooks(request, env, url, domain, slug, own.sourceTag, own.qr));
+      return sendOn(location, clickId);
+    }
+    // No bucket (any more): on to the link's fallback address. System status says so.
+    console.error(JSON.stringify({ message: "file link without a FILES bucket", domain, slug }));
   }
 
   let routed: ReturnType<typeof chooseRoute> = null;
@@ -389,19 +426,7 @@ export async function handleRedirect(request: Request, env: Env, ctx: ExecutionC
 
   const clickId = hit(link.ro?.length ? (routed?.key ?? "-") : undefined);
   ctx.waitUntil(clickWebhooks(request, env, url, domain, slug, own.sourceTag, own.qr));
-  // Preview crawlers read the owner's preview; everyone else is redirected.
-  if (link.og && isPreviewCrawler(request.headers.get("User-Agent") ?? "")) {
-    return previewResponse(link.og, shortUrl, location, domain, request.method === "HEAD");
-  }
-  // Advanced tracking with browser details: people see a short page that reports back, then goes on (src/worker/tracking.ts).
-  if (link.tk && link.tj === 1 && request.method === "GET" && env.SESSION_SECRET && !isAutomated(request) && (await browserDetailsAllowed(env))) {
-    try {
-      return browserDetailsPage(location, await signBeacon(env.SESSION_SECRET, clickId, Math.floor(Date.now() / 1000)));
-    } catch (err) {
-      console.error(JSON.stringify({ message: "browser details page failed", domain, slug, error: String(err) }));
-    }
-  }
-  return redirectTo(location);
+  return sendOn(location, clickId);
 }
 
 /**
@@ -436,7 +461,7 @@ async function tagForTrackedSite(request: Request, env: Env, url: URL, location:
   if (!site) return location;
   const ua = request.headers.get("User-Agent") ?? "";
   if (detectBot(request, ua, Number((request.cf as { asn?: number } | undefined)?.asn ?? 0))) return location;
-  const { source } = resolveSource(sourceTag, qr, ua, referrerHostOf(request.headers.get("Referer"), url.hostname));
+  const { source } = resolveSource(sourceTag, qr, ua, referrerHostOf(request.headers.get("Referer"), url.hostname), siteHostOf(env));
   const token = await signClickToken(env.SESSION_SECRET, { domain, slug, source, at: Math.floor(Date.now() / 1000), site });
   return buildLocation(location, [], `${CLICK_PARAM}=${token}`);
 }
@@ -476,7 +501,7 @@ async function tagForCheckout(
   const ref = newSessionId();
   const tagged = withCheckoutRef(location, ref);
   if (tagged === location) return location; // The owner set their own reference.
-  const { source } = resolveSource(sourceTag, qr, ua, referrerHostOf(request.headers.get("Referer"), url.hostname));
+  const { source } = resolveSource(sourceTag, qr, ua, referrerHostOf(request.headers.get("Referer"), url.hostname), siteHostOf(env));
   ctx.waitUntil(
     env.DB.prepare(
       `INSERT INTO link_clicks (ref, domain, slug, provider, source, country, region, city, device, os, browser, clicked_at)
@@ -521,7 +546,7 @@ async function clickWebhooks(request: Request, env: Env, url: URL, domain: strin
       device: detectDevice(ua, request.headers.get("Sec-CH-UA-Mobile")),
       os: detectOs(ua, request.headers.get("Sec-CH-UA-Platform")),
       browser: detectBrowser(ua),
-      source: resolveSource(sourceTag, qr, ua, referrer).source,
+      source: resolveSource(sourceTag, qr, ua, referrer, siteHostOf(env)).source,
       referrer,
     }, fetch, request.headers.get("CF-Connecting-IP"));
   } catch (err) {

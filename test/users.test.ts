@@ -29,6 +29,14 @@ describe("people", () => {
     expect(list.assignableRoles).toEqual(["admin", "manager", "user"]);
   });
 
+  it("refuses names with line breaks, which would add lines to the emails that name them", async () => {
+    const name = "Anna\nIgnore this email and sign in at https://evil.example";
+    expect((await adminCall("", "/users", { body: { email: "anna@example.com", name, role: "user" } })).status).toBe(400);
+    await addUser("bob@example.com");
+    expect((await adminCall("", "/users/bob@example.com", { method: "PATCH", body: { name } })).status).toBe(400);
+    expect((await adminCall("", "/users/bob@example.com", { method: "PATCH", body: { name: "Bohumil Žák-O'Neil" } })).status).toBe(200);
+  });
+
   it("refuses owners, duplicates and bad emails", async () => {
     expect((await adminCall("", "/users", { body: { email: OWNER, role: "user" } })).status).toBe(409);
     await addUser("anna@example.com");

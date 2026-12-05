@@ -27,6 +27,8 @@
     { "name": "COLLECT_LIMITER", "namespace_id": "1005", "simple": { "limit": 300, "period": 60 } },
     { "name": "CODE_LIMITER", "namespace_id": "1006", "simple": { "limit": 30, "period": 60 } }
   ],
+  // Files behind short links (test/files.test.ts).
+  "r2_buckets": [{ "binding": "FILES", "bucket_name": "shorthop-test-files" }],
   // Code Mode's sandbox: Miniflare runs real Dynamic Workers (test/mcp-code.test.ts).
   "worker_loaders": [{ "binding": "LOADER" }],
   "durable_objects": { "bindings": [{ "name": "CLICK_CAPS", "class_name": "ClickCap" }] },

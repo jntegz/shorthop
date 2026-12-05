@@ -3,7 +3,7 @@
 
 import { env } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { BACKUP_VERSION, insertSql, newEpochSql, newRestoreContext, NOBODY_VISITOR_PREFIX, restoreRow, type BackupRow, type RestoreContext } from "../src/shared/backup-restore";
+import { BACKUP_VERSION, insertSql, MAX_STATEMENT, newEpochSql, newRestoreContext, NOBODY_VISITOR_PREFIX, restoreOrder, restoreRow, rowSql, TABLE_KEYS, type BackupRow, type RestoreContext } from "../src/shared/backup-restore";
 import type { PrivacyEraseDTO, PrivacyReapplyDTO, SiteDTO } from "../src/shared/sites";
 import { BACKUP_PAGE, BACKUP_TABLE_NAMES, BACKUP_TABLES, backupPage, manifest, scheduledBackup, type TableSpec } from "../src/worker/backup";
 import { ERASED_VISITOR_PREFIX } from "../src/worker/revenue/match";
@@ -242,6 +242,89 @@ describe("restoring into an empty database", () => {
     expect(NOBODY_VISITOR_PREFIX).toBe(ERASED_VISITOR_PREFIX);
   });
 
+  it("keeps links that had a password locked, live, deleted and in their history", async () => {
+    const make = (slug: string) => call(`${API}/links`, json({ slug, target: `https://example.com/secret-${slug}`, notes: "private", password: "a-long-secret-1" }));
+    expect((await make("live")).status).toBe(201);
+    expect((await make("gone")).status).toBe(201);
+    expect((await call(`${API}/links`, json({ slug: "plain", target: "https://example.com/plain" }))).status).toBe(201);
+    for (const slug of ["gone", "plain"]) expect((await call(`${API}/links/sh.example/${slug}`, { method: "DELETE", headers: json({}).headers })).status).toBe(200);
+    await addUser("viewer@example.com", "user", ["stats.view"], { password: "another-long-secret" });
+    const tables = await zipBackup(true);
+    expect(JSON.stringify(tables)).not.toContain("pbkdf2");
+    await emptyDatabase();
+    await restore(tables);
+
+    // Where they go stays hidden from people who can't edit links.
+    const live = await (await adminCall("viewer@example.com", "/links/sh.example/live")).text();
+    const history = await (await adminCall("viewer@example.com", "/links/sh.example/gone/history")).text();
+    const deleted = await (await adminCall("viewer@example.com", "/deleted")).text();
+    expect(live).toContain("live");
+    expect(deleted).toContain("gone");
+    expect(`${live}${history}${deleted}`).not.toContain("secret-");
+
+    // Brought back: off, and locked when it's turned on. One without a password opens as before.
+    const undelete = async (slug: string) => {
+      expect((await call(`${API}/deleted/sh.example/${slug}/restore`, { method: "POST", headers: json({}).headers })).status).toBe(201);
+      return first<{ active: number }>("SELECT active FROM links WHERE slug = ?1", slug);
+    };
+    expect(await undelete("plain")).toEqual({ active: 1 });
+    expect(await undelete("gone")).toEqual({ active: 0 });
+    for (const slug of ["gone", "live"]) {
+      expect((await call(`${API}/links/sh.example/${slug}`, { ...json({ active: true }), method: "PATCH" })).status).toBe(200);
+      const page = await call(`${ORIGIN}/${slug}`, { redirect: "manual" });
+      expect(page.headers.get("Location")).toBeNull();
+      for (const password of ["a-long-secret-1", "restored-without-secret"]) {
+        const tried = await call(`${ORIGIN}/${slug}`, { method: "POST", redirect: "manual", headers: { "Content-Type": "application/x-www-form-urlencoded", Origin: ORIGIN, "CF-Connecting-IP": "203.0.113.9" }, body: new URLSearchParams({ password }).toString() });
+        expect(tried.headers.get("Location")).toBeNull();
+        expect(tried.headers.get("Set-Cookie")).toBeNull();
+      }
+    }
+  });
+
+  it("turns off only the delete version of a link that had a password, and locks every one", () => {
+    const c = newRestoreContext(1, () => "00000000-0000-4000-8000-000000000000");
+    const version = (action: string) => {
+      const row = restoreRow("link_versions", { id: 1, action, snapshot: JSON.stringify({ target: "https://example.com/x", active: 1, password_protected: true }) }, c);
+      return JSON.parse(String(row!.snapshot)) as Record<string, unknown>;
+    };
+    // History restores the others: a version that was on comes back on, with a password no one can enter.
+    expect(version("update")).toEqual({ target: "https://example.com/x", active: 1, password_hash: "restored-without-secret" });
+    expect(version("delete")).toEqual({ target: "https://example.com/x", active: 0, password_hash: "restored-without-secret" });
+    const open = { id: 2, action: "update", snapshot: JSON.stringify({ target: "https://example.com/y", active: 1, password_protected: false }) };
+    expect(restoreRow("link_versions", open, c)).toBe(open);
+  });
+
+  it("restores a row too long for one statement, exactly and more than once", async () => {
+    // Quotes, a character outside the basic plane, a NUL and plain text: what each statement's size depends on.
+    const value = `${"it's 😀 ".repeat(9000)}\u0000${"x".repeat(150_000)}`;
+    const big = { key: "misses_ignored", value };
+    const version = { id: 77, domain: "sh.example", slug: "long", at: 1, action: "update", actor: "owner", snapshot: JSON.stringify({ target: "https://example.com/", notes: "n".repeat(250_000) }), restored_from: null };
+    for (const [table, row] of [["settings", big], ["link_versions", version]] as const) {
+      const sql = rowSql(table, row, TABLE_KEYS[table].split(", "));
+      expect(sql.length, table).toBeGreaterThan(2);
+      for (const s of sql) expect(new TextEncoder().encode(s).length, table).toBeLessThanOrEqual(MAX_STATEMENT);
+      for (let run = 0; run < 2; run++) await env.DB.batch(sql.map((s) => env.DB.prepare(s)));
+    }
+    expect((await first<{ value: string }>("SELECT value FROM settings WHERE key = 'misses_ignored'"))!.value).toBe(value);
+    expect((await first<{ snapshot: string }>("SELECT snapshot FROM link_versions WHERE id = 77"))!.snapshot).toBe(version.snapshot);
+    // A row that fits is the one INSERT it always was.
+    expect(rowSql("settings", { key: "a", value: "b" }, ["key"])).toEqual([insertSql("settings", { key: "a", value: "b" })]);
+  });
+
+  it("knows each table's primary key, for the rows it has to split", () => {
+    expect(Object.keys(TABLE_KEYS).sort()).toEqual([...BACKUP_TABLE_NAMES].sort());
+  });
+
+  it("loads what uses an uploaded image or file before the lists of them, whatever order the backup is in", () => {
+    for (const order of [BACKUP_TABLE_NAMES as string[], ["links", "settings", "users", "preview_images", "files", "link_versions", "web_sessions"]]) {
+      const loaded = restoreOrder(order);
+      expect([...loaded].sort()).toEqual([...order].sort());
+      for (const uses of ["links", "settings", "link_versions"]) for (const list of ["preview_images", "files"]) expect(loaded.indexOf(uses)).toBeLessThan(loaded.indexOf(list));
+    }
+    // The weekly copy has them in that order too: an unfinished one can be loaded as it is.
+    expect(BACKUP_TABLE_NAMES.indexOf("link_versions")).toBeLessThan(BACKUP_TABLE_NAMES.indexOf("preview_images"));
+  });
+
   it("restores the weekly R2 copy, which holds no secrets and no people", async () => {
     const { visitId, key, site } = await populate();
     const { objects, bucket } = memoryBucket();
@@ -268,7 +351,7 @@ describe("restoring into an empty database", () => {
     expect(await first<{ n: number }>("SELECT COUNT(*) AS n FROM payments p JOIN web_sessions s ON s.id = p.credited_session_id")).toEqual({ n: 1 });
 
     // Nothing that needed a secret comes back working.
-    expect(await first("SELECT active, password_hash FROM links WHERE slug = 'locked'")).toEqual({ active: 0, password_hash: null });
+    expect(await first("SELECT active, password_hash FROM links WHERE slug = 'locked'")).toEqual({ active: 0, password_hash: "restored-without-secret" });
     expect(await first("SELECT active FROM links WHERE slug = 'open'")).toEqual({ active: 1 });
     expect((await call(`${API}/links`, { headers: key.auth })).status).toBe(401);
     expect(await first("SELECT active FROM webhooks")).toEqual({ active: 0 });

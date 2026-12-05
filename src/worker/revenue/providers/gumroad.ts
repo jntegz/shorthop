@@ -6,13 +6,14 @@
 // supplies a value only where the API's sale doesn't have the field. Without
 // one, its payments are stored marked unverified. Amounts are always USD cents.
 //
-// Only a clear "this sale doesn't exist" refuses a ping. Gumroad retries a
-// failed ping a few times over some minutes at most, so anything less (the API
-// is down, rate limited, the token can't read sales, the sale doesn't show a
-// refund yet) must not lose the event: it is stored marked unverified, and a
-// later delivery or an import that can confirm it replaces it with Gumroad's
-// values and clears the mark. Until then an unverified refund or dispute of a
-// confirmed sale counts for nothing, and an unconfirmed cancellation leaves the
+// Only a clear "this sale doesn't exist" refuses a ping. Gumroad says that with
+// HTTP 200 and success: false, not with a 404. It retries a failed ping a few
+// times over some minutes at most, so anything less (the API is down, rate
+// limited, the token can't read sales, the sale doesn't show a refund yet) must
+// not lose the event: it is stored marked unverified, and a later delivery or an
+// import that can confirm it replaces it with Gumroad's values and clears the
+// mark. Until then it counts for nothing: not a sale in revenue, nor a refund or
+// dispute of a confirmed sale, and an unconfirmed cancellation leaves the
 // subscription as it is (src/worker/revenue/ingest.ts).
 //
 // sale: a payment (is_recurring_charge marks renewals); refund, dispute,
@@ -38,6 +39,8 @@ import { compact, email, num, obj, sec, str, visitRef, type Obj } from "../read"
 import { apiCheck } from "./check";
 
 const API = "https://api.gumroad.com/v2";
+/** What Gumroad's sale ids look like. Anything else isn't asked about: "." or "..", say, would reach another address of the API. */
+const SALE_ID_RE = /^[A-Za-z0-9_-]{1,64}={0,2}$/;
 /** Sales a cancellation is confirmed with, at most: one request each. */
 const CONFIRM_SALES = 3;
 
@@ -61,6 +64,7 @@ type SaleAnswer =
 
 /** The sale as Gumroad's API has it, read once per delivery. */
 async function readSale(id: string, ctx: AdapterContext): Promise<SaleAnswer> {
+  if (!SALE_ID_RE.test(id)) return { missing: true };
   const key = `gumroad:sale:${id}`;
   const known = ctx.memo?.get(key) as SaleAnswer | undefined;
   if (known) return known;
@@ -76,10 +80,13 @@ async function readSale(id: string, ctx: AdapterContext): Promise<SaleAnswer> {
       // Not JSON: a gateway's page, which says nothing about the sale.
     }
     const sale = obj(body.sale);
-    // A bare 404 could come from anything on the way; Gumroad's own carries success: false.
-    if (res.status === 404 && body.success === false) answer = { missing: true };
+    const refused = body.success === false && !Object.keys(sale).length;
+    const message = typeof body.message === "string" ? body.message.replace(/\s+/g, " ").slice(0, 160) : "";
+    // Gumroad's "The sale was not found." is a 200; a 404 counts only with the same kind of body, as a bare one could come from
+    // anything on the way. Any other refusal (a token without the sales scope, say) says nothing about the sale.
+    if (refused && (res.status === 404 || (res.ok && /not found/i.test(message)))) answer = { missing: true };
     else if (!res.ok) answer = { unknown: `HTTP ${res.status}${text ? `: ${text.replace(/\s+/g, " ").slice(0, 160)}` : ""}`, retry: res.status === 429 || res.status >= 500 };
-    else if (!Object.keys(sale).length) answer = { unknown: "its answer holds no sale", retry: false };
+    else if (!Object.keys(sale).length) answer = { unknown: refused && message ? `it refused: ${message}` : "its answer holds no sale", retry: false };
     else answer = { sale };
   } catch (err) {
     answer = { unknown: `couldn't reach it (${String(err).slice(0, 120)})`, retry: true };
@@ -108,10 +115,17 @@ function notBacked(resource: string, saleId: string, sale: Obj): { problem: stri
     : { problem: `Gumroad's answer says nothing about ${proof.claim} on sale ${saleId}`, retry: false };
 }
 
-/** The sale's price in USD cents. A price in another currency can't be stored as those: null, and the ping's amount stays. */
-function usdPrice(sale: Obj): number | null {
-  const symbol = str(sale.currency_symbol);
-  return symbol && symbol !== "$" ? null : num(sale.price);
+/** The sale's price in USD cents, which Gumroad uses whatever currency the product is listed in (currency_symbol). */
+const usdPrice = (sale: Obj): number | null => num(sale.price);
+
+/**
+ * The visit reference, from the address the buyer came to. The API's sale has
+ * those parameters too when there were any, and then they count: a ping can say
+ * anything.
+ */
+function saleRef(sale: Obj, f: URLSearchParams): string | null {
+  const params = obj(sale.url_params);
+  return Object.keys(params).length ? visitRef(params) : visitRef(f.get("url_params[sh_ref]"), f.get("sh_ref"));
 }
 
 /**
@@ -190,15 +204,17 @@ export const gumroad: ProviderAdapter = {
         occurredAt: sec(sale.created_at) ?? at,
         amountMinor: apiPrice ?? pingPrice,
         currency: "USD",
-        billing: subscription ? (truthy(f.get("is_recurring_charge")) ? "sub_renewal" : "sub_new") : "one_time",
+        billing: subscription ? ((typeof sale.recurring_charge === "boolean" ? sale.recurring_charge : truthy(f.get("is_recurring_charge"))) ? "sub_renewal" : "sub_new") : "one_time",
         customerId: str(sale.purchaser_id) ?? str(f.get("purchaser_id")),
         email: email(sale.email) ?? email(f.get("email")),
         subscriptionId: subscription,
         refs: compact([saleId, str(sale.order_id) ?? str(f.get("order_number"))]),
-        ref: visitRef(f.get("url_params[sh_ref]"), f.get("sh_ref")),
+        ref: saleRef(sale, f),
         productIds: compact([str(sale.product_id) ?? str(f.get("product_id")), str(sale.product_permalink) ?? str(f.get("product_permalink")), str(f.get("short_product_id"))]),
         testMode: typeof sale.test === "boolean" ? sale.test : testMode,
         unverified,
+        // There is a token to confirm it with, so until that works it doesn't count.
+        held: Boolean(out.unconfirmed),
       });
     } else if ((resource === "refund" || resource === "dispute" || resource === "dispute_won") && saleId) {
       const amount = resource === "refund" ? refundedCents(f, sale, pingPrice) : (usdPrice(sale) ?? pingPrice);

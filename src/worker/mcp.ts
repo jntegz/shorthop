@@ -139,7 +139,7 @@ export const TOOLS: Tool[] = [
     name: "list_links",
     route: "GET /links",
     title: "List links",
-    description: "Lists links, newest first, with clicks in the period. Filter by search text, tag or status.",
+    description: "Lists links, newest first, with clicks in the period. Filter by search text, tag or status. A link with a file opens that file; its target is only the fallback address.",
     inputSchema: {
       type: "object",
       properties: {
@@ -156,7 +156,7 @@ export const TOOLS: Tool[] = [
     shape: (body, a) => {
       const links = ((body as { links?: Record<string, unknown>[] }).links ?? []).slice(0, Math.min(500, Math.max(1, Number(a.limit) || 50)));
       return {
-        links: links.map((l) => ({ shortUrl: l.shortUrl, domain: l.domain, slug: l.slug, target: l.target, title: l.title, tags: l.tags, active: l.active, clicksPeriod: l.clicksPeriod, clicksTotal: l.clicksTotal, createdAt: l.createdAt })),
+        links: links.map((l) => ({ shortUrl: l.shortUrl, domain: l.domain, slug: l.slug, target: l.target, file: (l.file as { name?: string } | null)?.name ?? null, title: l.title, tags: l.tags, active: l.active, clicksPeriod: l.clicksPeriod, clicksTotal: l.clicksTotal, createdAt: l.createdAt })),
         total: (body as { links?: unknown[] }).links?.length ?? 0,
       };
     },
@@ -175,20 +175,20 @@ export const TOOLS: Tool[] = [
     name: "update_link",
     route: "PATCH /links/:domain/:slug",
     title: "Update a link",
-    description: "Changes a link: its destination, title, tags, notes, or turns it on or off. Only the fields given change.",
+    description: "Changes a link: its destination, title, tags, notes, or turns it on or off. Only the fields given change. A new url on a link that opens an uploaded file replaces the file: visitors go to the url instead (the link's history can bring the file back).",
     inputSchema: {
       type: "object",
       properties: { ...LINK, url: { type: "string", description: "New destination" }, title: { type: "string" }, tags: { type: "array", items: { type: "string" } }, notes: { type: "string" }, active: { type: "boolean" } },
       required: ["domain", "slug"],
     },
     destructive: true,
-    call: (a) => ({ method: "PATCH", path: linkPath(a), body: { target: a.url, title: a.title, tags: a.tags, notes: a.notes, active: a.active } }),
+    call: (a) => ({ method: "PATCH", path: linkPath(a), body: { target: a.url, ...(a.url === undefined ? {} : { file: null }), title: a.title, tags: a.tags, notes: a.notes, active: a.active } }),
   },
   {
     name: "delete_link",
     route: "DELETE /links/:domain/:slug",
     title: "Delete a link",
-    description: "Deletes a link. It can be restored from Recently deleted for 90 days.",
+    description: "Deletes a link. It can be restored from Recently deleted, for 90 days unless the workspace changed that.",
     inputSchema: { type: "object", properties: LINK, required: ["domain", "slug"] },
     destructive: true,
     call: (a) => ({ method: "DELETE", path: linkPath(a) }),
