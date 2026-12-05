@@ -143,7 +143,7 @@ jobs:
       VERSION: ${{ needs.check.outputs.version }}
       PREVIOUS: ${{ needs.check.outputs.previous }}
       # v2.0.2: the updater for copies that don't have one. A commit, so it can't change.
-      FALLBACK_UPDATER: e221df4d68b85935911d88142f92ca360ac63f91
+      FALLBACK_UPDATER: f8c7d161f646f32b73a4ab15fafa321c9b12eb8b
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:

@@ -1,13 +1,13 @@
 # Made-up keys in tests, flagged by gitleaks' generic-api-key rule in commits
 # made before the lines carried a gitleaks:allow comment.
 # test/qr.test.ts: the QR logo storage key "abcdefghij0123456789.png".
-d4a64280722d1a5f0726634d31fe320f078b6424:test/qr.test.ts:generic-api-key:13
-d4a64280722d1a5f0726634d31fe320f078b6424:test/qr.test.ts:generic-api-key:22
+9565983186e2a36de85f0109c5134950b7c5465b:test/qr.test.ts:generic-api-key:13
+9565983186e2a36de85f0109c5134950b7c5465b:test/qr.test.ts:generic-api-key:22
 # test/mailer.test.ts: fake Resend keys ("re_key_…", "re_secret_…").
-9dbb48cd12ad483fd5f88aad564031cd590cb313:test/mailer.test.ts:generic-api-key:148
-9dbb48cd12ad483fd5f88aad564031cd590cb313:test/mailer.test.ts:generic-api-key:154
+df488b8cd26850fb366c8caf2590740564031a95:test/mailer.test.ts:generic-api-key:148
+df488b8cd26850fb366c8caf2590740564031a95:test/mailer.test.ts:generic-api-key:154
 # test/stored-secrets.test.ts and test/links-ops.test.ts: the made-up ENCRYPTION_KEY "an-encryption-key-…".
-6d9662701bd9b472ab8a6715bbfa99c6771448a8:test/stored-secrets.test.ts:generic-api-key:13
-7414e9b649b68e4570f938212194e97fa0f1f493:test/links-ops.test.ts:generic-api-key:587
+95280a5ca9b4301be4b4fd1e0da1b8ce3726d5ee:test/stored-secrets.test.ts:generic-api-key:13
+fa72c605147baa73fbca9ce628809b3d217194e3:test/links-ops.test.ts:generic-api-key:587
 # test/privacy-fixes.test.ts: a made-up token for the log scrubber.
-7414e9b649b68e4570f938212194e97fa0f1f493:test/privacy-fixes.test.ts:generic-api-key:937
+fa72c605147baa73fbca9ce628809b3d217194e3:test/privacy-fixes.test.ts:generic-api-key:937
