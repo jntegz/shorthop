@@ -462,6 +462,32 @@ export interface LinkRevenueDTO {
   bySite: { siteId: string; name: string; currency: string; revenue: number; payments: number; sessions: number }[];
 }
 
+/**
+ * What the visits each smart-routing route of a link brought went on to do, for
+ * visits that started in a period. Only visits to tracked websites (and clicks
+ * straight to a connected checkout) count: the clicks themselves are in the
+ * link's statistics (dims.route).
+ */
+export interface LinkRouteResultsDTO {
+  routes: {
+    /** As the statistics record it: "rule", "rule.variant" in a split, "-" for the default destination. */
+    key: string;
+    visits: number;
+    /** Visits with at least one goal. */
+    converted: number;
+    /** Charges, new customers and revenue, in `currency` only. */
+    payments: number;
+    customers: number;
+    revenue: number;
+  }[];
+  /** The currency with the most revenue (then visits) among the sites these visits went to; null without any. */
+  currency: string | null;
+  /** Some revenue was in another currency, and is left out. */
+  otherCurrencies: boolean;
+  /** False without the See revenue permission: payments, customers and revenue are all 0. */
+  money: boolean;
+}
+
 // ---- Insights -----------------------------------------------------------------------
 
 export const PEAK_METRICS = ["visits", "sales", "revenue"] as const;
@@ -593,13 +619,29 @@ export function hostBelongs(host: string, domains: readonly string[]): boolean {
   return domains.some((d) => h === d || h.endsWith(`.${d}`));
 }
 
-/** A path glob: "*" matches anything within a segment, "**" anything at all. */
+/**
+ * A path glob: "*" matches anything within a segment, "**" anything at all.
+ * Matched in one pass per glob character (no regex), so a glob with many
+ * stars can't make a long path take long: paths come from visitors.
+ */
 export function pathMatches(path: string, glob: string): boolean {
-  const re = glob
-    .split("**")
-    .map((part) => part.split("*").map((s) => s.replace(/[.+?^${}()|[\]\\]/g, "\\$&")).join("[^/]*"))
-    .join(".*");
-  return new RegExp(`^${re}$`).test(path);
+  const n = path.length;
+  // can[j]: the glob read so far matches path[0, j).
+  let can = new Uint8Array(n + 1);
+  can[0] = 1;
+  for (let i = 0; i < glob.length; i++) {
+    const next = new Uint8Array(n + 1);
+    if (glob[i] === "*") {
+      const any = glob[i + 1] === "*";
+      if (any) i++;
+      for (let j = 0; j <= n; j++) next[j] = can[j] || (j > 0 && next[j - 1] && (any || path[j - 1] !== "/")) ? 1 : 0;
+    } else {
+      const ch = glob[i];
+      for (let j = 0; j < n; j++) if (can[j] && path[j] === ch) next[j + 1] = 1;
+    }
+    can = next;
+  }
+  return can[n] === 1;
 }
 
 const domainsField = z
@@ -752,6 +794,28 @@ export const apiIdentifySchema = z.object({
   name: z.string().max(200).optional(),
   userId: z.string().max(200).optional(),
 }).refine((v) => v.ref || v.visitorId, { message: "Send ref or visitorId" });
+
+/** Goal properties a server may send with an event: as many as the tracker keeps (10), names as it accepts them. */
+const GOAL_PROP_KEY_RE = /^[\w-]{1,32}$/;
+
+/**
+ * A conversion your server knows about (a signup, a lead, a trial started) for a
+ * visit the tracker recorded: counted as a goal of that visit, like one the
+ * browser sends, so goal lists, funnels and the link that brought the visit show it.
+ */
+export const apiEventSchema = z
+  .object({
+    /** The goal's name, as shorthop.goal(name) would send it. */
+    name: z.string().trim().min(1).max(64),
+    /** sh_ref from shorthop.ref(), or the visitor id from shorthop.visitor() (its latest visit). Either may be null, but one is needed. */
+    ref: z.string().regex(SESSION_ID_RE).nullish(),
+    visitorId: z.string().max(64).nullish(),
+    props: z
+      .record(z.string().regex(GOAL_PROP_KEY_RE), z.union([z.string().max(200), z.number(), z.boolean()]))
+      .refine((p) => Object.keys(p).length <= 10, { message: "At most 10 properties" })
+      .optional(),
+  })
+  .refine((v) => v.ref || v.visitorId, { message: "Send ref or visitorId" });
 
 // ---- Privacy requests ----------------------------------------------------------------
 

@@ -178,7 +178,7 @@ export function SettingsPage() {
                       <>
                         <div className="settings-col">
                           <PublishingSection resyncing={resyncing} onResync={() => void runResync()} />
-                          <ExportsSection />
+                          <ExportsSection domains={domains} />
                           <FilesSection />
                         </div>
                         <div className="settings-col">
@@ -192,7 +192,7 @@ export function SettingsPage() {
                           <FilesSection />
                         </div>
                         <div className="settings-col">
-                          <ExportsSection />
+                          <ExportsSection domains={domains} />
                         </div>
                       </>
                     )}

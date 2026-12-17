@@ -11,7 +11,7 @@ import type { DemoDTO, DomainCheckDTO } from "../../../shared/types";
 import { api, call, downloadFile, keys } from "../../api";
 import { ago, num, when } from "../../lib/format";
 import { SETTINGS_HELP } from "../../lib/help";
-import { Badge, Button, Checkbox, Dialog, ErrorState, Input, Notice, Skeleton } from "../ui";
+import { Badge, Button, Checkbox, Dialog, ErrorState, Input, Notice, Select, Skeleton } from "../ui";
 import { Code, SettingsSection, Snippet } from "./common";
 
 // ---------------- Short domains ----------------
@@ -411,7 +411,21 @@ export function DownloadButton({ href, title, size, children }: { href: string; 
   );
 }
 
-export function ExportsSection() {
+/** The static redirect formats: [format, button, tooltip]. */
+const REDIRECT_DOWNLOADS = [
+  ["nginx", "nginx", "location blocks for each domain's server { } block"],
+  ["apache", "Apache", "RewriteRule lines (mod_rewrite) for a VirtualHost or .htaccess"],
+  ["caddy", "Caddy", "A site block per domain for a Caddyfile"],
+  ["netlify", "_redirects", "For Netlify or Cloudflare Pages: one domain's lines per site"],
+] as const;
+
+/** Settings → Exports. `domains`: the short domains, primary first; with several, the redirect files are made one domain at a time. */
+export function ExportsSection({ domains }: { domains: string[] }) {
+  const [redirectDomain, setRedirectDomain] = useState(domains[0] ?? "");
+  // The one picked, or the first: the domains may load after this mounts.
+  const picked = domains.includes(redirectDomain) ? redirectDomain : (domains[0] ?? "");
+  // A _redirects file (or a server block) serves one site: with several domains, each gets its own file.
+  const one = domains.length > 1 && picked ? `&domain=${encodeURIComponent(picked)}` : "";
   return (
     <SettingsSection id="exports" title="Exports" sub="Download your links and their daily statistics." help={SETTINGS_HELP.exports}>
       <div className="settings-actions">
@@ -420,6 +434,28 @@ export function ExportsSection() {
           Links with settings (JSON)
         </DownloadButton>
         <DownloadButton href="/_admin/api/stats/export.csv?range=all">Daily stats per link (CSV)</DownloadButton>
+      </div>
+      <div className="settings-stack settings-gap">
+        <p className="settings-note">
+          Static redirects: your plain links as rules for another web server, so they keep working without this Worker. Links with a password, smart routing, a file or a visit limit are left out, and the file's first lines say how many.
+        </p>
+        {domains.length > 1 ? (
+          <Select
+            id="redirects-domain"
+            label="Domain"
+            hint="Each domain is a site of its own, so each gets its own file."
+            value={picked}
+            onChange={(e) => setRedirectDomain(e.target.value)}
+            options={domains.map((d) => ({ value: d, label: d }))}
+          />
+        ) : null}
+        <div className="settings-actions">
+          {REDIRECT_DOWNLOADS.map(([format, label, title]) => (
+            <DownloadButton key={format} size="sm" href={`/_admin/api/export/redirects?format=${format}${one}`} title={title}>
+              {label}
+            </DownloadButton>
+          ))}
+        </div>
       </div>
     </SettingsSection>
   );

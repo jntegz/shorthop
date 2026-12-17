@@ -393,7 +393,7 @@ export function WebhooksSection() {
                   <p className="settings-a-item-title">
                     <span className="settings-a-url" title={h.url}>
                       <span className="settings-a-name">{host}</span>
-                      <span className="settings-a-quiet">{path}</span>
+                      <span className="settings-a-quiet">{h.urlHidden ? "/… (hidden: it carries events you can't see)" : path}</span>
                     </span>
                     {h.active ? null : <Badge tone="warn">Paused</Badge>}
                   </p>

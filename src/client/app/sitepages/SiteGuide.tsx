@@ -143,6 +143,11 @@ function Goals() {
         <Code label="goal from code">{`window.shorthop = window.shorthop || function () { (shorthop.q = shorthop.q || []).push(arguments); };
 
 form.addEventListener("submit", () => shorthop("goal", "newsletter", { list: "weekly" }));`}</Code>
+        <h3 className="sitepage-h3">From your server</h3>
+        <p>
+          Some conversions happen where the browser can’t see them: an email confirmed, a lead your team qualified, a trial that became active. Send them from your server with{" "}
+          <C>POST /api/sites/{"{id}"}/events</C> and the visit’s reference (<C>shorthop.ref()</C>, saved at sign-up) or its visitor id. They count as goals of that visit, with its source and short link, the same as one sent from the page. See Server API in the site’s settings for an example.
+        </p>
         <h3 className="sitepage-h3">Names and properties</h3>
         <ul>
           <li>Use short, stable names like <C>signup</C> or <C>demo_request</C>. Names are cut at 64 characters.</li>

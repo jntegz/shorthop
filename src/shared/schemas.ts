@@ -148,6 +148,8 @@ export const createLinkSchema = z
     file: linkFileSchema.nullish(),
     /** Advanced tracking on from the start (as PUT /links/:domain/:slug/tracking takes it); needs See click logs. */
     tracking: trackingSchema.optional(),
+    /** Where people go while destination checks find the target down. Turns checks on for the link. */
+    backupUrl: z.string().max(4096).nullish(),
   })
   .refine((v) => v.target || v.url || v.file, { message: "target is required", path: ["target"] });
 
@@ -184,6 +186,8 @@ export const updateLinkSchema = z.object({
   replacement: z.object({ domain: z.string().regex(HOSTNAME_RE), slug: z.string().regex(IMPORT_SLUG_RE) }).nullish(),
   /** Where visitors go while the link is off: "home" (the main site), another link, or null for the not-found page. */
   offRedirect: z.union([z.literal("home"), z.object({ domain: z.string().regex(HOSTNAME_RE), slug: z.string().regex(IMPORT_SLUG_RE) })]).nullish(),
+  /** Where people go while destination checks find the target down; null removes it. Setting one turns checks on for the link. */
+  backupUrl: z.string().max(4096).nullable().optional(),
   /** The link's `version` this edit is based on: a link changed since answers 409. Without it, only the fields sent change. */
   version: z.string().min(1).max(64).optional(),
 });
@@ -215,6 +219,8 @@ export const importConfigSchema = z.object({
   offRedirect: z.union([z.literal("home"), z.object({ domain: z.string().regex(HOSTNAME_RE), slug: z.string().regex(IMPORT_SLUG_RE) })]).nullish(),
   monitor: z.boolean().optional(),
   neverCheck: z.boolean().optional(),
+  /** From 2.1.x: the backup destination. A file without it leaves a link's own alone when it overwrites one. */
+  backupUrl: z.string().max(4096).nullish(),
   /** The link had a password. It isn't in the file, so the imported link starts turned off. */
   passwordProtected: z.boolean().optional(),
 });
@@ -281,6 +287,14 @@ export const exportQuerySchema = z.object({
   tag: z.string().max(100).optional(),
   status: z.enum(["all", "active", "disabled", "expired", "broken", "failing", "shared", "bio", "file"]).default("all"),
   links: z.string().max(60_000).optional(),
+});
+
+/** Static redirect files (src/worker/redirect-export.ts): which server's format, optionally one domain. */
+export const REDIRECT_FORMATS = ["nginx", "apache", "caddy", "netlify"] as const;
+export const redirectExportQuerySchema = z.object({
+  format: z.enum(REDIRECT_FORMATS),
+  // A host name only: it is written into the file's comments, where a line break would start a rule.
+  domain: domain.regex(HOSTNAME_RE, "domain: a host name such as go.example.com").optional(),
 });
 
 export const listQuerySchema = z.object({
@@ -354,6 +368,11 @@ const period = {
 };
 const customHasDates = (v: { range: string; from?: string; to?: string }) => v.range !== "custom" || (!!v.from && !!v.to && v.from <= v.to);
 const customDatesError = { message: "A custom period needs from and to dates, from first", path: ["from"] };
+
+/** A link's results per smart-routing route: inclusive UTC days, as the link's statistics give them (LinkStatsDTO.from and .to). */
+export const linkRoutesQuerySchema = z
+  .object({ from: z.string().refine(isDay, "Use a date such as 2026-01-31"), to: z.string().refine(isDay, "Use a date such as 2026-01-31") })
+  .refine((v) => v.from <= v.to, { message: "from comes before to", path: ["from"] });
 
 export const missExportQuerySchema = z.object({
   ...period,

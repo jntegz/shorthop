@@ -148,6 +148,10 @@ export const trackingApi = new Hono<AppEnv>()
       ...(before?.mode === "ip" && next?.mode !== "ip"
         ? [c.env.DB.prepare(DROP_IPS_SQL + " AND domain = ?1 AND slug = ?2").bind(row.domain, row.slug)]
         : []),
+      // A shorter retention applies to the clicks already recorded too, as the privacy page says.
+      ...(next
+        ? [c.env.DB.prepare("UPDATE tracked_clicks SET expires_at = at + ?1 WHERE domain = ?2 AND slug = ?3 AND expires_at > at + ?1").bind(next.retentionDays * 86400, row.domain, row.slug)]
+        : []),
     ]);
     const current = updated?.results[0];
     if (!current) return c.json({ error: "Link not found" }, 404);

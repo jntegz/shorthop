@@ -153,6 +153,14 @@ export interface ProviderAdapter {
    */
   verify(headers: Headers, body: string, secret: string | null, now: number, ctx: VerifyContext): Promise<string | null>;
   parse(body: string, headers: Headers, ctx: AdapterContext): Promise<NormalizedEvent>;
+  /**
+   * The id of this delivery, from a header the signature covers, for
+   * providers whose signature doesn't cover the whole body (PayPal signs only
+   * a CRC32 of it, which can be forced back after an edit). The event id comes
+   * from the body, so a rewritten copy would bring a new one: the delivery id
+   * is claimed for the event it first came with, and refused for any other.
+   */
+  deliveryId?(headers: Headers): string | null;
   /** For "Check connection": signs a sample with the secret and verifies it; null when that works. */
   testSignature?(secret: string, settings: Record<string, string>): Promise<string | null>;
   /** For "Check connection": a cheap read-only call; null when the provider accepts the key. */

@@ -8,12 +8,14 @@ import {
   ruleMatches,
   shadowedRules,
   splitChanged,
+  splitLeader,
   validateRouting,
   type RouteRule,
   type Routing,
 } from "../src/shared/routing";
 import type { LinkDTO, LinkListItem, VersionDTO } from "../src/shared/types";
 import { runLinkChecks } from "../src/worker/link-check";
+import { stickyPoint } from "../src/worker/redirect";
 import { API, bearer, call, captureClicks, enableChecks, json, ORIGIN, resetData } from "./helpers";
 
 const IPHONE = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1";
@@ -89,6 +91,20 @@ describe("matching", () => {
     expect(counts.a / 10_000).toBeLessThan(0.73);
   });
 
+  it("names a split's leader only once the gap is more than chance", () => {
+    const v = (key: string, clicks: number, wins: number) => ({ key, clicks, wins });
+    // Too few clicks to say anything.
+    expect(splitLeader([v("a", 99, 30), v("b", 99, 3)])).toBeNull();
+    // 10% against 5% on 1,000 clicks each is clear; 5.5% against 5% isn't.
+    expect(splitLeader([v("a", 1000, 50), v("b", 1000, 100)])).toBe("b");
+    expect(splitLeader([v("a", 1000, 55), v("b", 1000, 50)])).toBeNull();
+    // Compared with the runner-up, not the worst; more wins than clicks counts as one per click.
+    expect(splitLeader([v("a", 500, 60), v("b", 500, 55), v("c", 500, 5)])).toBeNull();
+    expect(splitLeader([v("a", 200, 400), v("b", 200, 20)])).toBe("a");
+    expect(splitLeader([v("a", 500, 0), v("b", 500, 0)])).toBeNull();
+    expect(splitLeader([v("a", 500, 10)])).toBeNull();
+  });
+
   it("describes conditions in words", () => {
     const name = (c: string) => ({ CZ: "Czechia", SK: "Slovakia" })[c] ?? c;
     expect(describeConditions(rule({}))).toBe("Everyone");
@@ -158,11 +174,26 @@ describe("redirects", () => {
     expect(await visit(MAC)).toMatchObject({ location: "https://example.com/app?utm_content=default", route: "-" });
   });
 
-  it("splits Czech desktops 70/30 and records the variant", async () => {
+  it("splits Czech desktops 70/30 by each person's point for the day, and records the variant", async () => {
+    const ips = Array.from({ length: 40 }, (_, i) => `198.51.100.${i + 1}`);
+    const points = await Promise.all(ips.map((ip) => stickyPoint(new Request(ORIGIN, { headers: { "User-Agent": MAC, "CF-Connecting-IP": ip } }), env, "sh.example", "app")));
+    const toA = ips[points.findIndex((p) => p < 0.7)]!;
+    const toB = ips[points.findIndex((p) => p >= 0.7)]!;
+    expect(await visit(MAC, "CZ", { "CF-Connecting-IP": toA })).toMatchObject({ location: "https://example.com/cz-a?utm_content=A", route: "cz.a" });
+    expect(await visit(MAC, "SK", { "CF-Connecting-IP": toB })).toMatchObject({ location: "https://example.com/cz-b?utm_content=B", route: "cz.b" });
+    // The same person again gets the same variant, however often; Math.random plays no part.
     vi.spyOn(Math, "random").mockReturnValue(0.1);
-    expect(await visit(MAC, "CZ")).toMatchObject({ location: "https://example.com/cz-a?utm_content=A", route: "cz.a" });
-    vi.spyOn(Math, "random").mockReturnValue(0.8);
-    expect(await visit(MAC, "SK")).toMatchObject({ location: "https://example.com/cz-b?utm_content=B", route: "cz.b" });
+    for (let i = 0; i < 3; i++) expect((await visit(MAC, "CZ", { "CF-Connecting-IP": toB })).route).toBe("cz.b");
+  });
+
+  it("puts people at points spread evenly, the same all day, different per link", async () => {
+    const req = (ip: string, ua = MAC) => new Request(ORIGIN, { headers: { "User-Agent": ua, "CF-Connecting-IP": ip } });
+    const points = await Promise.all(Array.from({ length: 2000 }, (_, i) => stickyPoint(req(`10.${i >> 8}.${i & 255}.1`), env, "sh.example", "app")));
+    expect(points.every((p) => p >= 0 && p < 1)).toBe(true);
+    expect(points.filter((p) => p < 0.7).length / points.length).toBeCloseTo(0.7, 1);
+    expect(await stickyPoint(req("10.0.0.1"), env, "sh.example", "app")).toBe(await stickyPoint(req("10.0.0.1"), env, "sh.example", "app"));
+    expect(await stickyPoint(req("10.0.0.1"), env, "sh.example", "app")).not.toBe(await stickyPoint(req("10.0.0.1"), env, "sh.example", "other"));
+    expect(await stickyPoint(req("10.0.0.1"), env, "sh.example", "app")).not.toBe(await stickyPoint(req("10.0.0.1", IPHONE), env, "sh.example", "app"));
   });
 
   it("gives bots and link previews the fallback, but routes a browser's prefetch", async () => {

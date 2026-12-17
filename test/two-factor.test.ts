@@ -2,7 +2,7 @@ import { env } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { MFA_COOKIE, SESSION_COOKIE, SESSION_TTL_SEC } from "../src/shared/login-policy";
 import { nowSec } from "../src/worker/db";
-import { getEpoch, issueSessionCookie, loginConfig } from "../src/worker/session";
+import { getEpoch, issueSessionCookie, loginConfig, ownerEpochs } from "../src/worker/session";
 import { OWNER_EPOCH } from "../src/worker/users";
 import { base32Decode, newTotpSecret, totpCode, totpStep } from "../src/worker/totp";
 import { newRecoveryCodes, pendingTotpSecret } from "../src/worker/two-factor";
@@ -346,5 +346,46 @@ describe("an admin resetting someone's two-factor sign-in", () => {
     await addTotp(PERSON);
     expect((await adminCall("", `/users/${PERSON}`, { method: "DELETE" })).status).toBe(200);
     expect((await env.DB.prepare("SELECT COUNT(*) AS n FROM auth_factors").first<{ n: number }>())!.n).toBe(0);
+  });
+});
+
+describe("changes that end a person's other sessions", () => {
+  it("replacing recovery codes ends them, like every other two-factor change", async () => {
+    const jwt = await jwtFor(OWNER);
+    const session = await fullLogin(jwt);
+    const setup = (await (await run(api("/me/totp/setup", jwt, session, { method: "POST" }))).json()) as { secret: string };
+    const done = await run(api("/me/totp/confirm", jwt, session, { body: { code: await codeFor(setup.secret) } }));
+    const mine = cookies(done)[SESSION_COOKIE]!;
+    // Another session of the owner's, signed in after the authenticator was added.
+    const cfg = loginConfig({ ...env, ...LOGIN_ENV } as Env)!;
+    const other = (await issueSessionCookie(cfg, OWNER, await ownerEpochs(env.DB, OWNER), nowSec())).cookie.split(";")[0]!;
+    expect((await run(api("/me/security", jwt, other))).status).toBe(200);
+
+    const replaced = await run(api("/me/recovery-codes", jwt, mine, { method: "POST" }));
+    expect(replaced.status).toBe(200);
+    expect(((await replaced.json()) as { recoveryCodes: string[] }).recoveryCodes).toHaveLength(10);
+    // This one carries on with its new cookie; the other doesn't.
+    expect((await run(api("/me/security", jwt, cookies(replaced)[SESSION_COOKIE]!))).status).toBe(200);
+    expect((await run(api("/me/security", jwt, other))).status).toBe(401);
+  });
+
+  it("a password changed in Settings is emailed to its person", async () => {
+    await addUser(PERSON, "user", [], { password: PASSWORD });
+    const sent: { to: string; subject: string; text: string }[] = [];
+    const PEOPLE_MAIL = { send: async (m: (typeof sent)[number]) => (sent.push(m), { messageId: "m1" }) } as unknown as SendEmail;
+    const cfg = loginConfig({ ...env, ...LOGIN_ENV } as Env)!;
+    const user = await env.DB.prepare("SELECT session_epoch FROM users WHERE email = ?").bind(PERSON).first<{ session_epoch: string }>();
+    const { cookie } = await issueSessionCookie(cfg, PERSON, { global: await getEpoch(env.DB), user: user!.session_epoch }, nowSec());
+    const jwt = await jwtFor(PERSON);
+    const changed = await call(api("/me/password", jwt, cookie.split(";")[0]!, { body: { current: PASSWORD, next: `${PASSWORD}-new` } }), undefined, {
+      ...LOGIN_ENV,
+      PEOPLE_MAIL,
+      DIGEST_PROVIDER: "cloudflare",
+      DIGEST_FROM: "digest@sh.example",
+    } as Partial<Env>);
+    expect(changed.status).toBe(200);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatchObject({ subject: "Your Shorthop password was changed" });
+    expect(JSON.stringify(sent[0])).toContain("in Settings");
   });
 });

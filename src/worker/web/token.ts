@@ -11,6 +11,8 @@ export { CLICK_PARAM } from "../../shared/target";
 /** A visit can arrive this long after the click (a tab left open, a saved link). */
 export const CLICK_TOKEN_MAX_AGE_SEC = 7 * 86400;
 const SIG_BYTES = 8;
+/** A route key as routing ids make them (src/shared/routing.ts): "-", "rule" or "rule.variant". */
+export const ROUTE_KEY_RE = /^(-|[a-z0-9]{1,8}(\.[a-z0-9]{1,8})?)$/;
 const NONCE_BYTES = 6;
 
 let cached: { secret: string; key: Promise<CryptoKey> } | null = null;
@@ -40,13 +42,17 @@ export interface ClickToken {
   at: number;
   /** The tracked site the link leads to. Tokens from before 2.0.3 have none and are good for any site until they expire. */
   site?: string;
+  /** The smart-routing route the click took (as Analytics Engine records it: "rule", "rule.variant" or "-"); none without rules. */
+  route?: string;
 }
 
 export async function signClickToken(secret: string, t: ClickToken): Promise<string> {
   // The random part makes every click's token its own. People who click the same link in the same
   // second would share one otherwise, and clickTokenUsable would credit only the first few of them.
   const nonce = toBase64Url(crypto.getRandomValues(new Uint8Array(NONCE_BYTES)));
-  const body = new TextEncoder().encode([t.domain, t.slug, t.source, String(t.at), t.site ?? "", nonce].join("\n"));
+  // The route comes last, so a token without one reads the same as before it existed.
+  const fields = [t.domain, t.slug, t.source, String(t.at), t.site ?? "", nonce, ...(t.route ? [t.route] : [])];
+  const body = new TextEncoder().encode(fields.join("\n"));
   const sig = new Uint8Array(await crypto.subtle.sign("HMAC", await signingKey(secret), body)).slice(0, SIG_BYTES);
   return `${toBase64Url(body)}.${toBase64Url(sig)}`;
 }
@@ -75,11 +81,11 @@ export async function verifyClickToken(secret: string, token: string, now: numbe
   let diff = 0;
   for (let i = 0; i < SIG_BYTES; i++) diff |= full[i]! ^ sig[i]!;
   if (diff !== 0) return null;
-  const [domain, slug, source, atText, site] = new TextDecoder().decode(body).split("\n");
+  const [domain, slug, source, atText, site, , route] = new TextDecoder().decode(body).split("\n");
   const at = Number(atText);
   if (!domain || !slug || !Number.isFinite(at)) return null;
   if (at > now + 300 || now - at > CLICK_TOKEN_MAX_AGE_SEC) return null;
-  return { domain, slug, source: source ?? "", at, ...(site ? { site } : {}), id: sigText };
+  return { domain, slug, source: source ?? "", at, ...(site ? { site } : {}), ...(route && ROUTE_KEY_RE.test(route) ? { route } : {}), id: sigText };
 }
 
 /** Different visitors one token can credit in a window. Reloads and a link passed to a friend or two stay within it. */

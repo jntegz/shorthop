@@ -79,6 +79,15 @@ async function sign(secret: string, data: string): Promise<Uint8Array> {
   return new Uint8Array(await crypto.subtle.sign("HMAC", await hmacKey(secret), encoder.encode(data)));
 }
 
+/**
+ * A tag of the owners' password for one owner, safe to keep in D1: an HMAC
+ * under the session secret, so nothing the password could be guessed from is
+ * stored. It changes when the password does (or SESSION_SECRET).
+ */
+export async function ownerPasswordTag(cfg: LoginConfig, email: string): Promise<string> {
+  return toBase64Url(await sign(cfg.secret, `owner-passkeys|${cfg.fingerprint}|${email}`));
+}
+
 /** Constant-time password check against a stored PBKDF2 hash. */
 export async function verifyPasswordHash(password: string, stored: PasswordHash): Promise<boolean> {
   if (!password || password.length > MAX_PASSWORD_LENGTH) return false;

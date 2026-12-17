@@ -350,6 +350,9 @@ button.health-state[aria-pressed="true"]::after {
   color: var(--ui-ink-2);
   font-weight: var(--ui-w-medium);
 }
+.health-used-backup {
+  color: var(--ui-warn);
+}
 .health-finding {
   display: block;
   margin-top: 4px;

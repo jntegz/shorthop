@@ -1,6 +1,8 @@
 import { env } from "cloudflare:test";
 import { beforeEach, describe, expect, it } from "vitest";
+import { BOT_GROUPS, botGroup, botGroupsNote, GROUPED_BOT_NAMES, groupBots } from "../src/shared/bots";
 import {
+  BOT_PATTERNS,
   buildDataPoint,
   classify,
   daySaltFor,
@@ -56,6 +58,71 @@ describe("bot detection", () => {
     expect(detectBot(req(), CUBOT_PHONE, 0)).toBe("");
     expect(detectBot(req(), IPHONE_SAFARI, 13335)).toBe("");
     expect(detectBot(req(), IPHONE_SAFARI, 36183)).toBe("");
+  });
+});
+
+describe("bot groups", () => {
+  it("tells AI agents acting for a person from AI crawlers", () => {
+    const agent = (ua: string) => detectBot(req(), ua, 0);
+    expect(agent("Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko); compatible; ChatGPT-User/1.0; +https://openai.com/bot")).toBe("AI agent");
+    expect(agent("Mozilla/5.0 (compatible; Claude-User/1.0; +Claude-User@anthropic.com)")).toBe("AI agent");
+    expect(agent("Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko; compatible; Perplexity-User/1.0; +https://perplexity.ai/perplexity-user)")).toBe("AI agent");
+    expect(agent("DuckAssistBot/1.2; (+http://duckduckgo.com/duckassistbot.html)")).toBe("AI agent");
+    expect(agent("meta-externalfetcher/1.1 (+https://developers.facebook.com/docs/sharing/webmasters/crawler)")).toBe("AI agent");
+    expect(agent("Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko; compatible; GPTBot/1.2; +https://openai.com/gptbot)")).toBe("AI crawler");
+    expect(agent("Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko; compatible; ClaudeBot/1.0; +claudebot@anthropic.com)")).toBe("AI crawler");
+    expect(agent("Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko; compatible; OAI-SearchBot/1.0; +https://openai.com/searchbot)")).toBe("AI crawler");
+    expect(agent("meta-externalagent/1.1 (+https://developers.facebook.com/docs/sharing/webmasters/crawler)")).toBe("AI crawler");
+    // Meta's link preview stays a preview.
+    expect(agent("facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)")).toBe("Facebook");
+    expect(agent("Mozilla/5.0 (compatible; DuckDuckBot-Https/1.1; https://duckduckgo.com/duckduckbot)")).toBe("DuckDuckGo");
+  });
+
+  it("counts a signed browsing agent (Web Bot Auth) as an AI agent, though it looks like a browser", () => {
+    expect(detectBot(req({ "Signature-Agent": '"https://chatgpt.com"' }), MAC_CHROME, 0)).toBe("AI agent");
+  });
+
+  it("believes a signed bot that names itself: a monitor or a crawler isn't an AI agent", () => {
+    const signed = req({ "Signature-Agent": '"https://monitor.example"' });
+    expect(detectBot(signed, "Mozilla/5.0 (compatible; UptimeRobot/2.0; http://www.uptimerobot.com/)", 0)).toBe("Monitor");
+    expect(detectBot(signed, "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)", 0)).toBe("Google");
+    expect(botGroup(detectBot(signed, "Mozilla/5.0 (compatible; UptimeRobot/2.0)", 0))).not.toBe("ai-agent");
+  });
+
+  it("gives every bot name analytics can record a group of its own", () => {
+    const names = [...BOT_PATTERNS.map(([n]) => n), "Prefetch", "Datacenter", "HEAD request", "No user agent"];
+    for (const n of names) expect(GROUPED_BOT_NAMES, n).toContain(n);
+    expect(botGroup("LinkedIn")).toBe("preview");
+    expect(botGroup("AI agent")).toBe("ai-agent");
+    expect(botGroup("Google")).toBe("search");
+    expect(botGroup("Email scanner")).toBe("scanner");
+    expect(botGroup("(other)")).toBe("other");
+    expect(botGroup("__proto__")).toBe("other");
+    expect(BOT_GROUPS).toContain("other");
+  });
+
+  it("groups bot rows, sends what the top rows miss to other, and writes the KPI note", () => {
+    const rows = [
+      { value: "LinkedIn", bots: 50 },
+      { value: "Slack", bots: 30 },
+      { value: "AI agent", bots: 12 },
+      { value: "AI crawler", bots: 8 },
+      { value: "Google", bots: 5 },
+      { value: "Germany", bots: 0 },
+    ];
+    const groups = groupBots(rows, 110);
+    // Largest first; a tie keeps the groups' own order. Other is the 5 hits no named row accounts for.
+    expect(groups.map((g) => [g.group, g.bots])).toEqual([
+      ["preview", 80],
+      ["ai-agent", 12],
+      ["ai-crawler", 8],
+      ["search", 5],
+      ["other", 5],
+    ]);
+    expect(groups.reduce((s, g) => s + g.bots, 0)).toBe(110);
+    expect(groups[0]!.names).toEqual([{ name: "LinkedIn", bots: 50 }, { name: "Slack", bots: 30 }]);
+    expect(botGroupsNote(groups, String)).toBe("80 previews · 20 AI · 10 other");
+    expect(botGroupsNote(groupBots([], 0), String)).toBe("");
   });
 });
 

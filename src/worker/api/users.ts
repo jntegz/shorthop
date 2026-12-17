@@ -123,9 +123,15 @@ const CHANGED = "Someone else changed this person. Reload and try again.";
  * Takes away someone's API keys, and flags the webhooks those keys set up, in
  * the same batch as `first` (ending a person's access) when there is one. Run
  * the flagging before the delete: it reads the keys the delete removes.
+ * `onlyUser`: only while they are still a user (a manager's action, which
+ * mustn't land on someone made an admin meanwhile).
  */
-function revokeKeysStmts(db: D1Database, email: string, now: number, onlyIfGone: boolean): D1PreparedStatement[] {
-  const gone = onlyIfGone ? " AND NOT EXISTS (SELECT 1 FROM users WHERE email = ?1)" : "";
+export function revokeKeysStmts(db: D1Database, email: string, now: number, onlyIfGone: boolean, onlyUser = false): D1PreparedStatement[] {
+  const gone = onlyIfGone
+    ? " AND NOT EXISTS (SELECT 1 FROM users WHERE email = ?1)"
+    : onlyUser
+      ? " AND EXISTS (SELECT 1 FROM users WHERE email = ?1 AND role = 'user')"
+      : "";
   return [
     db.prepare(`UPDATE webhooks SET key_revoked_at = ?2 WHERE key_revoked_at IS NULL AND key_id IN (SELECT id FROM api_keys WHERE owner = ?1)${gone}`).bind(email, now),
     db.prepare(`DELETE FROM api_keys WHERE owner = ?1${gone}`).bind(email),
@@ -263,7 +269,7 @@ export const usersApi = new Hono<AppEnv>()
     const { email } = c.req.valid("param");
     const target = await managedTarget(c, email, "revoke the keys of");
     if ("error" in target) return c.json({ error: target.error }, target.status);
-    const [, keys] = await c.env.DB.batch(revokeKeysStmts(c.env.DB, email, nowSec(), false));
+    const [, keys] = await c.env.DB.batch(revokeKeysStmts(c.env.DB, email, nowSec(), false, c.get("actor").role !== "admin"));
     const revoked = keys?.meta.changes ?? 0;
     console.log(JSON.stringify({ message: "api keys revoked", email, revoked, by: c.get("actor").email }));
     return c.json({ revoked });

@@ -7,15 +7,18 @@ import { AlertTriangle } from "lucide-react";
 import { useMemo, useState, type ReactNode } from "react";
 import { Link } from "react-router";
 import { utcDate } from "../../../shared/dates";
-import { describeConditions, type Routing } from "../../../shared/routing";
+import { describeConditions, splitLeader, type Routing } from "../../../shared/routing";
+import type { LinkRouteResultsDTO } from "../../../shared/sites";
 import { IMPORT_SOURCE_LABEL, type BreakdownRow, type LinkDTO, type LinkStatsDTO, type Period } from "../../../shared/types";
 import { routeCountryName } from "../../lib/countries";
 import { countryName, day, hostOf, num, pct, sourceLabel, when, whenFull } from "../../lib/format";
 import { buildBuckets, type Bucket, type Metric } from "../data";
-import { breakdownItems, Delta, ErrorState, LiveDataLine, labelOf, NoneValue, moneyShort, rangeLabel, ribbonParts, Rows, RowsSkeleton, Skeleton, SourceRibbon, sourceParts, TabbedPanel, TrendBlock, withSwatches, type RowItem } from "../parts";
+import { botItems, botsNote, breakdownItems, Delta, ErrorState, LiveDataLine, labelOf, NoneValue, moneyShort, rangeLabel, ribbonParts, Rows, RowsSkeleton, Skeleton, SourceRibbon, sourceParts, TabbedPanel, TrendBlock, withSwatches, type RowItem } from "../parts";
 import { Badge, Button, Notice, Section, StatStrip, Table, TD, TextButton, TH, type StatItem } from "../ui";
-import { linkFilter, type LinkMoney, type useLinkRecent } from "./data";
+import { linkFilter, useLinkRouteResults, type LinkMoney, type useLinkRecent } from "./data";
 import { sitePath } from "../../lib/sites";
+import { useCan } from "../../lib/me";
+import { cn } from "../../lib/utils";
 
 // ---- KPI strip ----
 
@@ -71,7 +74,7 @@ function kpisOf(s: LinkStatsDTO, link: LinkDTO, money: LinkMoney, period: Period
     },
     { id: "uniques", label: "Unique visitors", value: count(s.totals.uniques), delta: cmp && <Delta current={cmp.current.uniques} previous={cmp.previous.uniques} />, note: "Counted once a day" },
     ...(rev ? [rev] : []),
-    { id: "bots", label: "Bots and previews", value: count(s.totals.bots), delta: cmp && <Delta current={cmp.current.bots} previous={cmp.previous.bots} good={false} />, note: "Not counted as clicks", quiet: true },
+    { id: "bots", label: "Bots and previews", value: count(s.totals.bots), delta: cmp && <Delta current={cmp.current.bots} previous={cmp.previous.bots} good={false} />, note: botsNote(s.dims.bot, s.totals.bots), quiet: true },
   ];
 }
 
@@ -112,7 +115,7 @@ const FOOT: Partial<Record<DimId, string>> = {
   source: "Worked out from the link’s source tag, the app it was opened in, or the page it came from.",
   referrer: "Most apps and email clients send no referrer.",
   org: "Who runs the visitor’s network: usually an internet provider, sometimes a company.",
-  bot: "Still redirected, never counted as clicks.",
+  bot: "Still redirected, never counted as clicks. Hover a kind to see what it covers.",
 };
 
 function DimPanel({ s, title, tabs, limit = 8, lead, swatch }: { s: LinkStatsDTO; title: string; tabs: { id: DimId; label: string }[]; limit?: number; lead?: ReactNode; swatch?: Map<string, string> }) {
@@ -124,7 +127,7 @@ function DimPanel({ s, title, tabs, limit = 8, lead, swatch }: { s: LinkStatsDTO
       render={(tab) => {
         const dim = tab as DimId;
         const metric = dim === "bot" ? "bots" : "clicks";
-        const rows = breakdownItems(s.dims[dim] ?? [], KIND[dim] ?? "plain", metric).map((r) => (dim === "bot" ? { ...r, quiet: true } : r));
+        const rows = dim === "bot" ? botItems(s.dims.bot ?? [], s.totals.bots) : breakdownItems(s.dims[dim] ?? [], KIND[dim] ?? "plain", metric);
         const items = dim === "source" && swatch ? withSwatches(rows, swatch) : rows;
         return (
           <>
@@ -233,7 +236,25 @@ export function MoneyPanel({ money, period, domain, slug }: { money: LinkMoney; 
 /** Below this many clicks in a split, shares can stray far from the weights by chance alone. */
 const SMALL_SAMPLE = 100;
 
-export function RoutingPanel({ routing, rows, period, from, onPeriod }: { routing: Routing; rows: BreakdownRow[]; period: Period; from: string; onPeriod: (p: Period) => void }) {
+export function RoutingPanel({
+  routing,
+  rows,
+  period,
+  from,
+  to,
+  domain,
+  slug,
+  onPeriod,
+}: {
+  routing: Routing;
+  rows: BreakdownRow[];
+  period: Period;
+  from: string;
+  to: string;
+  domain: string;
+  slug: string;
+  onPeriod: (p: Period) => void;
+}) {
   const clicks = new Map(rows.map((r) => [r.value, r.clicks]));
   const total = rows.reduce((s, r) => s + r.clicks, 0);
   const ruleClicks = (rid: string) => rows.filter((r) => r.value === rid || r.value.startsWith(`${rid}.`)).reduce((s, r) => s + r.clicks, 0);
@@ -244,8 +265,12 @@ export function RoutingPanel({ routing, rows, period, from, onPeriod }: { routin
   const mixed = Number(routing.changedAt) > 0 && changedDay > from;
   const share = (n: number) => (total ? pct(n, total) : "–");
   const [open, setOpen] = useState(false);
+  const can = useCan();
   const splits = routing.rules.filter((r) => r.variants.length > 1).length;
   const setup = `${num(routing.rules.length)} ${routing.rules.length === 1 ? "rule" : "rules"}${splits ? `, ${num(splits)} ${splits === 1 ? "split" : "splits"}` : ""}`;
+  // What the visits went on to do, when the destinations are tracked websites.
+  const results = useLinkRouteResults(domain, slug, from, to, total > 0 && can("stats.view"));
+  const outcomes = results.data?.routes.some((r) => r.visits || r.payments) ? results.data : null;
 
   // Nothing routed in the period: one line, the rules behind "Show rules".
   if (!total)
@@ -284,20 +309,64 @@ export function RoutingPanel({ routing, rows, period, from, onPeriod }: { routin
           The destinations or shares changed on {whenFull(Number(routing.changedAt))}, so this period mixes two setups.
         </Notice>
       ) : null}
-      <RuleList routing={routing} ruleClicks={ruleClicks} clicks={clicks} fallback={fallback} share={share} />
+      <RuleList routing={routing} ruleClicks={ruleClicks} clicks={clicks} fallback={fallback} share={share} outcomes={outcomes} />
+      {outcomes ? (
+        <p className="ui-panel-foot">
+          Visits, conversions (visits with a goal) and sales of your tracked websites, for visits that started in this period. A person keeps the same variant all day, without a cookie.
+          {outcomes.otherCurrencies ? ` Revenue in currencies other than ${outcomes.currency} is left out.` : ""}
+        </p>
+      ) : null}
       {earlier ? <p className="ui-panel-foot">{num(earlier)} {earlier === 1 ? "click" : "clicks"} went through rules or destinations that have since been removed.</p> : null}
     </Section>
   );
 }
 
-/** The rules with their clicks and, for splits, observed against set shares. */
-function RuleList({ routing, ruleClicks, clicks, fallback, share }: { routing: Routing; ruleClicks: (rid: string) => number; clicks: Map<string, number>; fallback: number; share: (n: number) => string }) {
+/** One route's visits, conversions and sales, against its clicks. */
+function Outcome({ o, clicks, results, className }: { o: LinkRouteResultsDTO["routes"][number] | undefined; clicks: number; results: LinkRouteResultsDTO; className: string }) {
+  if (!o || (!o.visits && !o.payments)) return <p className={cn(className, "is-none")}>No visits to your websites</p>;
+  const parts = [`${num(o.visits)} ${o.visits === 1 ? "visit" : "visits"}`, `${num(o.converted)} converted${clicks ? ` (${pct(o.converted, clicks)} of clicks)` : ""}`];
+  if (results.money && results.currency) {
+    parts.push(`${num(o.payments)} ${o.payments === 1 ? "sale" : "sales"}`, moneyShort(o.revenue, results.currency, true));
+    if (clicks && o.revenue) parts.push(`${moneyShort(Math.round(o.revenue / clicks), results.currency, false)} per click`);
+  }
+  return <p className={className}>{parts.join(" · ")}</p>;
+}
+
+/** The rules with their clicks and, for splits, observed against set shares; with what their visits did, when known. */
+function RuleList({
+  routing,
+  ruleClicks,
+  clicks,
+  fallback,
+  share,
+  outcomes = null,
+}: {
+  routing: Routing;
+  ruleClicks: (rid: string) => number;
+  clicks: Map<string, number>;
+  fallback: number;
+  share: (n: number) => string;
+  outcomes?: LinkRouteResultsDTO | null;
+}) {
+  const byKey = new Map((outcomes?.routes ?? []).map((r) => [r.key, r]));
   return (
     <ol className="ui-ld-rules">
       {routing.rules.map((r, i) => {
         const n = ruleClicks(r.id);
         const split = r.variants.length > 1;
         const cond = describeConditions(r, routeCountryName);
+        // Ahead on new customers when there are sales, otherwise on visits with a goal.
+        const keyOf = (vid: string) => `${r.id}.${vid}`;
+        const bySales = Boolean(outcomes?.money && r.variants.some((v) => (byKey.get(keyOf(v.id))?.customers ?? 0) > 0));
+        const leader =
+          split && outcomes
+            ? splitLeader(
+                r.variants.map((v) => {
+                  const o = byKey.get(keyOf(v.id));
+                  return { key: v.id, clicks: clicks.get(keyOf(v.id)) ?? 0, wins: (bySales ? o?.customers : o?.converted) ?? 0 };
+                }),
+              )
+            : null;
         return (
           <li key={r.id} className="ui-ld-rule">
             <div className="ui-ld-rule-head">
@@ -322,6 +391,12 @@ function RuleList({ routing, ruleClicks, clicks, fallback, share }: { routing: R
                     <div key={v.id} className="ui-ld-variant">
                       <span className="ui-ld-variant-name" title={v.url}>
                         <strong>{v.label || "Variant"}</strong> {hostOf(v.url)}
+                        {leader === v.id ? (
+                          <span title={`More ${bySales ? "new customers" : "conversions"} per click than the other variants, by more than chance would explain (95% confidence).`}>
+                            {" "}
+                            <Badge tone="good">Leading</Badge>
+                          </span>
+                        ) : null}
                       </span>
                       <span className="ui-ld-split" aria-hidden>
                         <span className="ui-ld-split-bar" style={{ width: `${Math.min(100, observed)}%` }} />
@@ -330,6 +405,7 @@ function RuleList({ routing, ruleClicks, clicks, fallback, share }: { routing: R
                       <span className="ui-ld-variant-num">
                         <strong>{n ? `${Math.round(observed)}%` : "–"}</strong> of {v.weight}% set · {num(c)}
                       </span>
+                      {outcomes ? <Outcome o={byKey.get(keyOf(v.id))} clicks={c} results={outcomes} className="ui-ld-out ui-ld-variant-out" /> : null}
                     </div>
                   );
                 })}
@@ -340,9 +416,12 @@ function RuleList({ routing, ruleClicks, clicks, fallback, share }: { routing: R
                 ) : null}
               </div>
             ) : (
-              <p className="ui-ld-rule-to" title={r.variants[0]?.url}>
-                To {r.variants[0]?.url}
-              </p>
+              <>
+                <p className="ui-ld-rule-to" title={r.variants[0]?.url}>
+                  To {r.variants[0]?.url}
+                </p>
+                {outcomes ? <Outcome o={byKey.get(r.id)} clicks={n} results={outcomes} className="ui-ld-out ui-ld-rule-out" /> : null}
+              </>
             )}
           </li>
         );
@@ -360,6 +439,7 @@ function RuleList({ routing, ruleClicks, clicks, fallback, share }: { routing: R
             <span className="ui-sr"> clicks</span>
           </span>
         </div>
+        {outcomes ? <Outcome o={byKey.get("-")} clicks={fallback} results={outcomes} className="ui-ld-out ui-ld-rule-out" /> : null}
       </li>
     </ol>
   );

@@ -63,6 +63,11 @@ export async function purgeDomain(env: Env, domain: string, now = new Date()): P
     env.DB.prepare("DELETE FROM link_versions WHERE domain = ?").bind(domain),
     // As on a single or bulk delete, their shared statistics pages end for good: a new link on the same slug would show up there.
     env.DB.prepare("UPDATE stat_shares SET revoked_at = ?2 WHERE domain = ?1 AND revoked_at IS NULL").bind(domain, Math.floor(now.getTime() / 1000)),
+    // Campaign reports that picked its links let them go: the domain added again later starts afresh.
+    env.DB.prepare(
+      `UPDATE stat_shares SET links = (SELECT json_group_array(value) FROM json_each(stat_shares.links) WHERE substr(value, 1, length(?1)) != ?1)
+       WHERE scope = 'set' AND json_valid(links) AND EXISTS (SELECT 1 FROM json_each(stat_shares.links) WHERE substr(value, 1, length(?1)) = ?1)`,
+    ).bind(`${domain}/`),
     await forgetDomainClears(env.DB, domain),
     setSettingStmt(env.DB, PURGED, JSON.stringify(purged)),
   ]);

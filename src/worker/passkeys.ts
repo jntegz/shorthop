@@ -11,6 +11,7 @@ import type {
   RegistrationResponseJSON,
 } from "@simplewebauthn/server";
 import { fromBase64Url, toBase64Url } from "../shared/password";
+import { getSetting, setSettingStmt } from "./db";
 import type { FactorRow } from "./two-factor";
 import { randomToken } from "./users";
 
@@ -66,6 +67,34 @@ async function takeChallenge(db: D1Database, email: string, purpose: string, now
     .bind(email, purpose, now)
     .first<{ value: string }>();
   return row?.value ?? null;
+}
+
+/** Passkeys sign in without the password, so a new password removes them (with their challenges, and codes left with nothing to recover). */
+export function forgetPasskeysStmts(db: D1Database, email: string): D1PreparedStatement[] {
+  return [
+    db.prepare("DELETE FROM auth_factors WHERE email = ?1 AND kind = 'passkey'").bind(email),
+    db.prepare("DELETE FROM auth_challenges WHERE email = ?1 AND purpose LIKE 'passkey-%'").bind(email),
+    db.prepare("DELETE FROM recovery_codes WHERE email = ?1 AND NOT EXISTS (SELECT 1 FROM auth_factors WHERE email = ?1)").bind(email),
+  ];
+}
+
+/** Settings key: the owners' password tag (ownerPasswordTag) an owner's passkeys were added under. */
+export const ownerPasskeysKey = (email: string) => `owner_passkeys:${email}`;
+
+/**
+ * The owners' password is a Worker secret, so nothing here sees it change,
+ * and their passkeys sign in without it. Each owner's passkeys are kept with
+ * a tag of the password they were added under: once it is another, they are
+ * forgotten, as a reset does for people, so a new password also shuts out a
+ * passkey someone added while they had it. Run before an owner's passkey is
+ * offered, checked or added, and at their password sign-in. An owner without
+ * a tag yet (passkeys from before this) gets the current one.
+ */
+export async function settleOwnerPasskeys(db: D1Database, email: string, tag: string): Promise<void> {
+  const saved = await getSetting(db, ownerPasskeysKey(email));
+  if (saved === tag) return;
+  if (saved !== null) console.log(JSON.stringify({ message: "owner passkeys forgotten: the owners' password changed", email }));
+  await db.batch([...(saved !== null ? forgetPasskeysStmts(db, email) : []), setSettingStmt(db, ownerPasskeysKey(email), tag)]);
 }
 
 export async function passkeyCount(db: D1Database, email: string): Promise<number> {

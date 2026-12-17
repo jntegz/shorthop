@@ -115,17 +115,18 @@ export async function sessionFromLinkClick(db: D1Database, siteId: string, ref: 
     os: string;
     browser: string;
     clicked_at: number;
+    route?: string;
   }>();
   if (!click) return null;
   const visitor = `lc_${ref}`;
   await db
     .prepare(
-      `INSERT INTO web_sessions (id, site_id, visitor_id, started_at, last_seen_at, pageviews, source, channel, link_domain, link_slug,
+      `INSERT INTO web_sessions (id, site_id, visitor_id, started_at, last_seen_at, pageviews, source, channel, link_domain, link_slug, link_route,
          country, region, city, device, os, browser, checkout_at, via)
-       VALUES (?1, ?2, ?3, ?4, ?4, 0, ?5, 'Short link', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?4, 'checkout')
+       VALUES (?1, ?2, ?3, ?4, ?4, 0, ?5, 'Short link', ?6, ?7, ?14, ?8, ?9, ?10, ?11, ?12, ?13, ?4, 'checkout')
        ON CONFLICT (id) DO NOTHING`,
     )
-    .bind(ref, siteId, visitor, click.clicked_at, shortLinkSource(click.source, click.domain, click.slug), click.domain, click.slug, click.country, click.region, click.city, click.device, click.os, click.browser)
+    .bind(ref, siteId, visitor, click.clicked_at, shortLinkSource(click.source, click.domain, click.slug), click.domain, click.slug, click.country, click.region, click.city, click.device, click.os, click.browser, click.route ?? "")
     .run();
   // Another site's payment may have claimed this click first; only ours counts.
   return sessionById(db, siteId, ref);

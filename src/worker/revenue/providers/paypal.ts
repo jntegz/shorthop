@@ -136,6 +136,10 @@ export const paypal: ProviderAdapter = {
     }
   },
 
+  deliveryId(headers) {
+    return headers.get("PAYPAL-TRANSMISSION-ID")?.trim().slice(0, 120) || null;
+  },
+
   async parse(body, _headers, ctx) {
     const evt = parseJson(body);
     const type = str(evt.event_type) ?? "";

@@ -9,7 +9,7 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { BACKUP_VERSION, LINK_PASSWORDS_VERSION, MAX_STATEMENT, newEpochSql, newRestoreContext, restoreOrder, restoreRow, rowSql, TABLE_KEYS, type BackupRow } from "../src/shared/backup-restore";
+import { BACKUP_VERSION, isBackupTable, LINK_PASSWORDS_VERSION, MAX_STATEMENT, newEpochSql, newRestoreContext, restoreOrder, restoreRow, rowSql, TABLE_KEYS, type BackupRow } from "../src/shared/backup-restore";
 import { args, fail } from "./lib";
 
 const { flags, opts } = args();
@@ -31,6 +31,9 @@ if ((manifest.version ?? 1) < LINK_PASSWORDS_VERSION && !flags.has("accept-lost-
       "Use a newer backup, or run this again with --accept-lost-passwords and set those links' passwords before you deploy.",
   );
 }
+
+const foreign = Object.keys(manifest.tables).filter((t) => !isBackupTable(t));
+if (foreign.length) fail(`The manifest lists tables no backup has (${foreign.join(", ")}): this backup was changed after it was made. Use one straight from the bucket.`);
 
 function rowsOf(table: string): BackupRow[] {
   const zipped = join(dir, "tables", `${table}.json`);

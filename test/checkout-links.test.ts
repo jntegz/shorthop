@@ -4,7 +4,7 @@
 import { env } from "cloudflare:test";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { checkoutProvider, withCheckoutRef } from "../src/shared/checkout";
-import { PROVIDER_INFO, type ConnectionDTO, type LinkRevenueDTO, type SiteDTO, type SiteOverviewDTO, type SitePaymentDTO } from "../src/shared/sites";
+import { PROVIDER_INFO, type ConnectionDTO, type LinkRevenueDTO, type LinkRouteResultsDTO, type SiteDTO, type SiteOverviewDTO, type SitePaymentDTO } from "../src/shared/sites";
 import { bytesToBase64, bytesToHex, sign } from "../src/worker/revenue/crypto";
 import { visitRef } from "../src/worker/revenue/read";
 import { resetSiteCaches } from "../src/worker/web/sites";
@@ -135,6 +135,31 @@ describe("short links straight to a checkout", () => {
     expect(o.totals).toMatchObject({ visitors: 0, sessions: 0, revenue: 4000, payments: 1 });
     const live = await (await call(`${API}/sites/${site.id}/live`, { headers })).json<{ online: number; sessions: unknown[] }>();
     expect(live).toMatchObject({ online: 0, sessions: [] });
+  });
+
+  it("credits a sale through a split to the variant the buyer got", async () => {
+    const site = await createSite();
+    const conn = await connect(site, { provider: "stripe", webhookSecret: "whsec_test" });
+    const v = (id: string, url: string) => ({ id, url, weight: 50, l: id });
+    await putLink("ab", { u: "https://buy.stripe.com/test_abc", ro: [{ id: "r1", devices: [], countries: [], countryMode: "in", variants: [v("a", "https://buy.stripe.com/test_a"), v("b", "https://buy.stripe.com/test_b")] }] });
+    const to = await click("ab");
+    const key = `r1.${to.pathname.slice(1) === "test_a" ? "a" : "b"}`;
+    const reference = to.searchParams.get("client_reference_id")!;
+    await recorded(reference.slice(3));
+    expect(await env.DB.prepare("SELECT route FROM link_clicks WHERE ref = ?").bind(reference.slice(3)).first("route")).toBe(key);
+
+    const paid = JSON.stringify({
+      id: "evt_ab",
+      type: "checkout.session.completed",
+      livemode: true,
+      created: now(),
+      data: { object: { id: "cs_ab", mode: "payment", payment_status: "paid", payment_intent: "pi_ab", amount_total: 2500, currency: "usd", client_reference_id: reference } },
+    });
+    const t = now();
+    expect((await hook(conn, paid, { "Stripe-Signature": `t=${t},v1=${bytesToHex(await sign("whsec_test", `${t}.${paid}`))}` })).status).toBe(200);
+    const today = new Date().toISOString().slice(0, 10);
+    const results = await (await call(`${API}/sites/by-link/sh.example/ab/routes?from=${today}&to=${today}`, { headers })).json<LinkRouteResultsDTO>();
+    expect(results.routes).toEqual([{ key, visits: 1, converted: 0, payments: 1, customers: 1, revenue: 2500 }]);
   });
 
   it("Lemon Squeezy, Dodo and Gumroad read the reference back too", async () => {

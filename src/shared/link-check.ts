@@ -74,6 +74,14 @@ export const OK_INTERVAL = DEFAULT_EVERY_HOURS * HOUR;
 export const BLOCKED_INTERVAL = 24 * HOUR;
 /** After the 1st and 2nd failure: confirm soon, but not within one short outage. */
 const RETRY_AFTER = [HOUR, 4 * HOUR];
+/**
+ * A destination a backup stands in for: checked at least hourly while it
+ * works, and a failure confirmed on the next two half-hourly runs (just under
+ * their spacing, so the next run finds it due). Failing over then takes about
+ * an hour from the first failed check, not a day.
+ */
+export const BACKUP_OK_INTERVAL = HOUR;
+export const BACKUP_RETRY_AFTER: readonly number[] = [25 * 60, 25 * 60];
 /** Redirects followed before giving up. */
 export const MAX_HOPS = 5;
 /** Time budget for one destination, all redirects included. */
@@ -121,7 +129,7 @@ export function spreadByHost<T extends { target: string }>(items: readonly T[], 
 }
 
 /** The next stored state after a check. `okInterval` is how long a working destination waits (see okIntervalFor). */
-export function nextRecord(prev: CheckRecord | null, outcome: CheckOutcome, now: number, okInterval = OK_INTERVAL): CheckRecord & { nextAt: number } {
+export function nextRecord(prev: CheckRecord | null, outcome: CheckOutcome, now: number, okInterval = OK_INTERVAL, retryAfter: readonly number[] = RETRY_AFTER): CheckRecord & { nextAt: number } {
   let status: CheckStatus;
   let fails = 0;
   let nextAt: number;
@@ -134,7 +142,7 @@ export function nextRecord(prev: CheckRecord | null, outcome: CheckOutcome, now:
   } else {
     fails = (prev?.fails ?? 0) + 1;
     status = fails >= DOWN_AFTER_FAILS ? "down" : "warning";
-    nextAt = now + (RETRY_AFTER[fails - 1] ?? okInterval);
+    nextAt = now + (retryAfter[fails - 1] ?? okInterval);
   }
   return {
     status,

@@ -100,6 +100,7 @@ function UsedBy({ links }: { links: TargetCheckDTO["links"] }) {
           <Link to={linkPath(l)} title={l.title ?? undefined} className="health-used-link">
             {label(l)}
           </Link>
+          {l.backup === "used" ? <span className="health-used-backup" title="Visitors go to this link's backup destination until this one works again."> (using backup)</span> : null}
         </span>
       ))}
       {links.length > shown.length ? (
@@ -293,6 +294,8 @@ function FixDialog({ item, onClose }: { item: TargetCheckDTO; onClose: () => voi
   const direct = item.links.filter((l) => l.part === "target");
   const inside = item.links.filter((l) => l.part !== "target");
   const manyDirect = direct.length > 1;
+  // Every link with a backup, whichever part of it leads here: stopping its checks removes the backup.
+  const withBackup = item.links.filter((l, i, all) => l.hasBackup && all.findIndex((o) => o.domain === l.domain && o.slug === l.slug) === i);
   const invalidate = () => {
     void qc.invalidateQueries({ queryKey: keys.checks });
     void qc.invalidateQueries({ queryKey: keys.allLinks });
@@ -305,7 +308,9 @@ function FixDialog({ item, onClose }: { item: TargetCheckDTO; onClose: () => voi
       let done = 0;
       try {
         for (const l of links) {
-          await call(api.links[":domain"][":slug"].$patch({ param: { domain: l.domain, slug: l.slug }, json }));
+          // A backup only works with checks, so stopping them removes it.
+          const body = "neverCheck" in json && l.hasBackup ? { ...json, backupUrl: null } : json;
+          await call(api.links[":domain"][":slug"].$patch({ param: { domain: l.domain, slug: l.slug }, json: body }));
           done++;
         }
       } catch (err) {
@@ -428,7 +433,10 @@ function FixDialog({ item, onClose }: { item: TargetCheckDTO; onClose: () => voi
         <li>
           <div className="health-fix-text">
             <p className="health-fix-title">It works for people</p>
-            <p className="health-fix-desc">Some pages need a login or block automated visitors. Stop checking {many ? "these links" : "this link"} so they don't alert again.</p>
+            <p className="health-fix-desc">
+              Some pages need a login or block automated visitors. Stop checking {many ? "these links" : "this link"} so they don't alert again.
+              {withBackup.length ? ` This also removes the backup destination of ${withBackup.map((l) => label(l)).join(", ")}, which only works with checks.` : ""}
+            </p>
           </div>
           <div className="health-fix-act">
             <Button size="sm" icon={BellOff} onClick={() => patchAll.mutate({ neverCheck: true })} loading={busy("neverCheck")} disabled={patchAll.isPending}>

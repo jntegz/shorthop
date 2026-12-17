@@ -19,6 +19,7 @@
 
 import { APP_NAME } from "../shared/brand";
 import { escapeHtml } from "../shared/html";
+import { scrubText } from "../shared/scrub";
 import { fromBase64Url, toBase64Url } from "../shared/password";
 import {
   NOTIFY_EVERY_MIN_SEC,
@@ -646,7 +647,8 @@ async function notifyTrackedClick(env: Env, link: KvLink, row: TrackedRow, ctx?:
       via: row.bot_name || null,
       device: { type: row.device, os: row.os, os_version: row.os_version, browser: row.browser, browser_version: row.browser_version, model: row.device_model },
       languages: row.languages,
-      referrer: row.referrer,
+      // The admin shows the whole address; a receiver gets it without what looks like an email or a token (a ?token= in a page address).
+      referrer: row.referrer ? scrubText(row.referrer) : row.referrer,
       source: row.source,
     },
     ctx ? { ctx } : {},

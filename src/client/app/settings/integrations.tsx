@@ -37,6 +37,7 @@ const ENDPOINTS: { group: string; rows: [method: string, path: string, what: str
       ["GET", "/deleted", "Recently deleted links"],
       ["POST", "/import", "Import up to 20 rows per request (100 on Workers Paid)"],
       ["GET", "/export/links.csv", "Links as CSV (q, tag, status, domain, or links=domain/slug,…)"],
+      ["GET", "/export/redirects?format=", "Plain links as nginx, apache, caddy or netlify (_redirects) rules (domain= for one domain)"],
     ],
   },
   {
@@ -271,7 +272,7 @@ function AiAssistants({ base }: { base: string }) {
       <p className="settings-a-prose">
         {mode === "tools"
           ? "A tool for each task (create a link, link statistics…). The simplest choice, and it works on every Cloudflare plan."
-          : "Two tools: search reads the API's description, execute runs the assistant's JavaScript against the whole API in a sandbox without internet, with the same key. Better for tasks over many links, and it uses fewer tokens. Needs the Workers Paid plan and the LOADER binding (worker_loaders in wrangler.jsonc)."}
+          : "Two tools: search reads the API's description, execute runs the assistant's JavaScript against the whole API in a sandbox that can't open connections of its own, with the same key. Its API calls still change data and can fetch public pages; webhooks can't be created or changed from it. Better for tasks over many links, and it uses fewer tokens. Needs the Workers Paid plan and the LOADER binding (worker_loaders in wrangler.jsonc)."}
       </p>
       {mode === "code" && !codeMode ? (
         <Notice tone="warn">Not turned on for this deployment: uncomment worker_loaders in wrangler.jsonc (Workers Paid), then deploy. Until then the assistant is told Code Mode isn't available.</Notice>

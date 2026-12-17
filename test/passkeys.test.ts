@@ -1,13 +1,14 @@
 import { env } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { MFA_COOKIE, SESSION_COOKIE } from "../src/shared/login-policy";
+import { hashPassword } from "../src/shared/password";
 import { nowSec } from "../src/worker/db";
 import { loginOptions, registrationOptions, relyingParty, verifyLogin, verifyRegistration } from "../src/worker/passkeys";
 import { passkeyKey } from "../src/worker/login";
 import { getEpoch, ipHash, issueSessionCookie, loginConfig } from "../src/worker/session";
 import { OWNER_EPOCH } from "../src/worker/users";
 import { api, cookies, form, jwtFor, LOGIN_ENV, loginJson, OWNER, page, PASSWORD, PERSON, run, useAccess } from "./access";
-import { ORIGIN } from "./helpers";
+import { call, ORIGIN } from "./helpers";
 import { addUser } from "./people";
 import { softPasskey, type SoftPasskey } from "./webauthn";
 
@@ -222,5 +223,44 @@ describe("the passkey module", () => {
     const get = (await loginOptions(env.DB, OWNER, RP, nowSec()))!;
     // An expired challenge doesn't work.
     expect(await verifyLogin(env.DB, OWNER, (await key.signIn(get, ORIGIN)) as never, RP, nowSec() + 3600)).toEqual({ ok: false, reason: "expired" });
+  });
+});
+
+describe("an owner's passkeys and the owners' password", () => {
+  it("are forgotten once ADMIN_PASSWORD_HASH changes, and kept while it doesn't", async () => {
+    const key = await addPasskey(OWNER);
+    const jwt = await jwtFor(OWNER);
+    // The first try with them ties them to the password they work under now.
+    expect((await passkeyLogin(jwt, key)).res.status).toBe(200);
+    expect((await passkeyLogin(jwt, key)).res.status).toBe(200);
+    const count = async () => (await env.DB.prepare("SELECT COUNT(*) AS n FROM auth_factors WHERE email = ? AND kind = 'passkey'").bind(OWNER).first<{ n: number }>())!.n;
+    expect(await count()).toBe(1);
+
+    // A new owners' password (the documented response to a stolen session): the passkey added meanwhile stops working.
+    const rotated = { ...LOGIN_ENV, ADMIN_PASSWORD_HASH: await hashPassword("another-long-owner-password-2026", 10_000) };
+    const start = await call(loginJson("/_admin/login/passkey/options", jwt, {}), undefined, rotated);
+    expect(start.status).toBe(404);
+    expect(await count()).toBe(0);
+  });
+
+  it("are forgotten at the owner's first password sign-in after the change", async () => {
+    await addPasskey(OWNER);
+    const jwt = await jwtFor(OWNER);
+    // Tied to the current password by a passkey offer.
+    expect((await run(loginJson("/_admin/login/passkey/options", jwt, {}))).status).toBe(200);
+    const next = "another-long-owner-password-2026";
+    const rotated = { ...LOGIN_ENV, ADMIN_PASSWORD_HASH: await hashPassword(next, 10_000) };
+    const res = await call(form("/_admin/login", jwt, { password: next }), undefined, rotated);
+    expect([302, 303]).toContain(res.status);
+    expect(await env.DB.prepare("SELECT 1 FROM auth_factors WHERE email = ? AND kind = 'passkey'").bind(OWNER).first()).toBeNull();
+  });
+
+  it("keeps no password in the tag it stores", async () => {
+    await addPasskey(OWNER);
+    expect((await run(loginJson("/_admin/login/passkey/options", await jwtFor(OWNER), {}))).status).toBe(200);
+    const tag = (await env.DB.prepare("SELECT value FROM settings WHERE key = ?").bind(`owner_passkeys:${OWNER}`).first<{ value: string }>())!.value;
+    expect(tag).toMatch(/^[A-Za-z0-9_-]{40,}$/);
+    expect(tag).not.toContain(PASSWORD);
+    expect(String(LOGIN_ENV.ADMIN_PASSWORD_HASH)).not.toContain(tag);
   });
 });

@@ -190,6 +190,66 @@ describe("Workers Free: at most 45 subrequests per invocation", () => {
     expect(c.count(), c.calls.join("\n")).toBeLessThanOrEqual(FREE_MAX);
   });
 
+  it("runs destination checks that switch several links to their backups", async () => {
+    await addHook(["link.health_changed"]);
+    for (let i = 0; i < 5; i++) {
+      const res = await call(`${API}/links`, json({ slug: `bk${i}`, target: `https://shop${i}.example/`, backupUrl: `https://mirror${i}.example/` }));
+      expect(res.status).toBe(201);
+    }
+    await enableChecks();
+    fetchRoute = (url) => new Response(null, { status: /shop\d\./.test(url) ? 503 : 200 });
+    for (let i = 0; i < DOWN_AFTER_FAILS - 1; i++) {
+      await runLinkChecks({ ...env, ...MAIL_ENV } as Env);
+      await env.DB.prepare("UPDATE target_checks SET next_at = 0").run();
+    }
+    const onBackup = async () => (await env.DB.prepare("SELECT COUNT(*) AS n FROM links WHERE backup_on = 1").first<{ n: number }>())?.n;
+    expect(await onBackup()).toBe(0);
+
+    // The third failure: all five are down at once, and the run switches as many as it can afford.
+    const c = counting(MAIL_ENV as Partial<Env>);
+    await cron(c.env, "*/30 * * * *", todayAt(10, 30));
+    expect(await onBackup()).toBe(FREE.backupPublishes);
+    expect(c.calls.filter((x) => x === "KV put")).toHaveLength(FREE.backupPublishes);
+    expect(c.count(), c.calls.join("\n")).toBeLessThanOrEqual(FREE_MAX);
+
+    // The next run switches the rest, within the limit again.
+    const d = counting(MAIL_ENV as Partial<Env>);
+    await cron(d.env, "*/30 * * * *", todayAt(11, 0));
+    expect(await onBackup()).toBe(Math.min(5, 2 * FREE.backupPublishes));
+    expect(d.count(), d.calls.join("\n")).toBeLessThanOrEqual(FREE_MAX);
+  });
+
+  it("rechecks problems and checks one link now with links to switch to their backups", async () => {
+    await addHook(["link.health_changed"]);
+    // Twenty failing destinations, three of them behind links with a backup.
+    for (let i = 0; i < 20; i++) {
+      const body = { slug: `rc${i}`, target: `https://broken${i}.example/`, monitor: true, ...(i < 3 ? { backupUrl: `https://mirror${i}.example/` } : {}) };
+      expect((await call(`${API}/links`, json(body))).status).toBe(201);
+    }
+    await enableChecks();
+    fetchRoute = (url) => new Response(null, { status: /broken\d+\./.test(url) ? 503 : 200 });
+    for (let i = 0; i < DOWN_AFTER_FAILS - 1; i++) {
+      await runLinkChecks({ ...env, ...MAIL_ENV } as Env);
+      await env.DB.prepare("UPDATE target_checks SET next_at = 0").run();
+    }
+    const onBackup = async () => (await env.DB.prepare("SELECT COUNT(*) AS n FROM links WHERE backup_on = 1").first<{ n: number }>())?.n;
+    expect(await onBackup()).toBe(0);
+
+    // "Check problems now": the checks leave room for the switches, the email and the webhooks after them.
+    const c = counting(MAIL_ENV as Partial<Env>);
+    expect((await call(`${API}/checks/recheck`, { method: "POST", headers: bearer }, c.env)).status).toBe(200);
+    // The checks themselves stop short of the plan's budget by the reserve.
+    expect(c.calls.filter((x) => x.startsWith("fetch https://broken")).length).toBeLessThanOrEqual(FREE.checkBudget - FREE.backupReserve);
+    expect(c.calls.filter((x) => x === "KV put").length).toBeLessThanOrEqual(FREE.backupPublishes);
+    expect(c.count(), c.calls.join("\n")).toBeLessThanOrEqual(FREE_MAX);
+
+    // "Check now" on a link with a backup.
+    const d = counting(MAIL_ENV as Partial<Env>);
+    expect((await call(`${API}/checks/links/sh.example/rc0`, { method: "POST", headers: bearer }, d.env)).status).toBe(200);
+    expect(await env.DB.prepare("SELECT backup_on FROM links WHERE slug = 'rc0'").first("backup_on")).toBe(1);
+    expect(d.count(), d.calls.join("\n")).toBeLessThanOrEqual(FREE_MAX);
+  });
+
   it("runs the 02:00 cleanup with uploads to prune, milestones and the health alert", async () => {
     await addHook(["link.milestone", "link.created"]);
     await addLinks(5, "m");

@@ -7,10 +7,17 @@ import { getMissPolicy, hasLinkIgnoringCase } from "./misses";
 
 export type HitEvent = "click" | "bot" | "miss";
 
-/** Ordered: the first matching pattern names the bot. */
-const BOT_PATTERNS: ReadonlyArray<readonly [string, RegExp]> = [
+/**
+ * Ordered: the first matching pattern names the bot. Each name has a group in
+ * src/shared/bots.ts (link previews, AI agents, search engines…).
+ */
+export const BOT_PATTERNS: ReadonlyArray<readonly [string, RegExp]> = [
+  // An assistant fetching the link because a person asked it to. Both AI patterns come first, so a generic match below can't take them.
+  ["AI agent", /ChatGPT-User|Claude-User|Perplexity-User|MistralAI-User|DuckAssistBot|meta-externalfetcher/i],
+  // Collecting pages for training or for an AI search index.
+  ["AI crawler", /GPTBot|OAI-SearchBot|ClaudeBot|Claude-SearchBot|anthropic-ai|PerplexityBot|CCBot|Amazonbot|cohere-ai|Diffbot|YouBot|Bytespider|Google-Extended|meta-externalagent/i],
   ["LinkedIn", /LinkedInBot/i],
-  ["Facebook", /facebookexternalhit|facebookcatalog|Facebot|meta-externalagent|meta-externalfetcher/i],
+  ["Facebook", /facebookexternalhit|facebookcatalog|Facebot/i],
   // Telegram and Discord mention "TwitterBot" in their UAs, so they go first.
   ["Telegram", /TelegramBot/i],
   ["Discord", /Discordbot/i],
@@ -25,8 +32,7 @@ const BOT_PATTERNS: ReadonlyArray<readonly [string, RegExp]> = [
   ["Bing", /bingbot|BingPreview|msnbot|adidxbot/i],
   ["Yandex", /YandexBot|YandexMobileBot|YandexImages/i],
   ["Baidu", /Baiduspider/i],
-  ["DuckDuckGo", /DuckDuckBot|DuckAssistBot/i],
-  ["AI crawler", /GPTBot|ChatGPT-User|OAI-SearchBot|ClaudeBot|Claude-User|Claude-SearchBot|anthropic-ai|PerplexityBot|Perplexity-User|CCBot|Amazonbot|cohere-ai|Diffbot|YouBot|Bytespider|Google-Extended/i],
+  ["DuckDuckGo", /DuckDuckBot/i],
   ["SEO crawler", /AhrefsBot|SemrushBot|MJ12bot|DotBot|PetalBot|DataForSeoBot|serpstatbot|BLEXBot|Screaming Frog|SeznamBot/i],
   ["Email scanner", /Proofpoint|Mimecast|Barracuda|Symantec|Forcepoint|Trend ?Micro|IronPort|FireEye|SafeLinks|Microsoft Office|MSOffice|ms-office|Outlook-iOS|Microsoft Outlook/i],
   ["Monitor", /UptimeRobot|Pingdom|StatusCake|Site24x7|Better ?Uptime|Checkly|shorthop-check|ShorthopLinkCheck/i],
@@ -88,6 +94,9 @@ export function detectBot(request: Request, ua: string, asn: number): string {
   const purpose = request.headers.get("Sec-Purpose") ?? request.headers.get("Purpose") ?? "";
   if (/prefetch|prerender/i.test(purpose)) return PREFETCH;
   for (const [name, re] of BOT_PATTERNS) if (re.test(ua)) return name;
+  // Web Bot Auth: browsing agents such as ChatGPT agent sign their requests and name themselves in this header, under a
+  // browser's user agent. Other bots sign too (scanners, monitors), so a user agent that names itself is believed first.
+  if (request.headers.has("Signature-Agent")) return "AI agent";
   if (DATACENTER_ASNS.has(asn)) return "Datacenter";
   return "";
 }
@@ -421,6 +430,7 @@ export async function logHit(request: Request, env: Env, url: URL, input: HitInp
     // A missed address can be anything a visitor typed or was sent: no emails or tokens in the report.
     env.CLICKS.writeDataPoint(buildDataPoint(request, c, input.kind === "miss" ? { ...input, slug: scrubText(input.slug) } : input, hash));
   } catch (err) {
-    console.error(JSON.stringify({ message: "analytics write failed", domain: input.domain, slug: input.slug, error: String(err) }));
+    // A missed address is anything a visitor sent: scrubbed here as in the report.
+    console.error(JSON.stringify({ message: "analytics write failed", domain: input.domain, slug: input.kind === "miss" ? scrubText(input.slug) : input.slug, error: String(err) }));
   }
 }

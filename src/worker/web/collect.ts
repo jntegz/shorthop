@@ -20,10 +20,10 @@ import { hashRoute, scrubText } from "../../shared/scrub";
 import { hostBelongs, pathMatches, type SiteDTO } from "../../shared/sites";
 import { daySaltFor, detectBot, detectBrowser, detectDevice, detectOs, primaryLanguage, sendsPrivacySignal, truncateUtf8, visitorHash } from "../analytics";
 import { readTextCapped } from "../body";
-import { claimRefs } from "../revenue/match";
+import { claimRefs, liveSession } from "../revenue/match";
 import { limiterKey } from "../session";
 import { chargeCollectBudget, collectBudgetAllows } from "./budget";
-import { visitorRefused, withdrawVisitor } from "./erasure";
+import { visitorRefused, visitorStanding, withdrawVisitor } from "./erasure";
 import { attributionOf, inAppBrowser } from "./source";
 import { identifyVisitor, SESSION_GAP_SEC, touchSession, type TouchKind } from "./sessions";
 import { cachedSite } from "./sites";
@@ -223,9 +223,11 @@ export async function handleCollect(request: Request, env: Env, ctx: ExecutionCo
   const gpcOff = site.respectGpc && privacySignal;
   const persistent = wantsId && !gpcOff;
   const sentId = persistent && typeof p.v === "string" && OWN_ID_RE.test(p.v) ? p.v : null;
-  const refusedId = sentId !== null && (await visitorRefused(env, site.id, sentId, now));
+  const standing = sentId !== null ? await visitorStanding(env, site.id, sentId, now) : "ok";
+  // Not used while the ledger can't be read, but the browser keeps it: only a refusal makes it drop the id.
+  const refusedId = standing !== "ok";
   // a: 1 lets a built-in consent banner know there's a question to ask (never when GPC/DNT already answered it).
-  const mode = { m: persistent && !refusedId ? "p" : "c", ...(site.idMode === "consent" && !gpcOff ? { a: 1 } : {}) };
+  const mode = { m: persistent && standing !== "refused" ? "p" : "c", ...(site.idMode === "consent" && !gpcOff ? { a: 1 } : {}) };
   const hashOf = async (day: string) => visitorHash(ip, `${ua}|${site.id}`, day, `${env.VISITOR_SALT ?? ""}|${await daySaltFor(env.DB, day)}`);
   let visitorId: string;
   const ownId = refusedId ? null : sentId;
@@ -401,6 +403,93 @@ function outboundName(raw: string): string {
   } catch {
     return "";
   }
+}
+
+/** What a server-reported goal needs of the visit it belongs to: what the tracker's own events carry. */
+interface ServerGoalVisit {
+  id: string;
+  visitor_id: string;
+  hostname: string;
+  exit_path: string;
+  referrer_host: string;
+  source: string;
+  channel: string;
+  utm_source: string;
+  utm_medium: string;
+  utm_campaign: string;
+  country: string;
+  region: string;
+  city: string;
+  device: string;
+  os: string;
+  browser: string;
+  link_slug: string;
+}
+
+const SERVER_GOAL_COLS = "id, visitor_id, hostname, exit_path, referrer_host, source, channel, utm_source, utm_medium, utm_campaign, country, region, city, device, os, browser, link_slug";
+
+/** The visit a server names: by its reference (sh_ref), or a visitor id's latest visit. Never an erased one. */
+export async function serverGoalVisit(db: D1Database, siteId: string, ref: string | null, visitorId: string | null, now: number): Promise<ServerGoalVisit | null> {
+  if (ref) return db.prepare(`SELECT ${SERVER_GOAL_COLS} FROM web_sessions s WHERE id = ?1 AND site_id = ?2 AND ${liveSession("s")}`).bind(ref, siteId).first<ServerGoalVisit>();
+  if (!visitorId) return null;
+  return db
+    .prepare(`SELECT ${SERVER_GOAL_COLS} FROM web_sessions s WHERE site_id = ?1 AND visitor_id = ?2 AND started_at <= ?3 AND ${liveSession("s")} ORDER BY started_at DESC LIMIT 1`)
+    .bind(siteId, visitorId, now + 60)
+    .first<ServerGoalVisit>();
+}
+
+/**
+ * A goal your server reports for a visit (POST /api/sites/:id/events): one more
+ * goal on the visit in D1, and the same Analytics Engine event the tracker
+ * writes for a goal, dated now, with the visit's source, place and device.
+ * Ignored for a visitor who was erased, while the site's tracking is paused, and
+ * past the day's write budget on Workers Free, as the tracker's would be.
+ */
+export async function recordServerGoal(
+  env: Env,
+  site: SiteDTO,
+  visit: ServerGoalVisit,
+  input: { name: string; props?: Record<string, string | number | boolean> },
+  now: number,
+): Promise<{ ok: true; visit: string; ignored?: "erased" | "paused" | "budget" }> {
+  const done = { ok: true as const, visit: visit.id };
+  if (!site.tracking) return { ...done, ignored: "paused" };
+  if (await visitorRefused(env, site.id, visit.visitor_id, now)) return { ...done, ignored: "erased" };
+  if (!(await collectBudgetAllows(env, now))) return { ...done, ignored: "budget" };
+  const name = scrubText(input.name.trim()).slice(0, 64);
+  const r = await env.DB.prepare("UPDATE web_sessions SET goals = goals + 1 WHERE id = ?1 AND site_id = ?2").bind(visit.id, site.id).run();
+  await chargeCollectBudget(env, now, r.meta.rows_written);
+  try {
+    env.WEB?.writeDataPoint({
+      indexes: [site.id],
+      blobs: [
+        "goal",
+        visit.exit_path,
+        visit.hostname,
+        visit.referrer_host,
+        visit.source,
+        visit.channel,
+        visit.utm_source,
+        visit.utm_medium,
+        visit.utm_campaign,
+        visit.country,
+        visit.region,
+        visit.city,
+        visit.device,
+        visit.os,
+        visit.browser,
+        visit.id,
+        visit.visitor_id,
+        name,
+        visit.link_slug,
+        goalProps(input.props),
+      ],
+      doubles: [1, 0, 0, 0, 0],
+    });
+  } catch (err) {
+    console.error(JSON.stringify({ message: "web analytics write failed", site: site.id, error: String(err) }));
+  }
+  return done;
 }
 
 /** Goal properties as "k=v; k=v", capped (the goal props blob). */

@@ -16,6 +16,7 @@ import {
   type EventListRow,
   type Granularity,
   type LinkRevenueDTO,
+  type LinkRouteResultsDTO,
   type SessionDTO,
   type SiteBreakdownRow,
   type SiteDim,
@@ -636,6 +637,65 @@ export async function linkRevenue(d1: D1Database, domain: string, slug: string, 
     sessions: bySite.reduce((s, r) => s + r.sessions, 0),
     bySite: bySite.map(({ customers: _c, ...r }) => r),
   };
+}
+
+/**
+ * The outcomes of a link's visits by the smart-routing route that brought them
+ * (web_sessions.link_route), for visits started from `since` until `until`:
+ * visits, visits with a goal, and the payments credited to them, whenever
+ * those came. Revenue only in the main currency (see LinkRouteResultsDTO).
+ */
+export async function linkRouteResults(d1: D1Database, domain: string, slug: string, since: number, until: number, money: boolean): Promise<LinkRouteResultsDTO> {
+  const [visits, paid] = await d1.batch<Record<string, string | number | null>>([
+    d1
+      .prepare(
+        `SELECT s.link_route AS key, st.currency, COUNT(*) AS visits, SUM(s.goals > 0) AS converted
+         FROM web_sessions s JOIN sites st ON st.id = s.site_id
+         WHERE s.link_domain = ?1 AND s.link_slug = ?2 AND s.link_route != '' AND s.started_at >= ?3 AND s.started_at < ?4 AND s.via != 'erased'
+         GROUP BY s.link_route, st.currency`,
+      )
+      .bind(domain, slug, since, until),
+    d1
+      .prepare(
+        `SELECT s.link_route AS key, st.currency, SUM(${AMOUNT}) AS revenue, SUM(p.kind = 'charge') AS payments, COUNT(DISTINCT CASE WHEN ${NEW_CHARGE} THEN ${CUSTOMER} END) AS customers
+         FROM payments p JOIN web_sessions s ON s.id = p.credited_session_id JOIN sites st ON st.id = p.site_id
+         WHERE s.link_domain = ?1 AND s.link_slug = ?2 AND s.link_route != '' AND s.started_at >= ?3 AND s.started_at < ?4 AND p.test_mode = 0
+         GROUP BY s.link_route, st.currency`,
+      )
+      .bind(domain, slug, since, until),
+  ]);
+  const num = (v: string | number | null | undefined) => Number(v ?? 0);
+  // The main currency: most revenue, then most visits.
+  const weight = new Map<string, [number, number]>();
+  for (const r of paid!.results) {
+    const w = weight.get(String(r.currency)) ?? [0, 0];
+    weight.set(String(r.currency), [w[0] + num(r.revenue), w[1]]);
+  }
+  for (const r of visits!.results) {
+    const w = weight.get(String(r.currency)) ?? [0, 0];
+    weight.set(String(r.currency), [w[0], w[1] + num(r.visits)]);
+  }
+  // Without revenue.view nothing about money: not even which currency earned most.
+  const currency = money ? ([...weight.entries()].sort((a, b) => b[1][0] - a[1][0] || b[1][1] - a[1][1])[0]?.[0] ?? null) : null;
+  const routes = new Map<string, LinkRouteResultsDTO["routes"][number]>();
+  const route = (key: string) => routes.get(key) ?? routes.set(key, { key, visits: 0, converted: 0, payments: 0, customers: 0, revenue: 0 }).get(key)!;
+  for (const r of visits!.results) {
+    const x = route(String(r.key));
+    x.visits += num(r.visits);
+    x.converted += num(r.converted);
+  }
+  let otherCurrencies = false;
+  for (const r of money ? paid!.results : []) {
+    if (r.currency !== currency) {
+      otherCurrencies ||= num(r.revenue) !== 0;
+      continue;
+    }
+    const x = route(String(r.key));
+    x.payments += num(r.payments);
+    x.customers += num(r.customers);
+    x.revenue += num(r.revenue);
+  }
+  return { routes: [...routes.values()], currency, otherCurrencies: money && otherCurrencies, money };
 }
 
 /** Per site: visitors of the last 24 hours, online now, revenue of the last 30 days. */

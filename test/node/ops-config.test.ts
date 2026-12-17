@@ -215,14 +215,15 @@ function workspace() {
   const stubs = join(root, "stubs");
   mkdirSync(stubs);
   const modules = slash(join(REPO, "node_modules"));
+  // The stubs are written executable: bash on macOS and Linux skips a file without the bit and runs the real tool.
   writeFileSync(
     join(stubs, "npm.cjs"),
     `if (!process.argv.includes("--ignore-scripts")) { console.error("npm ran with install scripts"); process.exit(3); }
      require("fs").symlinkSync(${JSON.stringify(modules)}, "node_modules", "junction");`,
   );
-  writeFileSync(join(stubs, "npm"), `#!/usr/bin/env bash\nexec node "${slash(stubs)}/npm.cjs" "$@"\n`);
-  writeFileSync(join(stubs, "npx"), `#!/usr/bin/env bash\n[ "$1" = "--no-install" ] && [ "$2" = "tsx" ] || exit 4\nshift 2\nexec node "${slash(TSX)}" "$@"\n`);
-  writeFileSync(join(stubs, "curl"), `#!/usr/bin/env bash\nfor a; do url="$a"; done\necho "$url" >> "${slash(root)}/curl.log"\n[ -f "${slash(root)}/archive.tgz" ] || exit 22\ncat "${slash(root)}/archive.tgz"\n`);
+  writeFileSync(join(stubs, "npm"), `#!/usr/bin/env bash\nexec node "${slash(stubs)}/npm.cjs" "$@"\n`, { mode: 0o755 });
+  writeFileSync(join(stubs, "npx"), `#!/usr/bin/env bash\n[ "$1" = "--no-install" ] && [ "$2" = "tsx" ] || exit 4\nshift 2\nexec node "${slash(TSX)}" "$@"\n`, { mode: 0o755 });
+  writeFileSync(join(stubs, "curl"), `#!/usr/bin/env bash\nfor a; do url="$a"; done\necho "$url" >> "${slash(root)}/curl.log"\n[ -f "${slash(root)}/archive.tgz" ] || exit 22\ncat "${slash(root)}/archive.tgz"\n`, { mode: 0o755 });
   const temp = join(root, "runner");
   const work = join(root, "work");
   for (const d of [temp, work, join(temp, "new")]) mkdirSync(d, { recursive: true });

@@ -11,7 +11,7 @@
 // Every column of every table must be classified here; test/backup.test.ts
 // fails on a new column that isn't, so a new secret can't slip into backups.
 
-import { BACKUP_VERSION, TABLE_KEYS } from "../shared/backup-restore";
+import { BACKUP_VERSION, SECRET_COLUMNS, TABLE_KEYS } from "../shared/backup-restore";
 import { getSetting, nowSec, setSettingStmt } from "./db";
 
 export interface TableSpec {
@@ -36,22 +36,22 @@ export interface TableSpec {
  * logs, raw webhook ids) aren't backed up.
  */
 export const BACKUP_TABLES = {
-  links: { order: TABLE_KEYS.links, secret: ["password_hash"] },
+  links: { order: TABLE_KEYS.links, secret: SECRET_COLUMNS.links },
   // Secrets kept as settings rows: the session epoch, daily visitor salts, the SESSION_SECRET and
   // VISITOR_SALT a Deploy to Cloudflare install generates (src/worker/secrets.ts), and logged-out sessions.
   settings: {
     order: TABLE_KEYS.settings,
     where:
-      "key NOT IN ('session_epoch', 'generated_session_secret', 'generated_visitor_salt') AND substr(key, 1, 13) != 'visitor_salt:' AND substr(key, 1, 16) != 'revoked_session:' AND substr(key, 1, 12) != 'owner_epoch:'",
+      "key NOT IN ('session_epoch', 'generated_session_secret', 'generated_visitor_salt') AND substr(key, 1, 13) != 'visitor_salt:' AND substr(key, 1, 16) != 'revoked_session:' AND substr(key, 1, 12) != 'owner_epoch:' AND substr(key, 1, 15) != 'owner_passkeys:'",
   },
-  users: { order: TABLE_KEYS.users, secret: ["password_hash", "session_epoch", "invite_hash", "reset_hash"] },
-  api_keys: { order: TABLE_KEYS.api_keys, secret: ["hash"] },
-  webhooks: { order: TABLE_KEYS.webhooks, secret: ["secret"] },
-  stat_shares: { order: TABLE_KEYS.stat_shares, secret: ["secret_hash", "secret_enc", "password_hash"] },
+  users: { order: TABLE_KEYS.users, secret: SECRET_COLUMNS.users },
+  api_keys: { order: TABLE_KEYS.api_keys, secret: SECRET_COLUMNS.api_keys },
+  webhooks: { order: TABLE_KEYS.webhooks, secret: SECRET_COLUMNS.webhooks },
+  stat_shares: { order: TABLE_KEYS.stat_shares, secret: SECRET_COLUMNS.stat_shares },
   utm_presets: { order: TABLE_KEYS.utm_presets },
   sites: { order: TABLE_KEYS.sites },
   funnels: { order: TABLE_KEYS.funnels },
-  payment_connections: { order: TABLE_KEYS.payment_connections, secret: ["webhook_secret", "api_key"] },
+  payment_connections: { order: TABLE_KEYS.payment_connections, secret: SECRET_COLUMNS.payment_connections },
   payments: { order: TABLE_KEYS.payments, personal: ["email", "customer_id", "visitor_id"] },
   subscriptions: { order: TABLE_KEYS.subscriptions, personal: ["customer_id"] },
   privacy_requests: { order: TABLE_KEYS.privacy_requests },
@@ -66,7 +66,7 @@ export const BACKUP_TABLES = {
   files: { order: TABLE_KEYS.files },
   link_clicks: { order: TABLE_KEYS.link_clicks },
   // Advanced tracking's click log: people's details as a whole; IP addresses never leave, not even encrypted.
-  tracked_clicks: { order: TABLE_KEYS.tracked_clicks, personalTable: true, secret: ["ip_enc", "ip_key"] },
+  tracked_clicks: { order: TABLE_KEYS.tracked_clicks, personalTable: true, secret: SECRET_COLUMNS.tracked_clicks },
   tracked_click_details: { order: TABLE_KEYS.tracked_click_details, personalTable: true },
   site_spikes: { order: TABLE_KEYS.site_spikes },
   web_daily_events: { order: TABLE_KEYS.web_daily_events },

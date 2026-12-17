@@ -47,7 +47,7 @@ import {
   type TurnstileWidget,
 } from "./pages";
 import { PASSKEY_LOGIN_JS } from "./passkey-script";
-import { loginOptions, passkeyCount, relyingParty, verifyLogin } from "./passkeys";
+import { forgetPasskeysStmts, loginOptions, passkeyCount, relyingParty, settleOwnerPasskeys, verifyLogin } from "./passkeys";
 import { qrSvg } from "./qr-svg";
 import {
   chargeAttempt,
@@ -64,6 +64,7 @@ import {
   loginConfig,
   loginEventStmt,
   ownerEpochs,
+  ownerPasswordTag,
   parseMfaCookie,
   parseSessionCookie,
   recordGlobalFailure,
@@ -283,8 +284,8 @@ function adminResetNote(user: UserRow) {
   };
 }
 
-function passwordChangedEmail(email: string) {
-  const text = `The Shorthop password for ${email} was changed just now with a reset link, and its other sessions ended. If that wasn't you, tell an admin right away.`;
+export function passwordChangedEmail(email: string, how: "reset" | "settings" = "reset") {
+  const text = `The Shorthop password for ${email} was changed just now ${how === "reset" ? "with a reset link" : "in Settings"}, and its other sessions ended${how === "settings" ? " and its passkeys were removed" : ""}. If that wasn't you, tell an admin right away.`;
   return { subject: "Your Shorthop password was changed", text, html: `<p>${escapeHtml(text)}</p>` };
 }
 
@@ -431,15 +432,6 @@ async function setupPage(c: Context<AppEnv>, p: Pending, now: number, refusal?: 
   return twoFactorSetupPage({ next: p.next, email: p.email, qr: qrSvg(uri, "QR code for your authenticator app"), secret, error: refusal?.error, status: refusal?.status ?? 200 });
 }
 
-/** Passkeys sign in without the password, so a new password from a reset removes them (with their challenges, and codes left with nothing to recover). */
-function forgetPasskeysStmts(db: D1Database, email: string): D1PreparedStatement[] {
-  return [
-    db.prepare("DELETE FROM auth_factors WHERE email = ?1 AND kind = 'passkey'").bind(email),
-    db.prepare("DELETE FROM auth_challenges WHERE email = ?1 AND purpose LIKE 'passkey-%'").bind(email),
-    db.prepare("DELETE FROM recovery_codes WHERE email = ?1 AND NOT EXISTS (SELECT 1 FROM auth_factors WHERE email = ?1)").bind(email),
-  ];
-}
-
 export const loginApp = new Hono<AppEnv>();
 
 // Cross-site form posts are rejected before anything is counted.
@@ -527,6 +519,8 @@ loginApp.post("/_admin/login", async (c) => {
     // A hash made for the other Workers plan is redone at the plan's cost, now that the password is known.
     const rehash = user && stored && stored.iterations !== personIterations(env) ? await hashPassword(password, personIterations(env)) : null;
     const epochs = user ? { global: await getEpoch(env.DB), user: user.session_epoch } : await ownerEpochs(env.DB, access.email);
+    // An owner's first sign-in with a new owners' password forgets the passkeys added under the old one.
+    if (!user) await settleOwnerPasskeys(env.DB, access.email, await ownerPasswordTag(cfg, access.email));
     const done = [
       clearFailuresStmt(env.DB, key),
       ...(user ? [clearFailuresStmt(env.DB, personKey(user.email))] : []),
@@ -677,7 +671,11 @@ async function passkeyPerson(c: Context<AppEnv>): Promise<PasskeyPerson | Respon
   if (!access.ok) return c.json({ error: access.reason }, access.status);
   const cfg = loginConfig(env);
   if (!cfg) return c.json({ error: PASSWORD_UNCONFIGURED }, 500);
-  if (access.owner) return { email: access.email, cfg, user: null };
+  if (access.owner) {
+    // Added under an earlier owners' password: forgotten before they're offered or checked.
+    await settleOwnerPasskeys(env.DB, access.email, await ownerPasswordTag(cfg, access.email));
+    return { email: access.email, cfg, user: null };
+  }
   const user = await getUser(env.DB, access.email);
   if (!user) return c.json({ error: NOT_ALLOWED.reason }, 403);
   if (isPaused(user, nowSec())) return c.json({ error: pausedReason(user) }, 403);

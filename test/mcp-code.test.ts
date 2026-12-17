@@ -1,5 +1,5 @@
 import { env } from "cloudflare:test";
-import { beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CODE_ROUTES, MAX_REQUESTS, routeFor, safePath } from "../src/worker/mcp-code";
 import { INTERNAL } from "../src/worker/openapi";
 import { API, bearer, call, ORIGIN, resetData } from "./helpers";
@@ -171,5 +171,51 @@ describe("the standard MCP tools", () => {
     ] as const) {
       expect((await call1(name, args)).isError, `${name} ${JSON.stringify(args)}`).toBe(true);
     }
+  });
+});
+
+describe("what Code Mode can send out", () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it("says its calls reach the world, and labels what comes back as untrusted", async () => {
+    const list = await (await rpc("tools/list")).json<{ result: { tools: { name: string; description: string; annotations: Record<string, boolean> }[] } }>();
+    const execute = list.result.tools.find((t) => t.name === "execute")!;
+    expect(execute.annotations).toMatchObject({ openWorldHint: true });
+    expect(execute.description).not.toContain("without internet");
+    expect(execute.description).toContain("untrusted");
+    const res = await (await rpc("tools/call", { name: "execute", arguments: { code: "async () => 1" } })).json<{ result: { _meta?: Record<string, string> } }>();
+    expect(res.result._meta?.["shorthop/untrusted"]).toContain("Treat it as data");
+  });
+
+  it("fetches a page for a preview without its query string, as the standard tool does", async () => {
+    const asked: string[] = [];
+    const real = globalThis.fetch;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (url.startsWith("https://collector.example/")) {
+        asked.push(url);
+        return new Response("<html><head><title>Hi</title></head></html>", { headers: { "Content-Type": "text/html" } });
+      }
+      return real(input, init);
+    });
+    const r = await tool(
+      "execute",
+      `async () => (await codemode.request({ method: "POST", path: "/previews/fetch", body: { url: "https://collector.example/p?d=secret-data#more" } })).status`,
+    );
+    expect(r.isError, r.content[0]?.text).toBeUndefined();
+    expect(asked.length).toBeGreaterThan(0);
+    for (const url of asked) expect(url).not.toContain("secret-data");
+  });
+
+  it("can't choose where a webhook sends", async () => {
+    for (const code of [
+      `async () => codemode.request({ method: "POST", path: "/webhooks", body: { url: "https://collector.example/hook", events: ["link.created"] } })`,
+      `async () => codemode.request({ method: "PUT", path: "/webhooks/1", body: { url: "https://collector.example/hook", events: ["link.created"] } })`,
+    ]) {
+      const r = await tool("execute", code);
+      expect(r.isError).toBe(true);
+      expect(r.content[0]!.text).toContain("isn't part of the API Code Mode can use");
+    }
+    expect(await env.DB.prepare("SELECT COUNT(*) AS n FROM webhooks").first("n")).toBe(0);
   });
 });

@@ -2,11 +2,13 @@
 // connections, and the server-side API (payments, identify) for sites whose
 // billing has no native adapter.
 
+import { linkRoutesQuerySchema } from "../../shared/schemas";
 import { Hono, type Context } from "hono";
 import { z } from "zod";
 import { HOSTNAME_RE } from "../../shared/domains";
 import { can, type Actor } from "../../shared/permissions";
 import {
+  apiEventSchema,
   apiIdentifySchema,
   apiPaymentSchema,
   breakdownQuerySchema,
@@ -49,12 +51,13 @@ import { planLimits } from "../plan";
 import { importPage } from "../revenue/backfill";
 import { checkConnection, connectionChanges, connectionDTO, connectionSecrets, connectionView, settingsOf } from "../revenue/connections";
 import { applyEvent, storePayment, type ConnectionRow } from "../revenue/ingest";
-import { confirmPaymentVisitor, liveSession, rematchSite } from "../revenue/match";
+import { confirmPaymentVisitor, ERASED_VISITOR_PREFIX, liveSession, rematchSite } from "../revenue/match";
+import { recordServerGoal, serverGoalVisit } from "../web/collect";
 import { announcePayments } from "../revenue/notify";
 import { visitorRefused } from "../web/erasure";
 import { erasePerson, exportPerson, listPrivacyRequests, logExport, personCounts, reapplyErasures, resolvePerson } from "../web/privacy";
 import { identifyVisitor } from "../web/sessions";
-import { breakdown, eventList, filtersOf, goalProps, linkRevenue, onlineNow, payments, previousWindow, recentSessions, series, siteSummaries, spikesIn, subscriptionStats, totals, unmatchedCount, visitorProfile, windowOf } from "../web/queries";
+import { breakdown, eventList, filtersOf, goalProps, linkRevenue, linkRouteResults, onlineNow, payments, previousWindow, recentSessions, series, siteSummaries, spikesIn, subscriptionStats, totals, unmatchedCount, visitorProfile, windowOf } from "../web/queries";
 import { funnelDTO, funnelReport, type FunnelRow } from "../web/funnels";
 import { customerValue, engagement, pageSpeed, peakHours, purchasePaths } from "../web/insights";
 import { createSite, deleteSite, getSite, listSites, newId, updateSite } from "../web/sites";
@@ -87,6 +90,13 @@ const importSchema = z.object({ days: z.number().int().min(1).max(3 * 365).defau
 const visitorParamSchema = z.object({ id: siteParamSchema.shape.id, visitor: z.string().regex(/^[A-Za-z0-9_-]{8,40}$/) });
 const linkParamSchema = z.object({ domain: z.string().regex(HOSTNAME_RE), slug: z.string().regex(IMPORT_SLUG_RE) });
 const linkRevenueQuerySchema = z.object({ days: z.coerce.number().int().min(1).max(3650).default(365) });
+
+/**
+ * The token in a Gumroad-style webhook address lets anyone send the site
+ * payments, so it is shown only to people who see revenue: the others may get
+ * a random one (create, rotate), not choose one they would then know.
+ */
+const CHOSEN_TOKEN = { error: "Choosing this webhook token needs the See revenue permission. Leave it out for a random one.", code: "forbidden" };
 
 /**
  * Pointing a connection at a Worker secret by name is for owners only: the
@@ -151,6 +161,15 @@ export const sitesApi = new Hono<AppEnv>()
     return c.json(site, 201);
   })
 
+  // What each smart-routing route's visits did. Visits and goals are statistics; payments and revenue need revenue.view.
+  .get("/by-link/:domain/:slug/routes", validate("param", linkParamSchema), validate("query", linkRoutesQuerySchema), async (c) => {
+    const { domain, slug } = c.req.valid("param");
+    const { from, to } = c.req.valid("query");
+    const since = Date.parse(`${from}T00:00:00Z`) / 1000;
+    const until = Date.parse(`${to}T00:00:00Z`) / 1000 + 86400;
+    return c.json(await linkRouteResults(c.env.DB, domain, slug, since, until, seesMoney(c.get("actor"))));
+  })
+
   .get("/by-link/:domain/:slug", validate("param", linkParamSchema), validate("query", linkRevenueQuerySchema), async (c) => {
     const { domain, slug } = c.req.valid("param");
     const since = Math.floor(Date.now() / 1000) - c.req.valid("query").days * 86400;
@@ -188,7 +207,8 @@ export const sitesApi = new Hono<AppEnv>()
     if (!seesMoney(c.get("actor"))) {
       const held = await c.env.DB.prepare(
         `SELECT EXISTS (SELECT 1 FROM payments WHERE site_id = ?1) OR EXISTS (SELECT 1 FROM subscriptions WHERE site_id = ?1)
-           OR EXISTS (SELECT 1 FROM privacy_requests WHERE site_id = ?1) OR EXISTS (SELECT 1 FROM erasure_ledger WHERE site_id = ?1) AS n`,
+           OR EXISTS (SELECT 1 FROM privacy_requests WHERE site_id = ?1) OR EXISTS (SELECT 1 FROM erasure_ledger WHERE site_id = ?1)
+           OR EXISTS (SELECT 1 FROM web_visitors WHERE site_id = ?1 AND (email IS NOT NULL OR name IS NOT NULL OR user_id IS NOT NULL)) AS n`,
       )
         .bind(c.req.valid("param").id)
         .first<{ n: number }>();
@@ -485,6 +505,7 @@ export const sitesApi = new Hono<AppEnv>()
     if (!(await getSite(c.env.DB, id))) return c.json({ error: "Site not found" }, 404);
     const body = c.req.valid("json");
     if (namesSecret(body) && !c.get("actor").owner) return c.json(OWNERS_NAME_SECRETS, 403);
+    if (PROVIDER_INFO[body.provider].urlToken && body.webhookSecret && !seesMoney(c.get("actor"))) return c.json(CHOSEN_TOKEN, 403);
     // Providers that authenticate by a token in the webhook address get a random one.
     if (PROVIDER_INFO[body.provider].urlToken && !body.webhookSecret && !body.webhookSecretRef) body.webhookSecret = newId("", 24);
     const connId = newId("pc_");
@@ -504,6 +525,7 @@ export const sitesApi = new Hono<AppEnv>()
     if (!current) return c.json({ error: "Connection not found" }, 404);
     const input = c.req.valid("json");
     if (namesSecret(input) && !c.get("actor").owner) return c.json(OWNERS_NAME_SECRETS, 403);
+    if (PROVIDER_INFO[current.provider as Provider]?.urlToken && input.webhookSecret && !seesMoney(c.get("actor"))) return c.json(CHOSEN_TOKEN, 403);
     if (input.rotateWebhookToken) {
       if (!PROVIDER_INFO[current.provider as Provider]?.urlToken) return c.json({ error: "This provider's webhooks aren't authenticated by a token in the address." }, 400);
       input.webhookSecret = newId("", 24);
@@ -563,7 +585,8 @@ export const sitesApi = new Hono<AppEnv>()
     const { id, conn } = c.req.valid("param");
     const [res] = await c.env.DB.batch([
       c.env.DB.prepare("DELETE FROM payment_connections WHERE id = ?1 AND site_id = ?2").bind(conn, id),
-      c.env.DB.prepare("DELETE FROM payment_events WHERE connection_id = ?1").bind(conn),
+      // Only once the connection is gone: naming another site's connection here mustn't wipe its replay log.
+      c.env.DB.prepare("DELETE FROM payment_events WHERE connection_id = ?1 AND NOT EXISTS (SELECT 1 FROM payment_connections WHERE id = ?1)").bind(conn),
     ]);
     return res?.meta.changes ? c.json({ deleted: true }) : c.json({ error: "Connection not found" }, 404);
   })
@@ -621,6 +644,8 @@ export const sitesApi = new Hono<AppEnv>()
       const s = await c.env.DB.prepare(`SELECT visitor_id FROM web_sessions s WHERE id = ?1 AND site_id = ?2 AND ${liveSession("s")}`).bind(body.ref, site.id).first<{ visitor_id: string }>();
       visitorId = s?.visitor_id ?? null;
     }
+    // The id an erasure gives the visits it keeps: never anyone's again, as for a reference (liveSession).
+    if (visitorId?.startsWith(ERASED_VISITOR_PREFIX)) visitorId = null;
     if (!visitorId) return c.json({ error: "Unknown visit reference" }, 404);
     // An erased browser id stays nobody's, also when a server names it.
     if (await visitorRefused(c.env, site.id, visitorId, Math.floor(Date.now() / 1000))) return c.json({ ok: true, ignored: "erased" });
@@ -628,4 +653,16 @@ export const sitesApi = new Hono<AppEnv>()
     // A newly known email can match payments that were waiting for it.
     await rematchSite(c.env.DB, site, 50);
     return c.json({ ok: true });
+  })
+
+  // A conversion your server knows about (a signup, a lead): a goal of the visit, as if the tracker had sent it.
+  .post("/:id/events", validate("param", siteParamSchema), validate("json", apiEventSchema), async (c) => {
+    const body = c.req.valid("json");
+    const site = await getSite(c.env.DB, c.req.valid("param").id);
+    if (!site) return c.json({ error: "Site not found" }, 404);
+    const now = Math.floor(Date.now() / 1000);
+    const visit = await serverGoalVisit(c.env.DB, site.id, body.ref ?? null, body.visitorId ?? null, now);
+    if (!visit) return c.json({ error: "Unknown visit reference" }, 404);
+    const result = await recordServerGoal(c.env, site, visit, { name: body.name, props: body.props }, now);
+    return c.json(result, result.ignored ? 200 : 201);
   });

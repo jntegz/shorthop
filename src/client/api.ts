@@ -174,4 +174,5 @@ export const keys = {
   siteData: (id: string, what: string, params: object) => ["sites", id, what, params] as const,
   connections: (id: string) => ["sites", id, "connections"] as const,
   linkRevenue: (domain: string, slug: string) => ["sites", "by-link", domain, slug] as const,
+  linkRoutes: (domain: string, slug: string, from: string, to: string) => ["sites", "by-link", domain, slug, "routes", from, to] as const,
 };

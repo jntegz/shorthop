@@ -11,9 +11,11 @@ import { demoStatus } from "../demo";
 import { configuredAdminHost, configuredDomains } from "../domains";
 import { filesAvailable } from "../files";
 import { validate, type AppEnv } from "../hono";
-import { registrationOptions, relyingParty, verifyRegistration } from "../passkeys";
+import { passwordChangedEmail } from "../login";
+import { sendPersonMail, withMailSettings } from "../mailer";
+import { registrationOptions, relyingParty, settleOwnerPasskeys, verifyRegistration } from "../passkeys";
 import { planLimits } from "../plan";
-import { chargeAttempt, clearFailuresStmt, getEpoch, issueSessionCookie, lock, loginConfig, verifyPasswordHash, type LoginConfig } from "../session";
+import { chargeAttempt, clearFailuresStmt, getEpoch, issueSessionCookie, lock, loginConfig, ownerPasswordTag, verifyPasswordHash, type LoginConfig } from "../session";
 import {
   confirmTotpSetup,
   factorDTO,
@@ -109,6 +111,7 @@ export const meApi = new Hono<AppEnv>()
         filesAvailable: filesAvailable(c.env),
         codeMode: Boolean(c.env.LOADER),
         checkScope: checks.scope,
+        checksEnabled: checks.enabled,
         deletedDays: history.deletedDays,
         fallbackUrl: c.env.FALLBACK_URL,
       },
@@ -156,6 +159,13 @@ export const meApi = new Hono<AppEnv>()
     // Same end, so a password change doesn't count as a fresh sign-in (two-factor changes need one).
     const { cookie } = await issueSessionCookie(cfg, user.email, { global: await getEpoch(c.env.DB), user: epoch }, now, c.get("sessionExp"));
     c.header("Set-Cookie", cookie);
+    // As after a reset: whoever had this session and the password now has the account, so its person hears of it.
+    later(
+      c,
+      withMailSettings(c.env)
+        .then((mailEnv) => sendPersonMail(mailEnv, user, { from: { email: mailEnv.DIGEST_FROM, name: "Shorthop" }, ...passwordChangedEmail(user.email, "settings") }))
+        .catch((err: unknown) => console.error(JSON.stringify({ message: "password changed email failed", email: user.email, error: String(err) }))),
+    );
     console.log(JSON.stringify({ message: "password changed", email: user.email }));
     return c.json({ changed: true });
   })
@@ -215,6 +225,8 @@ export const meApi = new Hono<AppEnv>()
     const now = nowSec();
     const ok = stepUp(c, now);
     if ("refusal" in ok) return c.json(ok.refusal, ok.status);
+    // An owner's passkeys are kept with the owners' password they were added under.
+    if (c.get("actor").owner) await settleOwnerPasskeys(c.env.DB, c.get("actor").email, await ownerPasswordTag(ok.cfg, c.get("actor").email));
     const options = await registrationOptions(c.env.DB, c.get("actor").email, relyingParty(c.req.url), now);
     if (!options) return c.json({ error: "You have the most passkeys allowed. Remove one first." }, 409);
     return c.json({ options });
@@ -226,6 +238,7 @@ export const meApi = new Hono<AppEnv>()
     if ("refusal" in ok) return c.json(ok.refusal, ok.status);
     const { response, name } = c.req.valid("json");
     const email = c.get("actor").email;
+    if (c.get("actor").owner) await settleOwnerPasskeys(c.env.DB, email, await ownerPasswordTag(ok.cfg, email));
     const before = await twoFactorStatus(c.env.DB, email);
     const result = await verifyRegistration(c.env.DB, email, response as never, name ?? "", relyingParty(c.req.url), now);
     if (!result.ok) {
@@ -287,8 +300,8 @@ export const meApi = new Hono<AppEnv>()
     const status = await twoFactorStatus(c.env.DB, email);
     if (!status.factors.length) return c.json({ error: "Set up two-factor sign-in first." }, 409);
     const { codes, stmts } = await newRecoveryCodes(c.env.DB, email, now);
-    await c.env.DB.batch(stmts);
-    later(c, sendTwoFactorNotice(c.env, email, { kind: "codes" }));
+    // Like every two-factor change, it ends this person's other sessions (and emails them).
+    await commitChange(c, ok.cfg, now, stmts, { kind: "codes" });
     console.log(JSON.stringify({ message: "recovery codes replaced", email }));
     return c.json({ twoFactor: await twoFactorOf(c), recoveryCodes: codes });
   });

@@ -74,6 +74,15 @@ async function mail(env: Env, subject: string, text: string, html: string): Prom
 
 const siteUrl = (env: Env, site: SiteDTO) => `${adminOrigin(env)}/_admin/sites/${site.id}`;
 
+/**
+ * The alert's subject. Sources are whatever visitors send (utm_source too), so
+ * it never quotes one: a made-up "paypal-login.com" could pose as a notice.
+ * The email's body names them, escaped.
+ */
+export function spikeSubject(siteName: string, spikes: readonly Pick<Spike, "source">[]): string {
+  return `Traffic spike on ${siteName}: ${spikes.length === 1 ? (spikes[0]!.source ? "one source" : "unknown source") : `${spikes.length} sources`}`;
+}
+
 async function reportSpikes(env: Env, site: SiteDTO, spikes: Spike[], now: number): Promise<void> {
   await env.DB.batch(
     spikes
@@ -98,10 +107,9 @@ async function reportSpikes(env: Env, site: SiteDTO, spikes: Spike[], now: numbe
   );
   const lines = spikes.slice(0, SPIKE_LINES_PER_EMAIL).map((s) => `${sourceText(s.source)} (${s.channel}): ${s.visits} visits in the last hour, usually ${s.baseline} an hour.`);
   if (spikes.length > SPIKE_LINES_PER_EMAIL) lines.push(`And ${spikes.length - SPIKE_LINES_PER_EMAIL} more sources.`);
-  const top = spikes[0]!;
   await mail(
     env,
-    `Traffic spike on ${site.name}: ${/^[\w.-]{1,40}$/.test(top.source) ? top.source : top.source ? "an unusual source" : "Unknown"}`,
+    spikeSubject(site.name, spikes),
     `${lines.join("\n")}\n\n${siteUrl(env, site)}`,
     `<p>${lines.map(escapeHtml).join("<br>")}</p><p><a href="${escapeHtml(siteUrl(env, site))}">Open ${escapeHtml(site.name)}</a></p>`,
   );

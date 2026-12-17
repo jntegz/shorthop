@@ -135,7 +135,8 @@ export interface Attribution {
   source: string;
   channel: Channel;
   utm: { source: string; medium: string; campaign: string; term: string; content: string };
-  link: { domain: string; slug: string } | null;
+  /** route: the smart-routing route the click took (ClickToken.route), "" without rules. */
+  link: { domain: string; slug: string; route: string } | null;
 }
 
 const cap = (s: string | null, n = 200) => scrubText((s ?? "").trim()).slice(0, n);
@@ -152,7 +153,7 @@ export function attributionOf(landing: URL | null, referrerHost: string, click: 
   const ref = cap(q?.get("ref") ?? q?.get("via") ?? null, 100);
 
   if (click) {
-    return { source: shortLinkSource(click.source, click.domain, click.slug), channel: "Short link", utm, link: { domain: click.domain, slug: click.slug } };
+    return { source: shortLinkSource(click.source, click.domain, click.slug), channel: "Short link", utm, link: { domain: click.domain, slug: click.slug, route: click.route ?? "" } };
   }
 
   for (const [param, name] of CLICK_IDS) {

@@ -167,18 +167,32 @@ export async function readLink(env: Env, key: string): Promise<KvLink | null> {
 }
 
 /**
+ * Where in a split one visitor lands, as a number from 0 to 1: a hash of their
+ * IP address and browser, the UTC day and the link, with a secret. The same
+ * person gets the same variant all day, so a reload or a second click doesn't
+ * count them in both; the next day, or on another network, they may get
+ * another. Nothing is set in the browser and nothing is stored.
+ */
+export async function stickyPoint(request: Request, env: Pick<Env, "VISITOR_SALT" | "SESSION_SECRET">, domain: string, slug: string): Promise<number> {
+  const day = new Date().toISOString().slice(0, 10);
+  const input = [request.headers.get("CF-Connecting-IP") ?? "", request.headers.get("User-Agent") ?? "", day, domain, slug, env.VISITOR_SALT || env.SESSION_SECRET || ""].join("|");
+  const digest = new DataView(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(input)));
+  return digest.getUint32(0) / 2 ** 32;
+}
+
+/**
  * Smart routing for one request. Bots and link previews always get the
  * fallback, so previews stay stable and A/B results count people only. No
- * cookie is set: each visit is assigned afresh.
+ * cookie is set: a split puts each person by `point` (stickyPoint).
  */
-export function chooseRoute(request: Request, rules: readonly KvRule[]): { url: string; key: string; variant: string } | null {
+export function chooseRoute(request: Request, rules: readonly KvRule[], point: number): { url: string; key: string; variant: string } | null {
   const ua = request.headers.get("User-Agent") ?? "";
   const cf = request.cf as { country?: string; asn?: number } | undefined;
   // A prefetch comes from the visitor's own browser, which may show this very response.
   const bot = detectBot(request, ua, Number(cf?.asn ?? 0));
   if (bot && bot !== PREFETCH) return null;
   const device = routeDevice(detectOs(ua, request.headers.get("Sec-CH-UA-Platform")), detectDevice(ua, request.headers.get("Sec-CH-UA-Mobile")));
-  const picked = pickRoute(rules, { device, country: routeCountry(cf?.country) }, Math.random());
+  const picked = pickRoute(rules, { device, country: routeCountry(cf?.country) }, point);
   // A malformed record (no usable destination) gets the fallback.
   if (!picked || typeof picked.url !== "string" || !/^https?:\/\//i.test(picked.url)) return null;
   const rule = rules.find((r) => r.id === picked.ruleId);
@@ -319,10 +333,12 @@ export async function handleRedirect(request: Request, env: Env, ctx: ExecutionC
   // Click limit: everything that is sent on to the destination uses a click.
   // Link previews, prefetches and HEAD requests only look, so they aren't sent
   // on: anyone can claim to be one, and would otherwise get through for free.
+  // A bio page with a flagged button warns first; the page itself, after "Continue anyway", is the visit and uses the click.
+  const bioWarning = Boolean(link.bio) && link.w === 1 && url.searchParams.get("warned") !== "1";
   if (link.mc) {
     const lookOnly = request.method === "HEAD" || isPreviewCrawler(ua) || detectBot(request, ua, 0) === PREFETCH;
     try {
-      const cap = await capAdmit(env, domain, slug, link.mc, !lookOnly, ctx, link.cs ?? 0);
+      const cap = await capAdmit(env, domain, slug, link.mc, !lookOnly && !bioWarning, ctx, link.cs ?? 0);
       if (!cap.ok) return limitPage(env, domain, slug);
     } catch (err) {
       console.error(JSON.stringify({ message: "click counter failed", domain, slug, error: String(err) }));
@@ -337,6 +353,13 @@ export async function handleRedirect(request: Request, env: Env, ctx: ExecutionC
 
   // A link-in-bio page: shown here instead of redirecting; its buttons are links of their own.
   if (link.bio) {
+    // A button flagged as malware or phishing: the warning first, with a way through to the page (?warned=1, with the visitor's own query, so its source tag counts).
+    if (bioWarning) {
+      const through = new URLSearchParams(url.search);
+      through.set("warned", "1");
+      const page = await unsafePage(env, domain, slug, `${shortOrigin(env, request, domain)}/${encodeURIComponent(slug)}?${through}`, true);
+      return request.method === "HEAD" ? new Response(null, { status: page.status, headers: page.headers }) : page;
+    }
     let page: Response | null = null;
     try {
       page = bioResponse(env, request, link.bio, domain, slug, Boolean(link.pw || link.mc));
@@ -378,12 +401,15 @@ export async function handleRedirect(request: Request, env: Env, ctx: ExecutionC
 
   let routed: ReturnType<typeof chooseRoute> = null;
   try {
-    routed = link.ro?.length ? chooseRoute(request, link.ro) : null;
+    // Only a split needs the visitor's point; a rule with one destination takes everyone it matches.
+    const split = link.ro?.some((r) => r.variants.length > 1);
+    routed = link.ro?.length ? chooseRoute(request, link.ro, split ? await stickyPoint(request, env, domain, slug) : 0) : null;
   } catch (err) {
     // Malformed rules: the plain destination rather than an error.
     console.error(JSON.stringify({ message: "routing failed", domain, slug, error: String(err) }));
   }
-  const target = routed?.url ?? link.u;
+  // While the destination is confirmed down, its backup stands in for it; routing rules still send their visitors on.
+  const target = routed?.url ?? link.bk ?? link.u;
   let location = target;
   try {
     let utm: string | null = null;
@@ -405,26 +431,29 @@ export async function handleRedirect(request: Request, env: Env, ctx: ExecutionC
     console.error(JSON.stringify({ message: "location build failed", domain, slug, error: String(err) }));
   }
 
+  // The route as Analytics Engine records it, carried to the visit and any payment so results can be split by variant.
+  const route = link.ro?.length ? (routed?.key ?? "-") : undefined;
   try {
-    location = await tagForTrackedSite(request, env, url, location, domain, slug, own.sourceTag, own.qr);
+    location = await tagForTrackedSite(request, env, url, location, domain, slug, own.sourceTag, own.qr, route);
   } catch (err) {
     console.error(JSON.stringify({ message: "click token failed", domain, slug, error: String(err) }));
   }
   try {
-    location = await tagForCheckout(request, env, ctx, url, location, domain, slug, own.sourceTag, own.qr);
+    location = await tagForCheckout(request, env, ctx, url, location, domain, slug, own.sourceTag, own.qr, route);
   } catch (err) {
     console.error(JSON.stringify({ message: "checkout reference failed", domain, slug, error: String(err) }));
   }
 
   // A flagged destination: people see a warning with a way through; nothing is sent on automatically.
   // HEAD gets the same answer without the page, so it can't read where the link goes.
-  if (link.w === 1) {
+  // A flagged backup warns only the visitors it gets: routing rules still send theirs on.
+  if (link.w === 1 || (link.wb === 1 && !routed && link.bk)) {
     hit();
     const page = await unsafePage(env, domain, slug, location);
     return request.method === "HEAD" ? new Response(null, { status: page.status, headers: page.headers }) : page;
   }
 
-  const clickId = hit(link.ro?.length ? (routed?.key ?? "-") : undefined);
+  const clickId = hit(route);
   ctx.waitUntil(clickWebhooks(request, env, url, domain, slug, own.sourceTag, own.qr));
   return sendOn(location, clickId);
 }
@@ -449,7 +478,7 @@ function visitorParams(target: string, passthrough: string[]): string[] {
  * naming that site, so the visit, and any payment it leads to, is credited to
  * this link (src/worker/web/token.ts). Bots and previews don't get one.
  */
-async function tagForTrackedSite(request: Request, env: Env, url: URL, location: string, domain: string, slug: string, sourceTag: string | null, qr: boolean): Promise<string> {
+async function tagForTrackedSite(request: Request, env: Env, url: URL, location: string, domain: string, slug: string, sourceTag: string | null, qr: boolean, route?: string): Promise<string> {
   if (!env.SESSION_SECRET) return location;
   let host: string;
   try {
@@ -462,7 +491,7 @@ async function tagForTrackedSite(request: Request, env: Env, url: URL, location:
   const ua = request.headers.get("User-Agent") ?? "";
   if (detectBot(request, ua, Number((request.cf as { asn?: number } | undefined)?.asn ?? 0))) return location;
   const { source } = resolveSource(sourceTag, qr, ua, referrerHostOf(request.headers.get("Referer"), url.hostname), siteHostOf(env));
-  const token = await signClickToken(env.SESSION_SECRET, { domain, slug, source, at: Math.floor(Date.now() / 1000), site });
+  const token = await signClickToken(env.SESSION_SECRET, { domain, slug, source, at: Math.floor(Date.now() / 1000), site, route });
   return buildLocation(location, [], `${CLICK_PARAM}=${token}`);
 }
 
@@ -484,6 +513,7 @@ async function tagForCheckout(
   slug: string,
   sourceTag: string | null,
   qr: boolean,
+  route = "",
 ): Promise<string> {
   let provider: CheckoutProvider | null;
   try {
@@ -504,8 +534,8 @@ async function tagForCheckout(
   const { source } = resolveSource(sourceTag, qr, ua, referrerHostOf(request.headers.get("Referer"), url.hostname), siteHostOf(env));
   ctx.waitUntil(
     env.DB.prepare(
-      `INSERT INTO link_clicks (ref, domain, slug, provider, source, country, region, city, device, os, browser, clicked_at)
-       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)`,
+      `INSERT INTO link_clicks (ref, domain, slug, provider, source, country, region, city, device, os, browser, clicked_at, route)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)`,
     )
       .bind(
         ref,
@@ -520,6 +550,7 @@ async function tagForCheckout(
         detectOs(ua, request.headers.get("Sec-CH-UA-Platform")),
         detectBrowser(ua),
         Math.floor(Date.now() / 1000),
+        route,
       )
       .run()
       .then(

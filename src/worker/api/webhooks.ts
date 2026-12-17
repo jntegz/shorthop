@@ -5,7 +5,7 @@ import { EVENT_TYPES, MAX_WEBHOOKS, WEBHOOK_EVENTS, WEBHOOK_FIELD_SETS, webhookU
 import { normalizeTags } from "../../shared/schemas";
 import { nowSec } from "../db";
 import { validate, type AppEnv } from "../hono";
-import type { WebhookDeliveryDTO } from "../../shared/types";
+import type { WebhookDeliveryDTO, WebhookDTO } from "../../shared/types";
 import { deliver, emit, encryptSecret, hidesProtected, listDeliveries, listWebhooks, newSecret, protectedLinks, redeliver, resetClickHooks, withoutProtected } from "../webhooks";
 
 /** Events that carry data with its own permission: subscribing to them, or reading their payloads, needs it too. */
@@ -89,8 +89,27 @@ function check(b: z.infer<typeof body>): string | null {
   return unknown ? `events: "${unknown}" isn't an event.` : null;
 }
 
+/**
+ * The webhooks as this person may see them: the address of one carrying
+ * events they may not see is cut to its origin (catch-hook services often put
+ * their secret in the path), as its deliveries are left out for them.
+ */
+async function webhooksFor(c: Context<AppEnv>): Promise<WebhookDTO[]> {
+  const actor = c.get("actor");
+  return (await listWebhooks(c.env)).map((h) => {
+    if (!forbiddenEvent(actor, h.events)) return h;
+    let origin = "";
+    try {
+      origin = new URL(h.url).origin;
+    } catch {
+      // Not a URL: nothing of it is shown.
+    }
+    return { ...h, url: origin, urlHidden: true };
+  });
+}
+
 export const webhooksApi = new Hono<AppEnv>()
-  .get("/", async (c) => c.json({ webhooks: await listWebhooks(c.env), events: WEBHOOK_EVENTS }))
+  .get("/", async (c) => c.json({ webhooks: await webhooksFor(c), events: WEBHOOK_EVENTS }))
 
   /** The signing secret is in this answer only; it can't be read back later, only rotated. */
   .post("/", validate("json", body), async (c) => {
@@ -109,7 +128,7 @@ export const webhooksApi = new Hono<AppEnv>()
       // An address chosen by someone who can't edit links isn't sent where protected links go.
       .bind(new URL(b.url).href, b.description, JSON.stringify([...new Set(b.events)]), await encryptSecret(c.env, "webhook", secret), b.active ? 1 : 0, filtersOf(b, !can(c.get("actor"), "links.edit")), b.fields ?? "full", now, now, ...changedBy(c))
       .first<{ id: number }>();
-    return c.json({ id: r!.id, secret, webhooks: await listWebhooks(c.env) }, 201);
+    return c.json({ id: r!.id, secret, webhooks: await webhooksFor(c) }, 201);
   })
 
   .put("/:id", validate("param", idParam), validate("json", body), async (c) => {
@@ -132,7 +151,7 @@ export const webhooksApi = new Hono<AppEnv>()
       .bind(url, b.description, JSON.stringify([...new Set(b.events)]), b.active ? 1 : 0, filtersOf(b, hide), b.fields ?? null, nowSec(), ...changedBy(c), id)
       .run();
     if (!meta.changes) return c.json({ error: "Webhook not found" }, 404);
-    return c.json({ webhooks: await listWebhooks(c.env) });
+    return c.json({ webhooks: await webhooksFor(c) });
   })
 
   /** A new secret; the old one stops working at once. */
@@ -146,16 +165,19 @@ export const webhooksApi = new Hono<AppEnv>()
       .bind(await encryptSecret(c.env, "webhook", secret), nowSec(), ...changedBy(c), id)
       .run();
     if (!meta.changes) return c.json({ error: "Webhook not found" }, 404);
-    return c.json({ secret, webhooks: await listWebhooks(c.env) });
+    return c.json({ secret, webhooks: await webhooksFor(c) });
   })
 
   .delete("/:id", validate("param", idParam), async (c) => {
     // The link.clicked subscribers are cached a minute per isolate: read them again.
     resetClickHooks();
     const { id } = c.req.valid("param");
+    // Deleting stops what it carries, deliveries still waiting included: the same permissions as changing it.
+    const forbidden = forbiddenEvent(c.get("actor"), (await storedHook(c.env.DB, id))?.events ?? []);
+    if (forbidden) return c.json({ error: forbidden }, 403);
     const [, del] = await c.env.DB.batch([c.env.DB.prepare("DELETE FROM webhook_deliveries WHERE webhook_id = ?").bind(id), c.env.DB.prepare("DELETE FROM webhooks WHERE id = ?").bind(id)]);
     if (!del?.meta.changes) return c.json({ error: "Webhook not found" }, 404);
-    return c.json({ webhooks: await listWebhooks(c.env) });
+    return c.json({ webhooks: await webhooksFor(c) });
   })
 
   /** Sends a webhook.test event to this endpoint now and reports how it went. */

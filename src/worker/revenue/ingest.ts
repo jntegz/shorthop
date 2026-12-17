@@ -38,9 +38,13 @@
 //
 // "Unverified" events are a ping's word only. A refund or dispute like that is stored
 // and shown but counts for nothing against a confirmed charge, or against none, until
-// it is confirmed, and a subscription's end like that doesn't change the subscription.
-// So does a sale the connection could have confirmed (it has an access token) but
-// hasn't yet, and whatever is taken back from it.
+// it is confirmed. So does a sale the connection could have confirmed (it has an
+// access token) but hasn't yet, and whatever is taken back from it. A subscription's
+// end changes the subscription only once the provider confirms it, on a connection
+// that can ask (confirmEnded with its access token). On one that can't, every event
+// is a ping's word, the subscription included, and the connection and its payments
+// are labelled unverified: an end applies like the rest. Whoever knows its URL token
+// could send sales as easily as ends, and only people who see revenue are shown it.
 
 import type { Provider, SiteDTO } from "../../shared/sites";
 import { CONNECTION_ID_RE, PROVIDER_INFO, PROVIDERS } from "../../shared/sites";
@@ -135,15 +139,22 @@ async function recordError(db: D1Database, connId: string, error: string): Promi
   await db.prepare("UPDATE payment_connections SET last_error = ?2, last_error_at = ?3 WHERE id = ?1").bind(connId, error.slice(0, 300), Math.floor(Date.now() / 1000)).run();
 }
 
+/** How a refused delivery's error starts: anyone can send one, so it never replaces another error for a day. */
+const REFUSED = "Refused: ";
+
 /**
  * A refused signature: anyone who knows the webhook address can cause one, so
- * it's noted at most every 10 minutes and never replaces a newer, different error.
+ * it's noted at most every 10 minutes, and replaces a different error only
+ * once that one is a day old.
  */
 async function recordRefusal(db: D1Database, connId: string, error: string): Promise<void> {
   const now = Math.floor(Date.now() / 1000);
   await db
-    .prepare("UPDATE payment_connections SET last_error = ?2, last_error_at = ?3 WHERE id = ?1 AND (last_error_at IS NULL OR last_error_at < ?3 - 600)")
-    .bind(connId, error.slice(0, 300), now)
+    .prepare(
+      `UPDATE payment_connections SET last_error = ?2, last_error_at = ?3 WHERE id = ?1
+         AND (last_error IS NULL OR (substr(last_error, 1, ${REFUSED.length}) = '${REFUSED}' AND last_error_at < ?3 - 600) OR last_error_at < ?3 - 86400)`,
+    )
+    .bind(connId, `${REFUSED}${error}`.slice(0, 300), now)
     .run();
 }
 
@@ -157,6 +168,24 @@ async function payLimited(request: Request, env: Env): Promise<boolean> {
     console.error(JSON.stringify({ message: "payment webhook limiter failed", error: String(err) }));
     return false;
   }
+}
+
+/**
+ * A delivery id (ProviderAdapter.deliveryId) is kept with the event it first
+ * came with, as done at once: it decides nothing about the event, which its
+ * own row does. false when it came before with another event: a copy whose
+ * body was rewritten.
+ */
+async function claimDelivery(db: D1Database, connId: string, deliveryId: string, eventId: string, now: number): Promise<boolean> {
+  const key = `delivery:${deliveryId}`;
+  const event = eventId.slice(0, 80);
+  const fresh = await db
+    .prepare("INSERT INTO payment_events (connection_id, event_id, received_at, type, processed_at) VALUES (?1, ?2, ?3, ?4, ?3) ON CONFLICT DO NOTHING")
+    .bind(connId, key, now, event)
+    .run();
+  if (fresh.meta.changes) return true;
+  const row = await db.prepare("SELECT type FROM payment_events WHERE connection_id = ?1 AND event_id = ?2").bind(connId, key).first<{ type: string }>();
+  return row?.type === event;
 }
 
 /**
@@ -221,6 +250,13 @@ export async function handlePaymentWebhook(request: Request, env: Env, ctx: Exec
     return json(400, { error: "Unreadable event" });
   }
   if (!event.id) return json(400, { error: "Event has no id" });
+
+  const delivery = adapter.deliveryId?.(request.headers);
+  if (delivery && !(await claimDelivery(env.DB, conn.id, delivery, event.id, now))) {
+    // Signed, but this delivery already carried another event: not recorded as the connection's error, which a copy could keep overwriting.
+    console.warn(JSON.stringify({ message: "payment webhook refused: delivery reused for another event", provider, connection: conn.id, event: event.id }));
+    return json(409, { error: "This delivery already carried another event" });
+  }
 
   const claim = await claimEvent(env.DB, conn.id, event.id, event.type, now);
   if (claim === "duplicate") return json(200, { ok: true, duplicate: true });

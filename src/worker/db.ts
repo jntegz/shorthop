@@ -63,6 +63,10 @@ export interface LinkRow {
   cap_since?: number | null;
   /** Advanced tracking JSON (src/shared/tracking.ts), or null when off. Saved by its own route; edits leave it. */
   tracking?: string | null;
+  /** Where people go while destination checks find the target down, or null. */
+  backup_url?: string | null;
+  /** 1 while the backup is in use (the target is confirmed down): kept by syncBackups in src/worker/link-check.ts. */
+  backup_on?: number;
   created_at: number;
   updated_at: number;
 }
@@ -99,6 +103,8 @@ export interface KvLink {
   cs?: number;
   /** the destination is flagged as malware or phishing: visitors see a warning first */
   w?: 1;
+  /** the backup (bk) is flagged: visitors sent to it see a warning first */
+  wb?: 1;
   /** a link-in-bio page, shown instead of redirecting (u stays as the fallback) */
   bio?: BioPage;
   /** an uploaded file, served instead of redirecting (u stays as the fallback) */
@@ -113,6 +119,8 @@ export interface KvLink {
   tn?: 1 | 2;
   /** advanced tracking: the email-open pixel records opens */
   tp?: 1;
+  /** the backup destination, present only while it is in use: people go there instead of u */
+  bk?: string;
 }
 
 /** A routing rule as the redirect needs it: no names, enabled rules only. */
@@ -127,7 +135,7 @@ export interface KvRule {
   n?: string;
 }
 
-const DEFAULT_UTM_FALLBACK = "utm_source={domain}&utm_medium=shortlink&utm_campaign={slug}";
+export const DEFAULT_UTM_FALLBACK = "utm_source={domain}&utm_medium=shortlink&utm_campaign={slug}";
 
 export function isKvLink(v: unknown): v is KvLink {
   if (typeof v !== "object" || v === null) return false;
@@ -147,8 +155,14 @@ export function isKvLink(v: unknown): v is KvLink {
     (r.pw === undefined || typeof r.pw === "string") &&
     (r.mc === undefined || typeof r.mc === "number") &&
     (r.cs === undefined || typeof r.cs === "number") &&
-    (r.f === undefined || (typeof r.f === "object" && r.f !== null && typeof (r.f as KvFile).k === "string"))
+    (r.f === undefined || (typeof r.f === "object" && r.f !== null && typeof (r.f as KvFile).k === "string")) &&
+    (r.bk === undefined || typeof r.bk === "string")
   );
+}
+
+/** Whether people are sent to the link's backup right now: it has one, it's on, and the link redirects (no bio page or file). */
+export function usesBackup(row: Pick<LinkRow, "backup_url" | "backup_on" | "bio" | "file">): boolean {
+  return Boolean(row.backup_url) && row.backup_on === 1 && !row.bio && !row.file;
 }
 
 /** The record a link publishes to KV. */
@@ -180,7 +194,12 @@ export function toKv(row: LinkRow, defaultUtm: string): KvLink {
   if (row.password_hash) kv.pw = row.password_hash;
   if (row.max_clicks) kv.mc = row.max_clicks;
   if (row.max_clicks && row.cap_since) kv.cs = row.cap_since;
+  // 1: flagged (src/worker/safety.ts UNSAFE_FLAGGED); 3: only the backup is (UNSAFE_BACKUP), which matters while it's in use.
   if (row.unsafe === 1) kv.w = 1;
+  if (usesBackup(row)) {
+    kv.bk = row.backup_url!;
+    if (row.unsafe === 3) kv.wb = 1;
+  }
   const bio = parseBio(row.bio);
   if (bio) kv.bio = bio;
   const file = parseFile(row.file);
@@ -229,7 +248,7 @@ export function toDTO(row: LinkRow, origin: string): LinkDTO {
     source: row.source,
     importedClicks: row.imported_clicks,
     importFrom: (IMPORT_SOURCES as readonly string[]).includes(row.import_from ?? "") ? (row.import_from as ImportSource) : null,
-    unsafe: row.unsafe === 1 ? "flagged" : row.unsafe === 2 ? "trusted" : null,
+    unsafe: row.unsafe === 1 ? "flagged" : row.unsafe === 2 ? "trusted" : row.unsafe === 3 ? "backup" : null,
     bio: parseBio(row.bio),
     file: parseFile(row.file),
     broken: row.broken === 1,
@@ -244,6 +263,8 @@ export function toDTO(row: LinkRow, origin: string): LinkDTO {
     maxClicks: row.max_clicks,
     version: row.rev ?? "0",
     tracking: parseTracking(row.tracking),
+    backupUrl: row.backup_url ?? null,
+    usingBackup: usesBackup(row),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -252,6 +273,21 @@ export function toDTO(row: LinkRow, origin: string): LinkDTO {
 export async function getSetting(db: D1Database, key: string): Promise<string | null> {
   const row = await db.prepare("SELECT value FROM settings WHERE key = ?").bind(key).first<{ value: string }>();
   return row?.value ?? null;
+}
+
+/**
+ * Takes a once-per-`interval` slot kept under a settings key, in one
+ * statement, so requests at the same moment can't all get it. null when this
+ * one got it; otherwise the seconds until the next.
+ */
+export async function claimSlot(db: D1Database, key: string, interval: number, now = nowSec()): Promise<number | null> {
+  const row = await db
+    .prepare("INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET value = excluded.value WHERE CAST(settings.value AS INTEGER) <= ?3 RETURNING value")
+    .bind(key, String(now), now - interval)
+    .first<{ value: string }>();
+  if (row) return null;
+  const last = Number((await getSetting(db, key)) ?? now);
+  return Math.min(interval, Math.max(1, interval - (now - last)));
 }
 
 export function setSettingStmt(db: D1Database, key: string, value: string): D1PreparedStatement {

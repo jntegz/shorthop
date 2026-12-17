@@ -36,6 +36,29 @@ const NO_SECRET = "restored-without-secret";
 /** Settings about the old install's own backup job: the restored one starts afresh. */
 const SKIPPED_SETTINGS = new Set(["backup_job", "backup_last"]);
 
+/**
+ * The columns a backup never holds (BACKUP_TABLES in src/worker/backup.ts
+ * leaves them out). A restore drops them too: a backup that has them was
+ * changed after it was made, and could bring in a known password hash.
+ */
+export const SECRET_COLUMNS = {
+  links: ["password_hash"],
+  users: ["password_hash", "session_epoch", "invite_hash", "reset_hash"],
+  api_keys: ["hash"],
+  webhooks: ["secret"],
+  stat_shares: ["secret_hash", "secret_enc", "password_hash"],
+  payment_connections: ["webhook_secret", "api_key"],
+  tracked_clicks: ["ip_enc", "ip_key"],
+} as const;
+
+/** Settings rows a backup never holds (the session epoch, generated secrets, salts, logged-out sessions, owners' epochs and passkey tags). */
+export function isSecretSetting(key: string): boolean {
+  return (
+    ["session_epoch", "generated_session_secret", "generated_visitor_salt"].includes(key) ||
+    ["visitor_salt:", "revoked_session:", "owner_epoch:", "owner_passkeys:"].some((prefix) => key.startsWith(prefix))
+  );
+}
+
 export interface RestoreReport {
   /** "domain/slug" of links that had a password: turned off. */
   passwordLinks: string[];
@@ -75,11 +98,12 @@ const RULES: Record<string, (row: BackupRow, c: RestoreContext) => BackupRow | n
     } catch {
       return row;
     }
-    const { password_protected: hadPassword, ...rest } = snapshot;
-    if (!hadPassword) return row;
+    // A backup never holds a version's password (it says password_protected instead): one that does was changed after it was made.
+    const { password_protected: hadPassword, password_hash: planted, ...rest } = snapshot;
+    if (!hadPassword && !planted) return row;
     return { ...row, snapshot: JSON.stringify({ ...rest, ...(row.action === "delete" ? { active: 0 } : {}), password_hash: NO_SECRET }) };
   },
-  settings: (row) => (SKIPPED_SETTINGS.has(String(row.key)) ? null : row),
+  settings: (row) => (SKIPPED_SETTINGS.has(String(row.key)) || isSecretSetting(String(row.key)) ? null : row),
   // A new epoch: no session from before the restore fits it. They get a password through a new invite.
   users: (row, c) => {
     c.report.people++;
@@ -105,13 +129,25 @@ const RULES: Record<string, (row: BackupRow, c: RestoreContext) => BackupRow | n
   },
 };
 
-/** The row to insert for a row of a backup, or null to leave it out. */
+/** Whether a backup has this table: anything else (two-factor secrets, sign-in records) was put in after it was made. */
+export const isBackupTable = (table: string) => Object.hasOwn(TABLE_KEYS, table);
+
+/** The row to insert for a row of a backup, or null to leave it out. Throws for a table no backup has. */
 export function restoreRow(table: string, row: BackupRow, c: RestoreContext): BackupRow | null {
-  return RULES[table] ? RULES[table](row, c) : row;
+  if (!isBackupTable(table)) throw new Error(`A backup has no table "${table}": this one was changed after it was made.`);
+  // Every real column is lower case. SQLite would read "Password_Hash" as password_hash, past the checks below.
+  const odd = Object.keys(row).find((col) => !NAME.test(col));
+  if (odd !== undefined) throw new Error(`A backup has no column "${odd}" in ${table}: this one was changed after it was made.`);
+  const secret: readonly string[] = (SECRET_COLUMNS as Record<string, readonly string[]>)[table] ?? [];
+  const kept = secret.length ? Object.fromEntries(Object.entries(row).filter(([col]) => !secret.includes(col))) : row;
+  return RULES[table] ? RULES[table](kept, c) : kept;
 }
 
+/** A table or column name as the migrations write them. */
+const NAME = /^[a-z_][a-z0-9_]*$/;
+
 function identifier(name: string): string {
-  if (!/^[a-z_][a-z0-9_]*$/i.test(name)) throw new Error(`"${name}" isn't a table or column name.`);
+  if (!NAME.test(name)) throw new Error(`"${name}" isn't a table or column name.`);
   return `"${name}"`;
 }
 

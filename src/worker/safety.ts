@@ -6,6 +6,7 @@
 // (checkUnsafeBacklog in src/worker/health.ts).
 
 import { parseRouting } from "../shared/routing";
+import { bioButtonUrls, parseBio } from "../shared/bio";
 
 const SECURITY_DOH = "https://security.cloudflare-dns.com/dns-query";
 
@@ -39,10 +40,14 @@ export async function hostSafety(host: string, fetcher: typeof fetch = fetch): P
   }
 }
 
-/** A link's destinations: its target and every enabled routing variant, each a URL a visitor can be sent to. */
-export function destinationsOf(target: string, routing: string | null | undefined): string[] {
+/**
+ * A link's destinations: its target, every enabled routing variant, a bio
+ * page's own buttons and its backup, each a URL a visitor can be sent to (a
+ * button that is one of your links is checked as that link).
+ */
+export function destinationsOf(target: string, routing: string | null | undefined, backup?: string | null, bio?: string | null): string[] {
   const rules = parseRouting(routing)?.rules.filter((r) => r.enabled) ?? [];
-  return [target, ...rules.flatMap((r) => r.variants.map((v) => v.url))];
+  return [target, ...rules.flatMap((r) => r.variants.map((v) => v.url)), ...bioButtonUrls(parseBio(bio)), ...(backup ? [backup] : [])];
 }
 
 /** The hosts of these URLs, each once, spelled as hostSafety looks them up. */
@@ -108,3 +113,26 @@ export async function safetyOf(env: Env, urls: readonly string[], max = Number.P
 export const UNSAFE_NONE = 0;
 export const UNSAFE_FLAGGED = 1;
 export const UNSAFE_TRUSTED = 2;
+/** Only the backup destination is flagged: visitors are warned only when they're sent to it. */
+export const UNSAFE_BACKUP = 3;
+
+/**
+ * A link's destinations as looked up: those visitors go to now (the target and
+ * every enabled routing variant), then its backup by itself, if it has one. A
+ * flagged backup mustn't put a warning in front of a destination that's fine.
+ */
+export function destinationGroups(target: string, routing: string | null | undefined, backup?: string | null, bio?: string | null): string[][] {
+  return [destinationsOf(target, routing, null, bio), ...(backup ? [[backup]] : [])];
+}
+
+/**
+ * The flag a link gets from the verdicts of its destinationGroups (`backup`
+ * null when it has none), and whether that is an answer: false leaves unsafe_at
+ * empty for the backlog to look again. A flagged destination in use is an
+ * answer even with other hosts not looked up, as safetyOf has it.
+ */
+export function unsafeFrom(main: Verdict | undefined, backup: Verdict | null | undefined): { unsafe: number; known: boolean } {
+  const answered = (v: Verdict | null | undefined) => v === null || v === "clean" || v === "flagged";
+  if (main === "flagged") return { unsafe: UNSAFE_FLAGGED, known: true };
+  return { unsafe: backup === "flagged" ? UNSAFE_BACKUP : UNSAFE_NONE, known: answered(main) && answered(backup) };
+}

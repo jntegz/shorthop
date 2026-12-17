@@ -31,6 +31,7 @@ Use the Cloudflare dashboard to review Workers CPU and requests, KV writes, D1 s
 - **Destination checks** are off until you activate them on Link health. Then every 30 minutes up to 25 destinations are checked, within 50 outbound requests per run (40 for checks, the rest for webhook deliveries and an alert email), and at most 2 pages of one site per run.
   - That's about 900 routine checks a day. When the chosen frequency can't cover every destination, the interval stretches automatically: daily at 900 destinations, every 5 days at 4,500.
   - They write at most about 1,200 D1 rows a day, which is fine on Free with thousands of links.
+  - Links with a **backup destination** switch to it or back as checks find their destination down or working again. A run switches at most 2 such links on Free (Paid: 100), and the rest follow in the next run. Each switch is one KV write.
 - **Websites** on Free: the 02:30 run copies up to 7 days of page, goal and outbound totals to D1 (Paid: 30), the 03:00 run converts 5 payments and retries 2 unmatched ones (Paid: 500 and 300), and each hourly run checks 2 sites for traffic spikes and daily summaries. A website visit is one Analytics Engine data point per pageview or event; sessions and payments are D1 rows.
 - **An admin request** costs one D1 round trip for the session: one query for owners, two in one batch for everyone else.
 - **An API key** costs one D1 read per request, plus at most one write per key per hour for "last used".

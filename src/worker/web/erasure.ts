@@ -158,15 +158,22 @@ async function siteHasEntries(env: Env, siteId: string, now: number): Promise<bo
 /**
  * Whether a browser id may not be used: one lookup of its hash under each secret
  * this install has, on the table's primary key, remembered for a minute. A change
- * made through another isolate reaches this one within that minute.
+ * made through another isolate reaches this one within that minute. A ledger
+ * that can't be read refuses it too: an erased or withdrawn id mustn't come
+ * back because of an error.
  */
 export async function visitorRefused(env: Env, siteId: string, visitorId: string, now: number): Promise<boolean> {
+  return (await visitorStanding(env, siteId, visitorId, now)) !== "ok";
+}
+
+/** visitorRefused, telling an erased or withdrawn id ("refused") from a ledger that couldn't be read ("unknown"). */
+export async function visitorStanding(env: Env, siteId: string, visitorId: string, now: number): Promise<"ok" | "refused" | "unknown"> {
   const key = answerKey(siteId, visitorId);
   const hit = answers.get(key);
-  if (hit && fresh(hit)) return hit.refused;
+  if (hit && fresh(hit)) return hit.refused ? "refused" : "ok";
   try {
     const secrets = secretsOf(env);
-    if (!secrets.length || !(await siteHasEntries(env, siteId, now))) return false;
+    if (!secrets.length || !(await siteHasEntries(env, siteId, now))) return "ok";
     const hashes = await Promise.all(secrets.map((s) => hashOf(s, siteId, { kind: "visitor", value: visitorId })));
     const row = await env.DB.prepare(
       `SELECT 1 AS y FROM erasure_ledger WHERE site_id = ?1 AND kind IN ('visitor', 'withdrawn') AND hash IN (${hashes.map((_, i) => `?${i + 3}`).join(", ")}) AND expires_at > ?2 LIMIT 1`,
@@ -174,14 +181,14 @@ export async function visitorRefused(env: Env, siteId: string, visitorId: string
       .bind(siteId, now, ...hashes)
       .first();
     remember(key, row !== null);
-    return row !== null;
+    return row !== null ? "refused" : "ok";
   } catch (err) {
     console.error(JSON.stringify({ message: "erasure ledger read failed", site: siteId, error: String(err) }));
-    return false;
+    return "unknown";
   }
 }
 
-/** The ids among `refs` that belong to an erased payment. A read failure leaves them all usable. */
+/** The ids among `refs` that belong to an erased payment. A read failure counts them all as erased. */
 export async function erasedReferences(env: Env, siteId: string, refs: string[], now: number): Promise<Set<string>> {
   const found = new Set<string>();
   const secrets = secretsOf(env);
@@ -195,6 +202,7 @@ export async function erasedReferences(env: Env, siteId: string, refs: string[],
     for (const r of results) found.add(owners.get(r.hash)!);
   } catch (err) {
     console.error(JSON.stringify({ message: "erasure ledger read failed", site: siteId, error: String(err) }));
+    return new Set(refs);
   }
   return found;
 }

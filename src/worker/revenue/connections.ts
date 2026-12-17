@@ -181,7 +181,7 @@ export async function checkConnection(env: Env, row: ConnectionRow): Promise<Con
   const refusedLast = row.last_error && (!row.last_event_at || (row.last_error_at ?? 0) > row.last_event_at);
   checks.push(
     refusedLast
-      ? { id: "events", label: "Webhooks", status: "error", detail: `The last webhook was refused: ${row.last_error}` }
+      ? { id: "events", label: "Webhooks", status: "error", detail: `The last webhook was refused: ${(row.last_error ?? "").replace(/^Refused: /, "")}` }
       : row.last_event_at
         ? { id: "events", label: "Webhooks", status: "ok", detail: `The last event arrived ${new Date(row.last_event_at * 1000).toISOString().replace("T", " ").slice(0, 16)} UTC.` }
         : { id: "events", label: "Webhooks", status: "warn", detail: `None received yet. Send a test event from ${info.label}, or make a test purchase.` },

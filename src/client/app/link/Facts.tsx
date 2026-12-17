@@ -140,7 +140,8 @@ export function CheckFact({ link, onMarkBroken }: { link: LinkDTO; onMarkBroken:
           Turn automatic checks on
         </Button>
       ) : null}
-      {link.active && link.monitor && data.scope === "selected" && edits ? (
+      {/* A link with a backup is always checked: the backup needs the checks. */}
+      {link.active && link.monitor && !link.backupUrl && data.scope === "selected" && edits ? (
         <Button size="sm" variant="ghost" onClick={() => setChecks.mutate(false)} loading={setChecks.isPending}>
           Turn automatic checks off
         </Button>
@@ -164,7 +165,12 @@ export function CheckFact({ link, onMarkBroken }: { link: LinkDTO; onMarkBroken:
         <div className="ui-ld-check-text">
           {state && data?.monitored ? <Badge tone={CHECK_TONE[state]}>{STATE_LABEL[state]}</Badge> : null}
           {body}
-          <p className="ui-ld-fact-quiet">Checks only look at the destination. Turning them on or off never changes where visitors go.</p>
+          {link.usingBackup ? <p className="ui-ld-fact-warn">Visitors go to the backup destination until a check finds this one working again.</p> : null}
+          <p className="ui-ld-fact-quiet">
+            {link.backupUrl
+              ? "Checks only look at the destination. While they find it down, visitors go to the backup destination."
+              : "Checks only look at the destination. Turning them on or off never changes where visitors go."}
+          </p>
         </div>
         {actions ? <div className="ui-ld-check-actions">{actions}</div> : null}
       </div>
@@ -265,6 +271,26 @@ export function Facts({
             "Hidden: this link is password-protected, and only people who can edit links see where it goes."
           )}
         </Fact>
+        {link.file || link.bio ? null : (
+          <Fact label="Backup destination" wide>
+            {link.backupUrl ? (
+              <>
+                <a href={link.backupUrl} target="_blank" rel="noreferrer noopener" className="ui-ld-fact-link ui-ld-fact-url">
+                  {link.backupUrl}
+                  <span className="ui-sr"> (opens in a new tab)</span>
+                </a>
+                <span className={link.usingBackup ? "ui-ld-fact-sub ui-ld-fact-warn" : "ui-ld-fact-sub"}>
+                  {link.usingBackup ? "In use now: checks find the destination down." : "Used only while checks find the destination down."}
+                </span>
+                {link.unsafe === "backup" ? (
+                  <span className="ui-ld-fact-sub ui-ld-fact-warn">Listed as malware or phishing by Cloudflare's security service: visitors sent to it see a warning first.</span>
+                ) : null}
+              </>
+            ) : (
+              <span className="ui-ld-fact-quiet">{link.target ? "None" : "Hidden"}</span>
+            )}
+          </Fact>
+        )}
         {link.title ? <Fact label="Title">{link.title}</Fact> : null}
         <Fact label="Tags">
           {link.tags.length ? (

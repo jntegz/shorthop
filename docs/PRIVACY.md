@@ -101,7 +101,9 @@ With **Respect Global Privacy Control** on, visitors who send Global Privacy Con
 
 Withdrawing consent (`shorthop("consent", false)`, or Decline in the built-in banner) clears the browser's ID at once, in every open tab, and the browser starts over without it. It also tells Shorthop, which stops accepting that ID for 90 days. Shorthop records this once per ID, only for an ID the site has seen, and up to a daily number per site (1,000 on Workers Free, 20,000 on Paid). On Workers Free, once the day's budget for website events is spent, it records nothing more that day: the browser's own step still applies, and no events are being stored anyway, but a copy of the old ID used elsewhere wouldn't be refused. What was collected under the ID stays until the site's retention period or an [erasure](#requests-from-visitors-and-customers).
 
-A short link to a tracked site adds a signed `sh_c` parameter to the address, naming the click. The script reads it on the first page, removes it from the address bar, and credits the visit to that link. It holds no personal data and is valid for 7 days.
+A short link to a tracked site adds a signed `sh_c` parameter to the address, naming the click and, for a link that splits visitors between pages, which of them the visitor was sent to. The script reads it on the first page, removes it from the address bar, and credits the visit to that link. It holds no personal data and is valid for 7 days.
+
+A link that splits visitors between pages (an A/B test) picks each visitor's page from a one-way hash of their IP address and browser with a secret and the day's date, so the same person sees the same page all day. The hash is used for that choice only and isn't stored.
 
 ## Payments and customers
 
@@ -109,7 +111,7 @@ With a payment provider connected, its webhooks send each payment. Shorthop keep
 
 Payments are matched to a visit by the reference passed through checkout, the return page after payment, the same customer, an identified email, or checkout timing. That says which visit gets the credit. It says who paid only when your server stands behind it: an email your server reported for the visitor, or a visitor your server named for the payment. A reference on a checkout address can be put there by anyone, so neither it nor a return page ties the buyer's email to that visitor or links them in a privacy request. **Identified emails** come from `shorthop("identify", …)` on your site or from your server's API, stored with the visitor ID and an optional name and user ID. A site can match by email only to identities your server sent.
 
-A short link that goes straight to a hosted checkout (Stripe Payment Links, Lemon Squeezy, Dodo, Creem or Gumroad), on a provider connected to one of your sites, adds a random **checkout reference** to the checkout address. Shorthop keeps it with the link, the source, the country, region and city, and the device, operating system and browser, never an IP address or visitor hash, for 90 days. When the provider's webhook brings the reference back with a payment, the click becomes a visit credited to the link. Paddle, PayPal and FastSpring links can't carry a reference in the address.
+A short link that goes straight to a hosted checkout (Stripe Payment Links, Lemon Squeezy, Dodo, Creem or Gumroad), on a provider connected to one of your sites, adds a random **checkout reference** to the checkout address. Shorthop keeps it with the link, the source, the country, region and city, the device, operating system and browser, and the page of a split the visitor was sent to, never an IP address or visitor hash, for 90 days. When the provider's webhook brings the reference back with a payment, the click becomes a visit credited to the link. Paddle, PayPal and FastSpring links can't carry a reference in the address.
 
 Only people with the **See revenue** permission see payments, revenue and customers.
 

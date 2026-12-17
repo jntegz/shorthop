@@ -25,6 +25,10 @@ export interface PlanLimits {
   unsafeLookups: number;
   /** Links one half-hourly run republishes with a warning after finding them flagged: one KV write each. */
   unsafePublishes: number;
+  /** Links one check run (or Check now) switches to their backup destination or back: one KV write each. */
+  backupPublishes: number;
+  /** Calls a check run (or Check now) keeps back from checkBudget, when any link has a backup: those writes and the three D1 calls around them (syncBackups). */
+  backupReserve: number;
   /** Hosts one save or import request looks up at the security DNS right away; the half-hourly run does the rest. */
   inlineLookups: number;
   /** Webhook deliveries one request attempts right away after an action; the cron sends the rest. */
@@ -83,6 +87,8 @@ export const PAID: PlanLimits = {
   backupCalls: 400,
   unsafeLookups: 20,
   unsafePublishes: 100,
+  backupPublishes: 100,
+  backupReserve: 0,
   inlineLookups: 100,
   deliveriesNow: 10,
   policyPublishes: 200,
@@ -118,6 +124,8 @@ export const FREE: PlanLimits = {
   backupCalls: 40,
   unsafeLookups: 3,
   unsafePublishes: 3,
+  backupPublishes: 2,
+  backupReserve: 5,
   // A full import leaves about ten calls; a link has at most 101 destinations.
   inlineLookups: 8,
   deliveriesNow: 2,

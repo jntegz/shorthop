@@ -34,6 +34,7 @@ export function targetAfterSwitch(to: LinkType, field: TargetField, mainSite: st
 /**
  * Whether people who open the link see the malware warning first. Not on a
  * file link: they get the file, and only its fallback address is flagged
- * (src/worker/redirect.ts).
+ * (src/worker/redirect.ts). A flagged backup warns only while it's in use.
  */
-export const warnsVisitors = (link: Pick<LinkDTO, "unsafe" | "file">): boolean => link.unsafe === "flagged" && !link.file;
+export const warnsVisitors = (link: Pick<LinkDTO, "unsafe" | "file"> & { usingBackup?: boolean }): boolean =>
+  !link.file && (link.unsafe === "flagged" || (link.unsafe === "backup" && link.usingBackup === true));

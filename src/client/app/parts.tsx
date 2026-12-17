@@ -3,6 +3,7 @@
 // trend chart. Generic components live in ui/; the look is in the CSS files.
 
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { BOT_GROUP_HELP, BOT_GROUP_LABEL, botGroupsNote, groupBots } from "../../shared/bots";
 import { utcDate } from "../../shared/dates";
 import type { BreakdownRow, Period, Range } from "../../shared/types";
 import { change, countryName, day, fullNum, languageName, num, pct, sourceLabel } from "../lib/format";
@@ -205,6 +206,32 @@ export function labelOf(kind: Kind, value: string): string {
 export type RowItem = BreakdownItem;
 /** The ranked list with underline bars (ui/data.tsx). */
 export const Rows = BreakdownList;
+
+/** Names that only repeat their group's label: no list of names under it. */
+const SELF_NAMED = new Set(["AI agent", "AI crawler", "Other bot"]);
+const NAMES_SHOWN = 3;
+
+/** Bot hits by kind (link previews, AI agents, search engines…), each with its bots by name under it. */
+export function botItems(rows: BreakdownRow[], total: number): RowItem[] {
+  return groupBots(rows, total).map((g) => {
+    const names = g.names.filter((n) => !SELF_NAMED.has(n.name));
+    const shown = names.slice(0, NAMES_SHOWN).map((n) => `${labelOf("plain", n.name)} ${num(n.bots)}`);
+    const more = names.length - NAMES_SHOWN;
+    return {
+      key: g.group,
+      label: BOT_GROUP_LABEL[g.group],
+      title: BOT_GROUP_HELP[g.group],
+      value: g.bots,
+      sub: shown.length ? `${shown.join(" · ")}${more > 0 ? ` · ${num(more)} more` : ""}` : undefined,
+      quiet: true,
+    };
+  });
+}
+
+/** The bots KPI's note: "120 previews · 30 AI · 50 other", or the plain reminder without bots. */
+export function botsNote(rows: BreakdownRow[] | undefined, total: number): string {
+  return (rows && botGroupsNote(groupBots(rows, total), num)) || "Not counted as clicks";
+}
 
 export function breakdownItems(rows: BreakdownRow[], kind: Kind, metric: "clicks" | "bots" = "clicks"): RowItem[] {
   return rows

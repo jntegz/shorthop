@@ -18,7 +18,7 @@ import { SHORT_ADMIN_PASSWORD } from "../shared/login-policy";
 import { accessConfigured, adminAuthMode, legacyApiToken } from "./auth";
 import { getDefaultUtm, getSetting, nowSec, publish, setSettingStmt, type LinkRow } from "./db";
 import { autoClearDemo } from "./demo";
-import { destinationsOf, hostsOf, safetyOfEach, UNSAFE_FLAGGED, UNSAFE_NONE, UNSAFE_TRUSTED } from "./safety";
+import { destinationGroups, hostsOf, safetyOfEach, UNSAFE_BACKUP, UNSAFE_FLAGGED, UNSAFE_NONE, UNSAFE_TRUSTED, unsafeFrom } from "./safety";
 import { configuredDomains, domainsOf, workersDevAdmin } from "./domains";
 import { runDigest } from "./digest";
 import { pruneHistory } from "./history";
@@ -28,7 +28,7 @@ import { prunePreviewImages } from "./preview";
 import { reencryptSecrets } from "./reencrypt";
 import { secretsFromD1 } from "./secrets";
 import { runRollup, type RollupResult } from "./rollup";
-import { getCheckSettings, runLinkChecks } from "./link-check";
+import { checkNowPruneStmt, getCheckSettings, runLinkChecks } from "./link-check";
 import { pruneApiKeys } from "./users";
 import { checkMilestones, deliver, pruneDeliveries } from "./webhooks";
 import { loginConfig, plainAdminPassword, pruneLoginState } from "./session";
@@ -113,8 +113,8 @@ export async function lastJobRun(db: D1Database, job: Job): Promise<JobRun | nul
 export async function pruneSaltsAndBudget(env: Env, now: Date): Promise<void> {
   for (let attempt = 1; ; attempt++) {
     try {
-      // One batch: one of the run's 50 calls on Workers Free.
-      await env.DB.batch([daySaltPruneStmt(env.DB, utcDate(now)), collectBudgetPruneStmt(env.DB, utcDate(now))]);
+      // One batch: one of the run's 50 calls on Workers Free. Check now's old waits go with it.
+      await env.DB.batch([daySaltPruneStmt(env.DB, utcDate(now)), collectBudgetPruneStmt(env.DB, utcDate(now)), checkNowPruneStmt(env.DB, Math.floor(now.getTime() / 1000))]);
       return;
     } catch (err) {
       if (attempt >= SALT_PRUNE_TRIES) throw err;
@@ -161,17 +161,18 @@ const MAX_CLEAN_HOSTS = 500;
  * every enabled routing variant, each host once, at most `limit` lookups a run.
  * A link is flagged when any of its destinations is (and republished, so
  * visitors are warned; at most `publishes` a run, the rest wait for the next).
- * Links the owner trusts stay trusted. A lookup that fails is no answer: the
+ * One that was flagged and is clean now is republished too, so the warning
+ * goes. Links the owner trusts stay trusted. A lookup that fails is no answer: the
  * link stays unchecked (unsafe_at NULL) and is tried again, after the ones
  * never tried, so a host whose lookup keeps failing can't hold up the rest. A
  * link with more hosts than a run has lookups is finished over several runs.
  * Counts are links.
  */
 export async function checkUnsafeBacklog(env: Env, limit: number, publishes = Number.POSITIVE_INFINITY): Promise<{ checked: number; flagged: number; unknown: number }> {
-  type Row = Pick<LinkRow, "domain" | "slug" | "target" | "routing" | "unsafe">;
+  type Row = Pick<LinkRow, "domain" | "slug" | "target" | "routing" | "backup_url" | "bio" | "unsafe">;
   const [linkRows, settingRows] = await env.DB.batch<Row | { value: string }>([
     env.DB.prepare(
-      `SELECT domain, slug, target, routing, unsafe FROM links WHERE unsafe_at IS NULL
+      `SELECT domain, slug, target, routing, backup_url, bio, unsafe FROM links WHERE unsafe_at IS NULL
        ORDER BY COALESCE(unsafe_tried_at, 0), target, domain, slug LIMIT ${UNSAFE_LINKS_PER_RUN}`,
     ),
     env.DB.prepare("SELECT value FROM settings WHERE key = ?").bind(CLEAN_HOSTS_KEY),
@@ -187,46 +188,61 @@ export async function checkUnsafeBacklog(env: Env, limit: number, publishes = Nu
   }
   const fresh = Object.entries(clean).filter(([, at]) => now - at < CLEAN_HOST_SEC);
 
-  const destinations = results.map((r) => destinationsOf(r.target, r.routing));
-  const { verdicts, looked } = await safetyOfEach(env, destinations, Math.max(0, Math.floor(limit)), new Set(fresh.map(([h]) => h)));
+  // Each link's destinations in use, then its backup by itself (a flagged backup only warns the visitors it gets).
+  const groups = results.map((r) => destinationGroups(r.target, r.routing, r.backup_url, r.bio));
+  const { verdicts: flat, looked } = await safetyOfEach(env, groups.flat(), Math.max(0, Math.floor(limit)), new Set(fresh.map(([h]) => h)));
+  let at = 0;
+  const pairs = groups.map((g) => {
+    const main = flat[at++];
+    return { main, backup: g.length > 1 ? flat[at++] : null };
+  });
 
   const stmts: D1PreparedStatement[] = [];
-  const flagged: [string, string][] = [];
+  /** Links whose record changes: flagged now, or flagged before and clean now. */
+  const republish: [string, string][] = [];
   const waiting = new Set<string>();
   const count = { checked: 0, flagged: 0, unknown: 0 };
   let toPublish = 0;
   results.forEach((r, i) => {
-    const verdict = verdicts[i];
-    if (verdict === "flagged" && r.unsafe !== UNSAFE_TRUSTED && ++toPublish > publishes) return;
-    if (verdict === "pending" || verdict === "unknown") for (const h of hostsOf(destinations[i] ?? [])) waiting.add(h);
-    if (verdict === "pending" || verdict === undefined) return;
-    if (verdict === "unknown") {
+    const { main, backup } = pairs[i]!;
+    const { unsafe, known } = unsafeFrom(main, backup);
+    // Flagged before and clean now (trust taken back, then delisted): its record still warns until published again.
+    const cleared = known && unsafe === UNSAFE_NONE && (r.unsafe === UNSAFE_FLAGGED || r.unsafe === UNSAFE_BACKUP);
+    // Flagged now, or cleared: its record is published again, which a run can only do for a few.
+    if (known && (unsafe !== UNSAFE_NONE || cleared) && r.unsafe !== UNSAFE_TRUSTED && ++toPublish > publishes) return;
+    const waits = (v: typeof main | null) => v === "pending" || v === "unknown";
+    if (!known) for (const h of hostsOf((groups[i] ?? []).flat())) waiting.add(h);
+    // A host not reached yet (pending): the next run goes on with this link, unless what's known already decides it.
+    if (!known && (main === "pending" || backup === "pending" || main === undefined)) return;
+    if (!known && (waits(main) || waits(backup))) {
       count.unknown++;
       stmts.push(env.DB.prepare("UPDATE links SET unsafe_tried_at = ?1 WHERE domain = ?2 AND slug = ?3 AND unsafe_at IS NULL").bind(now, r.domain, r.slug));
       return;
     }
     count.checked++;
-    if (verdict === "flagged") {
+    if (unsafe === UNSAFE_FLAGGED || unsafe === UNSAFE_BACKUP) {
       count.flagged++;
-      flagged.push([r.domain, r.slug]);
+      republish.push([r.domain, r.slug]);
     }
+    if (cleared) republish.push([r.domain, r.slug]);
     // Only while the link still has the destinations looked up.
     stmts.push(
       env.DB.prepare(
         `UPDATE links SET unsafe = CASE WHEN unsafe = ${UNSAFE_TRUSTED} THEN ${UNSAFE_TRUSTED} ELSE ?1 END, unsafe_at = ?2, unsafe_tried_at = NULL
-         WHERE domain = ?3 AND slug = ?4 AND unsafe_at IS NULL AND target = ?5 AND routing IS ?6`,
-      ).bind(verdict === "flagged" ? UNSAFE_FLAGGED : UNSAFE_NONE, now, r.domain, r.slug, r.target, r.routing),
+         WHERE domain = ?3 AND slug = ?4 AND unsafe_at IS NULL AND target = ?5 AND routing IS ?6 AND backup_url IS ?7 AND bio IS ?8`,
+      ).bind(unsafe, now, r.domain, r.slug, r.target, r.routing, r.backup_url ?? null, r.bio ?? null),
     );
   });
   // Clean answers are kept only for links that are still waiting: a finished link needs none.
   const kept = [...fresh, ...[...looked].filter(([, s]) => s === "clean").map(([h]) => [h, now] as [string, number])].filter(([h]) => waiting.has(h));
   if (kept.length || Object.keys(clean).length) stmts.push(setSettingStmt(env.DB, CLEAN_HOSTS_KEY, JSON.stringify(Object.fromEntries(kept.slice(-MAX_CLEAN_HOSTS)))));
   if (stmts.length) await env.DB.batch(stmts);
-  if (flagged.length) {
+  if (republish.length) {
+    // As D1 holds them now; a trusted link has no warning to add or take away.
     const { results: links } = await env.DB.prepare(
-      `SELECT * FROM links WHERE unsafe = ${UNSAFE_FLAGGED} AND (domain, slug) IN (SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?1))`,
+      `SELECT * FROM links WHERE unsafe != ${UNSAFE_TRUSTED} AND (domain, slug) IN (SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?1))`,
     )
-      .bind(JSON.stringify(flagged))
+      .bind(JSON.stringify(republish))
       .all<LinkRow>();
     const defaultUtm = await getDefaultUtm(env.DB);
     await Promise.all(links.map((r) => publish(env, r, defaultUtm)));

@@ -13,7 +13,7 @@ import { linkPath, useLinkLabel } from "../lib/links";
 import { useCan } from "../lib/me";
 import { cn } from "../lib/utils";
 import { buildBuckets, useAccount, useLinkHealth, usePeriod, useRecent, useRevenue, type Metric, type Money, type RevenueState } from "./data";
-import { breakdownItems, Delta, LiveDataLine, NoneValue, moneyShort as fmtMoney, ErrorState, PeriodBar, rangeLabel, ribbonParts, Rows, RowsSkeleton, Skeleton, SourceRibbon, sourceParts, TabbedPanel, TrendBlock, withSwatches, type RowItem } from "./parts";
+import { botItems, botsNote, breakdownItems, Delta, LiveDataLine, NoneValue, moneyShort as fmtMoney, ErrorState, PeriodBar, rangeLabel, ribbonParts, Rows, RowsSkeleton, Skeleton, SourceRibbon, sourceParts, TabbedPanel, TrendBlock, withSwatches, type RowItem } from "./parts";
 import { includesToday, StatsFreshness } from "./hits/freshness";
 import { Button, errorText, StatStrip, StatStripSkeleton, type StatItem } from "./ui";
 import { sitePath } from "../lib/sites";
@@ -149,7 +149,7 @@ export function useKpis(h: Home): Kpi[] | null {
     { id: "clicks", label: "Human clicks", value: count(s.totals.clicks), delta: cmp && <Delta current={cmp.current.clicks} previous={cmp.previous.clicks} />, note: all ? `${pct(s.totals.clicks, all)} of all hits` : h.period.range === "all" ? "No hits yet" : "No hits in this period" },
     { id: "uniques", label: "Unique visitors", value: count(s.totals.uniques), delta: cmp && <Delta current={cmp.current.uniques} previous={cmp.previous.uniques} />, note: "Counted once a day" },
     ...(rev ? [rev] : []),
-    { id: "bots", label: "Bots and previews", value: count(s.totals.bots), delta: cmp && <Delta current={cmp.current.bots} previous={cmp.previous.bots} good={false} />, note: "Not counted as clicks", quiet: true },
+    { id: "bots", label: "Bots and previews", value: count(s.totals.bots), delta: cmp && <Delta current={cmp.current.bots} previous={cmp.previous.bots} good={false} />, note: botsNote(s.dims.bot, s.totals.bots), quiet: true },
   ];
 }
 
@@ -254,8 +254,13 @@ function DimPanel({ h, title, tabs, limit = 8, className, lead, swatch }: { h: H
         const rows = h.s.dims[dim] ?? [];
         const kind = tab === "country" ? "country" : tab === "source" ? "source" : tab === "referrer" ? "referrer" : tab === "device" ? "device" : tab === "language" ? "language" : "plain";
         const metric = tab === "bot" ? "bots" : "clicks";
-        const items = breakdownItems(rows, kind, metric);
-        return <Rows items={tab === "source" && swatch ? withSwatches(items, swatch) : items} limit={limit} unit={metric === "bots" ? "bot hits" : "clicks"} emptyText="Nothing in this period." />;
+        const items = tab === "bot" ? botItems(rows, h.s.totals.bots) : breakdownItems(rows, kind, metric);
+        return (
+          <>
+            <Rows items={tab === "source" && swatch ? withSwatches(items, swatch) : items} limit={limit} unit={metric === "bots" ? "bot hits" : "clicks"} emptyText="Nothing in this period." />
+            {tab === "bot" && items.length ? <p className="ui-panel-foot">Still redirected, never counted as clicks. Hover a kind to see what it covers.</p> : null}
+          </>
+        );
       }}
     />
   );

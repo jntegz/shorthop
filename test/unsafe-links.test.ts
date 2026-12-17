@@ -164,6 +164,21 @@ const state = (slug: string) =>
 const backlog = (limit = 10, publishes?: number, plan: Partial<Env> = {}) => checkUnsafeBacklog({ ...env, ...ON, ...plan } as Env, limit, publishes);
 const importRows = (body: Record<string, unknown>, extra: Partial<Env> = {}) => call(`${API}/import`, json(body), { ...ON, ...extra });
 
+describe("trust taken back", () => {
+  it("drops the warning once the backlog finds the destination clean", async () => {
+    await create("delisted", "https://fine.delisted.example/");
+    // Flagged once and trusted; the host has since been delisted.
+    await env.DB.prepare("UPDATE links SET unsafe = 2 WHERE slug = 'delisted'").run();
+    const res = await call(`${API}/links/sh.example/delisted`, { ...json({ trustDestination: false }), method: "PATCH" }, ON);
+    expect(((await res.json()) as { link: LinkDTO }).link.unsafe).toBe("flagged");
+    expect((await open("delisted")).headers.get("Location")).toBeNull();
+
+    await backlog();
+    expect(await state("delisted")).toMatchObject({ unsafe: 0, looked: 1 });
+    expect((await open("delisted")).headers.get("Location")).toBe("https://fine.delisted.example/");
+  });
+});
+
 describe("unsafe destinations behind routing rules", () => {
   it("flags a new link when only a routed destination is flagged", async () => {
     const res = await call(`${API}/links`, json({ slug: "split", target: "https://fine.rt-create.example/", routing: routed("https://phish.rt-create.example/a") }), ON);
@@ -342,5 +357,117 @@ describe("unsafe destinations in an import", () => {
     await importRows({ mode: "overwrite", rows: [{ slug: "race", target: "https://fine.imp-race.example/new" }] }, { DB });
     expect(await state("race")).toMatchObject({ unsafe: 0, looked: 0 });
     expect(await backlog()).toEqual({ checked: 1, flagged: 1, unknown: 0 });
+  });
+});
+
+describe("an unsafe backup destination", () => {
+  const withBackup = async (slug: string, target: string, backupUrl: string) => {
+    const res = await call(`${API}/links`, json({ slug, target, backupUrl }), ON);
+    expect(res.status).toBe(201);
+    return ((await res.json()) as { link: LinkDTO }).link;
+  };
+  /** As a check run leaves it once the destination is confirmed down: on the backup, and published so. */
+  const onBackup = async (slug: string) => {
+    await env.DB.prepare("UPDATE links SET backup_on = 1 WHERE slug = ?").bind(slug).run();
+    expect((await call(`${API}/resync`, { method: "POST", headers: bearer })).status).toBe(200);
+  };
+
+  it("warns only the visitors sent to it, not everyone while the destination works", async () => {
+    const link = await withBackup("spare", "https://fine.bk-warn.example/", "https://phish.bk-warn.example/");
+    expect(link.unsafe).toBe("backup");
+    expect(await state("spare")).toMatchObject({ unsafe: 3, looked: 1 });
+    const kv = await env.LINKS.get<Record<string, unknown>>("sh.example/spare", "json");
+    expect(kv?.w).toBeUndefined();
+    expect(kv?.wb).toBeUndefined();
+    expect((await open("spare")).headers.get("Location")).toBe("https://fine.bk-warn.example/");
+
+    await onBackup("spare");
+    expect(await env.LINKS.get("sh.example/spare", "json")).toMatchObject({ bk: "https://phish.bk-warn.example/", wb: 1 });
+    const res = await open("spare");
+    expect(res.status).toBe(200);
+    expect(await res.text()).toContain('href="https://phish.bk-warn.example/"');
+  });
+
+  it("still flags the whole link when the destination itself is flagged", async () => {
+    const link = await withBackup("both", "https://phish.bk-both.example/", "https://fine.bk-both.example/");
+    expect(link.unsafe).toBe("flagged");
+    expect(await env.LINKS.get("sh.example/both", "json")).toMatchObject({ w: 1 });
+  });
+
+  it("keeps the backup's flag when an import gives the link a new destination", async () => {
+    await withBackup("moving", "https://fine.bk-imp.example/", "https://phish.bk-imp.example/");
+    expect(await state("moving")).toMatchObject({ unsafe: 3 });
+    await importRows({ mode: "overwrite", rows: [{ slug: "moving", target: "https://fine.bk-imp.example/new" }] });
+    expect(await state("moving")).toMatchObject({ unsafe: 3, looked: 1 });
+    expect(asked).toContain("phish.bk-imp.example");
+  });
+
+  it("is found by the backlog, and trusting it then untrusting it looks again", async () => {
+    await withBackup("later", "https://fine.bk-later.example/", "https://phish.bk-later.example/");
+    await env.DB.prepare("UPDATE links SET unsafe = 0, unsafe_at = NULL WHERE slug = 'later'").run();
+    expect(await backlog()).toMatchObject({ checked: 1, flagged: 1 });
+    expect(await state("later")).toMatchObject({ unsafe: 3, looked: 1 });
+
+    const patch = (body: Record<string, unknown>) => call(`${API}/links/sh.example/later`, { ...json(body), method: "PATCH" }, ON);
+    expect(((await (await patch({ trustDestination: true })).json()) as { link: LinkDTO }).link.unsafe).toBe("trusted");
+    // Which one was flagged isn't kept once trusted: flagged again, and looked up afresh by the backlog.
+    expect(((await (await patch({ trustDestination: false })).json()) as { link: LinkDTO }).link.unsafe).toBe("flagged");
+    expect(await state("later")).toMatchObject({ unsafe: 1, looked: 0 });
+    await backlog();
+    expect(await state("later")).toMatchObject({ unsafe: 3, looked: 1 });
+    // Unticking a flag that wasn't trusted changes nothing.
+    expect(((await (await patch({ trustDestination: false })).json()) as { link: LinkDTO }).link.unsafe).toBe("backup");
+  });
+
+  it("puts a link whose only change is a new backup back at the front of the backlog", async () => {
+    await withBackup("swap", "https://fine.bk-swap.example/", "https://fine.bk-swap.example/spare");
+    await env.DB.prepare("UPDATE links SET unsafe_tried_at = 123 WHERE slug = 'swap'").run();
+    dnsDown = true;
+    const res = await call(`${API}/links/sh.example/swap`, { ...json({ backupUrl: "https://other.bk-swap-new.example/" }), method: "PATCH" }, ON);
+    expect(res.status).toBe(200);
+    expect(await state("swap")).toMatchObject({ looked: 0, tried: 0 });
+  });
+});
+
+describe("a bio page's own buttons", () => {
+  const page = (url: string) => ({ name: "Alex Rivera", text: "", theme: "auto", accent: "#6554c0", avatarKey: null, blocks: [{ label: "My shop", url }] });
+
+  it("are looked up too: a flagged one warns before the page, with a way through to it", async () => {
+    const res = await call(`${API}/links`, json({ slug: "me", target: "https://fine.example.org/", bio: page("https://phish.example.net/shop") }), ON);
+    expect(res.status).toBe(201);
+    expect(((await res.json()) as { link: LinkDTO }).link.unsafe).toBe("flagged");
+
+    const warned = await open("me");
+    const html = await warned.text();
+    expect(html).toContain("Some of the buttons on this page");
+    expect(html).not.toContain("My shop");
+    const through = await call(`${ORIGIN}/me?warned=1`, { headers: { "User-Agent": "Mozilla/5.0 Safari/605.1.15" } }, ON);
+    expect(await through.text()).toContain("My shop");
+  });
+
+  it("count a visitor once, on the page, with the source tag they came with", async () => {
+    const res = await call(`${API}/links`, json({ slug: "me", target: "https://fine.example.org/", bio: page("https://phish.example.net/shop"), maxClicks: 1 }), ON);
+    expect(res.status).toBe(201);
+    const html = await (await call(`${ORIGIN}/me?via=newsletter`, { headers: { "User-Agent": "Mozilla/5.0 Safari/605.1.15" } }, ON)).text();
+    expect(html).toContain("Some of the buttons on this page");
+    expect(html).toContain("/me?via=newsletter&#38;warned=1");
+    // The warning used none of the one click the link allows: the page after it gets it.
+    const through = await call(`${ORIGIN}/me?via=newsletter&warned=1`, { headers: { "User-Agent": "Mozilla/5.0 Safari/605.1.15" } }, ON);
+    expect(await through.text()).toContain("My shop");
+  });
+
+  it("are looked up again when they change, and a clean page shows at once", async () => {
+    await call(`${API}/links`, json({ slug: "me", target: "https://fine.example.org/", bio: page("https://phish.example.net/shop") }), ON);
+    const fixed = await call(`${API}/links/sh.example/me`, { ...json({ bio: page("https://shop.example.org/") }), method: "PATCH" }, ON);
+    expect(fixed.status).toBe(200);
+    expect(((await fixed.json()) as { link: LinkDTO }).link.unsafe).toBeNull();
+    expect(await (await open("me")).text()).toContain("My shop");
+  });
+
+  it("are part of what the half-hourly run looks up", async () => {
+    await call(`${API}/links`, json({ slug: "me", target: "https://fine.example.org/", bio: page("https://phish.example.net/shop") }), { SAFETY_DNS: "off" } as Partial<Env>);
+    await env.DB.prepare("UPDATE links SET unsafe = 0, unsafe_at = NULL WHERE slug = 'me'").run();
+    await checkUnsafeBacklog({ ...env, ...ON } as Env, 10);
+    expect(await env.DB.prepare("SELECT unsafe FROM links WHERE slug = 'me'").first("unsafe")).toBe(1);
   });
 });

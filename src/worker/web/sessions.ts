@@ -193,9 +193,9 @@ export async function touchSession(db: D1Database, c: SessionContext): Promise<S
       .prepare(
         `INSERT INTO web_sessions (id, site_id, visitor_id, started_at, last_seen_at, pageviews, goals, engaged_ms, hostname, entry_path, exit_path,
            referrer_host, source, channel, utm_source, utm_medium, utm_campaign, utm_term, utm_content, link_domain, link_slug,
-           country, region, city, device, os, browser, language, checkout_at, org, continent, timezone, screen, return_visit)
+           country, region, city, device, os, browser, language, checkout_at, org, continent, timezone, screen, return_visit, link_route)
          SELECT ?1, ?2, ?3, ?4, ?4, ?5, ?6, 0, ?7, ?8, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26,
-           ?27, ?28, ?29, ?30, EXISTS (SELECT 1 FROM web_sessions WHERE site_id = ?2 AND visitor_id = ?3)
+           ?27, ?28, ?29, ?30, EXISTS (SELECT 1 FROM web_sessions WHERE site_id = ?2 AND visitor_id = ?3), ?34
          WHERE ?33 = 1 OR ${openId(31)} = ?32`,
       )
       .bind(
@@ -232,6 +232,7 @@ export async function touchSession(db: D1Database, c: SessionContext): Promise<S
         cutoff,
         open?.id ?? "",
         attempt >= START_TRIES ? 1 : 0,
+        a.link?.route ?? "",
       )
       .run();
     // Nothing inserted: another event of this visitor started (or moved) a session meanwhile. Read again.

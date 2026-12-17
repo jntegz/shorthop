@@ -9,7 +9,7 @@ import type { MailSetupDTO, PurgeDomainDTO, SettingsDTO, TurnstileDTO } from "..
 import { aeAvailable } from "../ae";
 import { readCapped } from "../body";
 import { accessConfigured, adminAuthMode, fullTokenScope, seesMisses } from "../auth";
-import { getDefaultUtm, getSetting, nowSec, setSettingStmt, statsSince } from "../db";
+import { claimSlot, getDefaultUtm, getSetting, nowSec, setSettingStmt, statsSince } from "../db";
 import { historyPolicy, saveHistoryPolicy } from "../history";
 import { getDeadLinkPage, saveDeadLinkSettings } from "../dead-link";
 import { aiAvailable } from "../ai";
@@ -38,6 +38,8 @@ import { appVersion } from "../version";
 
 const DIGEST_TEST_KEY = "digest_test_at";
 const DIGEST_TEST_INTERVAL_SEC = 60;
+const TEST_ALERT_KEY = "health_test_alert_at";
+const ROLLUP_KEY = "rollup_manual_at";
 
 /**
  * The System status checks a key or the API token gets the details of: whether
@@ -156,6 +158,9 @@ export const settingsApi = new Hono<AppEnv>()
   })
 
   .post("/rollup", async (c) => {
+    // Each run reads Analytics Engine and writes D1, and keys may call this: one a minute.
+    const wait = await claimSlot(c.env.DB, ROLLUP_KEY, 60);
+    if (wait !== null) return c.json({ error: `The rollup ran less than a minute ago. Try again in ${wait} seconds.` }, 429);
     return c.json(await trackedRollup(c.env));
   })
 
@@ -172,7 +177,12 @@ export const settingsApi = new Hono<AppEnv>()
 
   .get("/version", async (c) => c.json(await appVersion(c.env)))
 
-  .post("/health/test-alert", async (c) => c.json(await checkAndAlert(c.env, new Date(), true)))
+  .post("/health/test-alert", async (c) => {
+    // One test a minute, as for the digest: each sends a real email, and keys may call this.
+    const wait = await claimSlot(c.env.DB, TEST_ALERT_KEY, 60);
+    if (wait !== null) return c.json({ error: `A test was sent less than a minute ago. Try again in ${wait} seconds.` }, 429);
+    return c.json(await checkAndAlert(c.env, new Date(), true));
+  })
 
   // How long deleted links and earlier versions are kept. What a shorter time no longer covers goes at the next daily cleanup.
   .put("/history", validate("json", historySettingsSchema), async (c) => {
@@ -210,12 +220,8 @@ export const settingsApi = new Hono<AppEnv>()
 
   .post("/digest/test", async (c) => {
     // One test a minute: each sends real email (and runs the rollup), and the API token may call this.
-    const now = nowSec();
-    const last = Number((await getSetting(c.env.DB, DIGEST_TEST_KEY)) ?? 0);
-    if (now - last < DIGEST_TEST_INTERVAL_SEC) {
-      return c.json({ error: `A test was sent less than a minute ago. Try again in ${DIGEST_TEST_INTERVAL_SEC - (now - last)} seconds.` }, 429);
-    }
-    await setSettingStmt(c.env.DB, DIGEST_TEST_KEY, String(now)).run();
+    const wait = await claimSlot(c.env.DB, DIGEST_TEST_KEY, DIGEST_TEST_INTERVAL_SEC);
+    if (wait !== null) return c.json({ error: `A test was sent less than a minute ago. Try again in ${wait} seconds.` }, 429);
     const result = await runDigest(c.env, new Date(), true);
     // A test that went through shows the email works again; the next Monday's run records itself.
     if (result.status === "sent") await recordJob(c.env.DB, "digest", true);

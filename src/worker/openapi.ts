@@ -16,6 +16,7 @@ import {
   createLinkSchema,
   createShareSchema,
   exportQuerySchema,
+  redirectExportQuerySchema,
   fetchPreviewSchema,
   importSchema,
   listQuerySchema,
@@ -26,8 +27,9 @@ import {
   updateShareSchema,
   uploadFileQuerySchema,
   utmPresetSchema,
+  linkRoutesQuerySchema,
 } from "../shared/schemas";
-import { apiIdentifySchema, apiPaymentSchema, breakdownQuerySchema, createSiteSchema, eventListQuerySchema, funnelSchema, goalPropsQuerySchema, paymentsQuerySchema, paymentsSearchSchema, peakQuerySchema, siteQuerySchema, updateSiteSchema } from "../shared/sites";
+import { apiEventSchema, apiIdentifySchema, apiPaymentSchema, breakdownQuerySchema, createSiteSchema, eventListQuerySchema, funnelSchema, goalPropsQuerySchema, paymentsQuerySchema, paymentsSearchSchema, peakQuerySchema, siteQuerySchema, updateSiteSchema } from "../shared/sites";
 import { clicksQuerySchema, ipSchema, trackingSchema } from "../shared/tracking";
 import { RULES } from "./permissions";
 
@@ -79,6 +81,7 @@ export const CATALOG: Record<string, Route> = {
   "POST /resync": { tag: "Links", summary: "Republish links to the edge, a page at a time; call again with next until it is null" },
   "GET /export/links.csv": { tag: "Links", summary: "Links as CSV, optionally filtered", query: exportQuerySchema, produces: "text/csv" },
   "GET /export/links.json": { tag: "Links", summary: "Every link with its settings, as import rows (never passwords; click counts need stats.view)" },
+  "GET /export/redirects": { tag: "Links", summary: "Plain links as nginx, Apache, Caddy or _redirects (format=netlify) rules for serving them without this Worker; domain= for one domain. The file's header counts what was left out", query: redirectExportQuerySchema, produces: "text/plain" },
 
   "GET /links/:domain/:slug/shares": { tag: "Sharing", summary: "A link's shared statistics pages" },
   "POST /links/:domain/:slug/shares": { tag: "Sharing", summary: "Share a link's statistics on a read-only page", body: createShareSchema },
@@ -140,6 +143,11 @@ export const CATALOG: Record<string, Route> = {
   "GET /sites": { tag: "Websites", summary: "Tracked websites with visitors and revenue" },
   "POST /sites": { tag: "Websites", summary: "Add a website", body: createSiteSchema },
   "GET /sites/by-link/:domain/:slug": { tag: "Websites", summary: "Revenue a short link brought to your websites" },
+  "GET /sites/by-link/:domain/:slug/routes": {
+    tag: "Websites",
+    summary: "Visits, conversions and sales per smart-routing rule and A/B variant of a short link, from= to= (days); sales and revenue need revenue.view",
+    query: linkRoutesQuerySchema,
+  },
   "GET /sites/:id": { tag: "Websites", summary: "One website's settings" },
   "PATCH /sites/:id": { tag: "Websites", summary: "Change a website's settings", body: updateSiteSchema },
   "DELETE /sites/:id": { tag: "Websites", summary: "Delete a website and all its data" },
@@ -167,6 +175,7 @@ export const CATALOG: Record<string, Route> = {
   "GET /sites/:id/funnels/:funnel/report": { tag: "Websites", summary: "How many visitors reach each step", query: siteQuerySchema },
   "POST /sites/:id/payments": { tag: "Revenue", summary: "Record a payment from your own backend (billing without a provider adapter)", body: apiPaymentSchema },
   "POST /sites/:id/identify": { tag: "Revenue", summary: "Tell who a visitor is, from your own backend", body: apiIdentifySchema },
+  "POST /sites/:id/events": { tag: "Revenue", summary: "Report a conversion (a signup, a lead) for a visit, from your own backend", body: apiEventSchema },
 };
 
 /** Routes left out of the public reference: admin-only settings, people, keys, secrets and other sign-in-only tools. */

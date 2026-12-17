@@ -8,9 +8,9 @@ import { capCount, capReset } from "../click-cap";
 import { hashLinkPassword } from "../link-password";
 import { parseRouting, splitChanged, validateRouting, type RouteRule, type Routing, type RoutingError } from "../../shared/routing";
 import { pullLinks, VendorError } from "../import/vendors";
-import { destinationsOf, safetyOf, safetyOfEach, UNSAFE_FLAGGED, UNSAFE_NONE, UNSAFE_TRUSTED } from "../safety";
+import { destinationGroups, safetyOfEach, UNSAFE_FLAGGED, UNSAFE_NONE, UNSAFE_TRUSTED, unsafeFrom } from "../safety";
 import { bioButtonUrls, parseBio, validateBio, type BioPage } from "../../shared/bio";
-import { deletedQuerySchema, bulkSchema, byTargetQuerySchema, pullSchema, createLinkSchema, exportQuerySchema, importSchema, linkParamSchema, normalizeTags, restoreVersionQuerySchema, tagParamSchema, tagRenameSchema, versionParamSchema, listQuerySchema, resyncQuerySchema, updateLinkSchema } from "../../shared/schemas";
+import { deletedQuerySchema, bulkSchema, byTargetQuerySchema, pullSchema, createLinkSchema, exportQuerySchema, importSchema, redirectExportQuerySchema, linkParamSchema, normalizeTags, restoreVersionQuerySchema, tagParamSchema, tagRenameSchema, versionParamSchema, listQuerySchema, resyncQuerySchema, updateLinkSchema } from "../../shared/schemas";
 import { isCheckProblem, isChecked, MONITOR_DEFAULT, MONITOR_NEVER, MONITOR_ON, type CheckStatus } from "../../shared/link-check";
 import { can, PERMISSION_INFO } from "../../shared/permissions";
 import { generateSlug, validateSlug } from "../../shared/slug";
@@ -27,7 +27,8 @@ import { deletedLink, deletedLinks, getVersion, listVersions, savedVersionStmt, 
 import { clicksByLink } from "../stats-data";
 import { deleteLinkClicksStmts, trackingPolicy } from "../tracking";
 import { fetchNetworkListsOnce, resolveTracking } from "./tracking";
-import { checkedSql, getCheckSettings } from "../link-check";
+import { backupOnFor, backupOnForEach, backupOnStmt, checkedSql, getCheckSettings, hurryCheck } from "../link-check";
+import { redirectFileName, renderRedirects, staticRedirects } from "../redirect-export";
 
 function isUniqueViolation(err: unknown): boolean {
   return /UNIQUE constraint failed|SQLITE_CONSTRAINT/i.test(String(err));
@@ -40,7 +41,7 @@ function dto(c: Context<AppEnv>, row: LinkRow): LinkDTO {
   const tracked = link.tracking && !can(c.get("actor"), "clicks.view") ? { ...link, tracking: { ...link.tracking, ackBy: null } } : link;
   // Clicks counted before an import are statistics too.
   const shown = seesStats(c) ? tracked : { ...tracked, importedClicks: null };
-  return link.protected && !seesProtected(c) ? { ...shown, target: "", notes: "", utmTemplate: null, routing: null, bio: null, file: null } : shown;
+  return link.protected && !seesProtected(c) ? { ...shown, target: "", notes: "", utmTemplate: null, routing: null, bio: null, file: null, backupUrl: null } : shown;
 }
 
 const seesStats = (c: Context<AppEnv>) => can(c.get("actor"), "stats.view");
@@ -98,15 +99,15 @@ const notConfigured = (domain: string) => `domain: "${domain}" is not one of you
 function insertStmt(db: D1Database, r: LinkRow): D1PreparedStatement {
   return db
     .prepare(
-      `INSERT INTO links (domain, slug, target, active, expires_at, utm, utm_template, pass_query, title, tags, notes, source, imported_clicks, broken, replacement, off_redirect, monitor, routing, preview, qr, password_hash, max_clicks, unsafe, unsafe_at, bio, file, tracking, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO links (domain, slug, target, active, expires_at, utm, utm_template, pass_query, title, tags, notes, source, imported_clicks, broken, replacement, off_redirect, monitor, routing, preview, qr, password_hash, max_clicks, unsafe, unsafe_at, bio, file, tracking, backup_url, backup_on, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     // tracking: only a new link created with it on sets it; a restored link starts without (snapshots never carry it).
-    .bind(r.domain, r.slug, r.target, r.active, r.expires_at, r.utm, r.utm_template, r.pass_query, r.title, r.tags, r.notes, r.source, r.imported_clicks, r.broken, r.replacement, r.off_redirect, r.monitor, r.routing, r.preview, r.qr, r.password_hash, r.max_clicks, r.unsafe ?? 0, r.unsafe_at ?? null, r.bio ?? null, r.file ?? null, r.tracking ?? null, r.created_at, r.updated_at);
+    .bind(r.domain, r.slug, r.target, r.active, r.expires_at, r.utm, r.utm_template, r.pass_query, r.title, r.tags, r.notes, r.source, r.imported_clicks, r.broken, r.replacement, r.off_redirect, r.monitor, r.routing, r.preview, r.qr, r.password_hash, r.max_clicks, r.unsafe ?? 0, r.unsafe_at ?? null, r.bio ?? null, r.file ?? null, r.tracking ?? null, r.backup_url ?? null, r.backup_on ?? 0, r.created_at, r.updated_at);
 }
 
 /** What an edit can change on a link, column by column. */
-const EDITED_COLUMNS = ["target", "active", "expires_at", "utm", "utm_template", "pass_query", "title", "tags", "notes", "broken", "replacement", "off_redirect", "monitor", "routing", "preview", "qr", "password_hash", "max_clicks", "bio", "file"] as const satisfies readonly (keyof LinkRow)[];
+const EDITED_COLUMNS = ["target", "active", "expires_at", "utm", "utm_template", "pass_query", "title", "tags", "notes", "broken", "replacement", "off_redirect", "monitor", "routing", "preview", "qr", "password_hash", "max_clicks", "bio", "file", "backup_url", "backup_on"] as const satisfies readonly (keyof LinkRow)[];
 
 const newRev = () => crypto.randomUUID().slice(0, 13);
 
@@ -128,7 +129,7 @@ function updateStmt(db: D1Database, before: LinkRow, r: LinkRow, rev: string, ex
   for (const column of EDITED_COLUMNS) if ((r[column] ?? null) !== (before[column] ?? null)) set(column, r[column] ?? null);
   if ((r.unsafe ?? null) !== (before.unsafe ?? null)) set("unsafe", r.unsafe ?? 0);
   if ((r.unsafe_at ?? null) !== (before.unsafe_at ?? null)) set("unsafe_at", r.unsafe_at ?? null);
-  if (r.target !== before.target || (r.routing ?? null) !== (before.routing ?? null)) sets.push("unsafe_tried_at = NULL");
+  if (r.target !== before.target || (r.routing ?? null) !== (before.routing ?? null) || (r.backup_url ?? null) !== (before.backup_url ?? null) || (r.bio ?? null) !== (before.bio ?? null)) sets.push("unsafe_tried_at = NULL");
   // Saving without a change (to publish again) is no new version.
   if (sets.length) set("rev", rev);
   set("updated_at", r.updated_at);
@@ -237,6 +238,7 @@ function withSnapshot(row: LinkRow, s: Snapshot, now = nowSec()): LinkRow {
     max_clicks: s.max_clicks ?? null,
     bio: s.bio ?? null,
     file: s.file ?? null,
+    backup_url: s.backup_url ?? null,
     updated_at: now,
   };
 }
@@ -263,6 +265,33 @@ function restoreProblem(c: Context<AppEnv>, r: LinkRow): string | null {
     const checked = validateBio(bio, { selfHosts: selfHosts(c.env, c.req.raw) });
     if (!checked.ok) return `This version can't be restored: bio page: ${checked.problems[0]!.message}`;
   }
+  if (r.backup_url) {
+    const backup = normalizeTarget(r.backup_url, { selfHosts: selfHosts(c.env, c.req.raw) });
+    if (!backup.ok) return `This version can't be restored: backupUrl: ${backup.error}`;
+    const problem = backupProblem(r);
+    if (problem) return `This version can't be restored: ${problem}`;
+  }
+  return null;
+}
+
+/** The backup destination to store: unchanged when not sent, null to remove it, otherwise checked like a new destination. */
+function backupFor(c: Context<AppEnv>, input: string | null | undefined, prev: string | null): { ok: true; url: string | null } | { ok: false; error: string } {
+  if (input === undefined) return { ok: true, url: prev };
+  if (input === null || !input.trim()) return { ok: true, url: null };
+  const checked = normalizeTarget(input, { selfHosts: selfHosts(c.env, c.req.raw) });
+  return checked.ok ? { ok: true, url: checked.url } : { ok: false, error: `backupUrl: ${checked.error}` };
+}
+
+/**
+ * What a backup needs from the rest of the link. A link with a backup is
+ * always checked (a link left to the workspace's choice is switched on, here
+ * and on import), since only a check can say the destination is down.
+ */
+function backupProblem(r: Pick<LinkRow, "backup_url" | "target" | "bio" | "file" | "monitor">): string | null {
+  if (!r.backup_url) return null;
+  if (r.bio || r.file) return "backupUrl: A bio page or a file has no destination for a backup to stand in for.";
+  if (r.backup_url === r.target) return "backupUrl: Use a different address from the destination.";
+  if (r.monitor === MONITOR_NEVER) return "backupUrl: This link is set to never be checked, so its backup would never be used. Allow checks first.";
   return null;
 }
 
@@ -312,15 +341,18 @@ async function fileGone(db: D1Database, row: Pick<LinkRow, "file">): Promise<boo
 }
 
 /**
- * Looks a link's destinations up at the security DNS (the target and every
- * enabled routing variant) and sets its flag. A lookup that failed, or a host
- * past the request's lookups, is no answer: unsafe_at stays empty and the
- * cron's backlog looks it up (src/worker/health.ts).
+ * Looks a link's destinations up at the security DNS (the target, every
+ * enabled routing variant and the backup) and sets its flag: a flagged backup
+ * alone only warns the visitors sent to it (UNSAFE_BACKUP). A lookup that
+ * failed, or a host past the request's lookups, is no answer: unsafe_at stays
+ * empty and the cron's backlog looks it up (src/worker/health.ts).
  */
-async function checkSafety(env: Env, row: Pick<LinkRow, "target" | "routing" | "unsafe" | "unsafe_at">): Promise<void> {
-  const safety = await safetyOf(env, destinationsOf(row.target, row.routing), planLimits(env).inlineLookups);
-  row.unsafe = safety === "flagged" ? UNSAFE_FLAGGED : UNSAFE_NONE;
-  row.unsafe_at = safety === "unknown" ? null : nowSec();
+async function checkSafety(env: Env, row: Pick<LinkRow, "target" | "routing" | "backup_url" | "bio" | "unsafe" | "unsafe_at">): Promise<void> {
+  const groups = destinationGroups(row.target, row.routing, row.backup_url, row.bio);
+  const { verdicts } = await safetyOfEach(env, groups, planLimits(env).inlineLookups);
+  const { unsafe, known } = unsafeFrom(verdicts[0], groups.length > 1 ? verdicts[1] : null);
+  row.unsafe = unsafe;
+  row.unsafe_at = known ? nowSec() : null;
 }
 
 /** stat_shares rows that still work (not revoked, not expired), for the links list. */
@@ -400,6 +432,13 @@ function deleteStmts(db: D1Database, domain: string, slug: string, actor: string
     db.prepare("UPDATE stat_shares SET revoked_at = ? WHERE domain = ? AND slug = ? AND revoked_at IS NULL").bind(at, domain, slug),
     // Its click log (Advanced tracking) goes with it: a restored link starts without one.
     ...deleteLinkClicksStmts(db, domain, slug),
+    // And out of the campaign reports that picked it: a link made at this address later wasn't picked.
+    db
+      .prepare(
+        `UPDATE stat_shares SET links = (SELECT json_group_array(value) FROM json_each(stat_shares.links) WHERE value != ?1)
+         WHERE scope = 'set' AND json_valid(links) AND EXISTS (SELECT 1 FROM json_each(stat_shares.links) WHERE value = ?1)`,
+      )
+      .bind(`${domain}/${slug}`),
   ];
 }
 
@@ -569,6 +608,11 @@ export const linksApi = new Hono<AppEnv>()
       if (next.active === r.active && next.tags === r.tags) result.unchanged++;
       else changed.push({ before: r, after: next, rev: newRev() });
     }
+    // Turned on while its destination is down, a link goes straight to its backup; turned off, it stops using it.
+    if ((action === "enable" || action === "disable") && changed.some(({ after }) => after.backup_url || after.backup_on)) {
+      const states = await backupOnForEach(c.env, changed.map(({ after }) => after));
+      changed.forEach(({ after }, i) => (after.backup_on = states[i] ?? 0));
+    }
     let saved: { row: LinkRow; before: LinkRow; after: LinkRow }[] = [];
     if (changed.length) {
       const written = await c.env.DB.batch<LinkRow>(changed.flatMap(({ before, after, rev }) => [updateStmt(c.env.DB, before, after, rev), savedVersionStmt(c.env.DB, after, rev, "update", identity, { at: now })]));
@@ -642,10 +686,12 @@ export const linksApi = new Hono<AppEnv>()
       if (!resolved.ok) return c.json({ error: `tracking: ${resolved.error}`, code: resolved.code }, resolved.status);
       tracking = JSON.stringify(resolved.config);
     }
+    const backup = backupFor(c, body.backupUrl, null);
+    if (!backup.ok) return c.json({ error: backup.error }, 400);
 
     const now = nowSec();
     // Malware or phishing, per Cloudflare's security DNS: saved, but visitors are warned first.
-    const checked = { target: target.url, routing: routing.json } as Pick<LinkRow, "target" | "routing" | "unsafe" | "unsafe_at">;
+    const checked = { target: target.url, routing: routing.json, backup_url: backup.url, bio: bio.json } as Pick<LinkRow, "target" | "routing" | "backup_url" | "bio" | "unsafe" | "unsafe_at">;
     await checkSafety(c.env, checked);
     const base: Omit<LinkRow, "slug"> = {
       domain,
@@ -667,16 +713,22 @@ export const linksApi = new Hono<AppEnv>()
       broken: 0,
       replacement: null,
       off_redirect: null,
-      monitor: body.neverCheck ? MONITOR_NEVER : body.monitor ? MONITOR_ON : MONITOR_DEFAULT,
+      monitor: body.neverCheck ? MONITOR_NEVER : body.monitor || backup.url ? MONITOR_ON : MONITOR_DEFAULT,
       routing: routing.json,
       preview: preview.json,
       qr: null,
       password_hash: body.password ? await hashLinkPassword(c.env, body.password) : null,
       max_clicks: body.maxClicks ?? null,
       tracking,
+      backup_url: backup.url,
+      backup_on: 0,
       created_at: now,
       updated_at: now,
     };
+    const backupError = backupProblem(base);
+    if (backupError) return c.json({ error: backupError }, 400);
+    // Another link may already have found this destination down.
+    if (base.backup_url) base.backup_on = await backupOnFor(c.env, base);
 
     const custom = body.slug?.trim();
     if (custom) {
@@ -707,6 +759,7 @@ export const linksApi = new Hono<AppEnv>()
       console.error(JSON.stringify({ message: "kv publish failed", domain: row.domain, slug: row.slug, error: String(err) }));
       return c.json({ error: PUBLISH_FAILED, link: dto(c, row) }, 502);
     }
+    if (row.backup_url) await hurryCheck(c.env, row.target);
     await emit(c.env, "link.created", { link: linkPayload(row) }, { ctx: c.executionCtx });
     const link = dto(c, row);
     if (c.req.query("format") === "text") return c.text(link.shortUrl, 201);
@@ -801,10 +854,26 @@ export const linksApi = new Hono<AppEnv>()
       next.off_redirect = o === "home" ? OFF_HOME : o ? linkKey(o.domain, o.slug) : null;
     }
 
+    const backup = backupFor(c, body.backupUrl, row.backup_url ?? null);
+    if (!backup.ok) return c.json({ error: backup.error }, 400);
+    next.backup_url = backup.url;
+    // Only a check can say the destination is down: a link with a backup is always checked.
+    if (next.backup_url && next.monitor === MONITOR_DEFAULT) next.monitor = MONITOR_ON;
+    const backupError = backupProblem(next);
+    if (backupError) return c.json({ error: backupError }, 400);
+    if (next.backup_url || row.backup_on) next.backup_on = await backupOnFor(c.env, next);
+    const hurry = Boolean(next.backup_url) && (next.backup_url !== row.backup_url || next.target !== row.target);
+
     // New destinations are looked up again; trusting a flagged one is the owner's call.
-    const destinationsChanged = next.target !== row.target || next.routing !== row.routing;
+    const destinationsChanged =
+      next.target !== row.target || next.routing !== row.routing || (next.backup_url ?? null) !== (row.backup_url ?? null) || (next.bio ?? null) !== (row.bio ?? null);
     if (destinationsChanged) await checkSafety(c.env, next);
-    if (body.trustDestination !== undefined && (next.unsafe ?? 0) !== UNSAFE_NONE) next.unsafe = body.trustDestination ? UNSAFE_TRUSTED : UNSAFE_FLAGGED;
+    if (body.trustDestination === true && (next.unsafe ?? 0) !== UNSAFE_NONE) next.unsafe = UNSAFE_TRUSTED;
+    // Trusted no longer: flagged again, and looked up afresh, since which destination was flagged wasn't kept.
+    if (body.trustDestination === false && next.unsafe === UNSAFE_TRUSTED) {
+      next.unsafe = UNSAFE_FLAGGED;
+      next.unsafe_at = null;
+    }
     const unsafeChanged = (next.unsafe ?? 0) !== (row.unsafe ?? 0);
 
     // A new limit counts from now; changing an existing one keeps the count.
@@ -813,6 +882,7 @@ export const linksApi = new Hono<AppEnv>()
     return saveEdit(c, row, next, changed ? { action: "update" } : null, {
       expected: body.version,
       onSaved: async (saved) => {
+        if (hurry) await hurryCheck(c.env, saved.target);
         if (changed) await emit(c.env, "link.updated", { link: linkPayload(saved), changes: changedFields(row, next) }, { ctx: c.executionCtx });
       },
     });
@@ -870,7 +940,7 @@ export const linksApi = new Hono<AppEnv>()
             ...v.snapshot,
             // Each version remembers the clicks imported with the link: statistics, like the link's own.
             imported_clicks: seesStats(c) ? v.snapshot.imported_clicks : null,
-            ...(secret ? { target: "", notes: "", utm_template: null, routing: null, bio: null, file: null } : {}),
+            ...(secret ? { target: "", notes: "", utm_template: null, routing: null, bio: null, file: null, backup_url: null } : {}),
           },
         };
       }),
@@ -897,7 +967,9 @@ export const linksApi = new Hono<AppEnv>()
     const refusedTag = await refusedTags(c, addedTags(row.tags, next.tags));
     if (refusedTag) return c.json({ error: refusedTag, code: "forbidden" }, 403);
     // An older destination is looked up again, as a saved change would be: a flag or "trusted anyway" was about the current one.
-    if (next.target !== row.target || next.routing !== row.routing) await checkSafety(c.env, next);
+    if (next.target !== row.target || next.routing !== row.routing || (next.backup_url ?? null) !== (row.backup_url ?? null) || (next.bio ?? null) !== (row.bio ?? null)) await checkSafety(c.env, next);
+    // Whether it uses its backup is worked out for what it becomes, not carried over.
+    next.backup_on = next.backup_url || row.backup_on ? await backupOnFor(c.env, next) : 0;
     return saveEdit(c, row, next, { action: "restore", restoredFrom: id }, {
       onSaved: async (saved) => {
         await emit(c.env, "link.updated", { link: linkPayload(saved), changes: changedFields(row, next), restored_version: id }, { ctx: c.executionCtx });
@@ -953,6 +1025,7 @@ export const linksApi = new Hono<AppEnv>()
     if (refusedTag) return c.json({ error: refusedTag, code: "forbidden" }, 403);
     // Looked up as a new link would be: what was known when it was deleted may no longer hold.
     await checkSafety(c.env, row);
+    row.backup_on = row.backup_url ? await backupOnFor(c.env, row) : 0;
     try {
       await c.env.DB.batch([insertStmt(c.env.DB, row), versionStmt(c.env.DB, row, "restore", c.get("identity"), { at: now, restoredFrom: gone.versionId })]);
     } catch (err) {
@@ -1014,15 +1087,17 @@ export const linksApi = new Hono<AppEnv>()
     const withLinkState = new Set<string>();
     /** Rows that say whether the link serves a file this workspace has; the others leave an existing link's file alone. */
     const withFile = new Set<string>();
+    /** The backup destination of rows whose file says (null: none); the others leave an existing link's alone. */
+    const backups = new Map<string, string | null>();
     const domainFor = (r: (typeof rows)[number]) => r.domain || fallbackDomain;
 
     const { results: existing } = await c.env.DB.prepare(
-      `SELECT json_extract(j.value, '$[0]') AS domain, json_extract(j.value, '$[1]') AS wanted, l.slug, l.target, l.routing, l.file, l.password_hash IS NOT NULL AS has_password
+      `SELECT json_extract(j.value, '$[0]') AS domain, json_extract(j.value, '$[1]') AS wanted, l.slug, l.target, l.routing, l.file, l.bio, l.backup_url, l.monitor, l.password_hash IS NOT NULL AS has_password
        FROM json_each(?1) j
        JOIN links l ON l.domain = json_extract(j.value, '$[0]') AND l.slug = json_extract(j.value, '$[1]') COLLATE NOCASE`,
     )
       .bind(JSON.stringify(rows.map((r) => [domainFor(r), r.slug])))
-      .all<{ domain: string; wanted: string; slug: string; target: string; routing: string | null; file: string | null; has_password: number }>();
+      .all<{ domain: string; wanted: string; slug: string; target: string; routing: string | null; file: string | null; bio: string | null; backup_url: string | null; monitor: number; has_password: number }>();
     /** The links an overwrite would replace, as they are now. */
     const before = new Map(existing.filter((e) => e.wanted === e.slug).map((e) => [linkKey(e.domain, e.slug), e]));
     const exact = new Set(before.keys());
@@ -1144,6 +1219,32 @@ export const linksApi = new Hono<AppEnv>()
           fail("offRedirect: A link can't send visitors to itself.");
           continue;
         }
+        let backupUrl: string | null = null;
+        if (cfg.backupUrl) {
+          const b = normalizeTarget(cfg.backupUrl, { selfHosts: own });
+          if (!b.ok) {
+            fail(`backupUrl: ${b.error}`);
+            continue;
+          }
+          backupUrl = b.url;
+          // Checked against what the link ends up as: an overwrite that doesn't say keeps the link's own page, file and checks (the upsert below).
+          const old = exists && mode === "overwrite" ? before.get(key) : undefined;
+          const setsState = [cfg.bio, cfg.broken, cfg.replacement, cfg.offRedirect, cfg.monitor, cfg.neverCheck].some((v) => v !== undefined);
+          const endBio = old && !setsState ? (withFile.has(key) && file ? null : old.bio) : bio;
+          const endFile = old && !withFile.has(key) ? (setsState && bio ? null : old.file) : file;
+          const endMonitor = old && !setsState ? old.monitor : cfg.neverCheck ? MONITOR_NEVER : MONITOR_ON;
+          const problem = backupProblem({ backup_url: backupUrl, target: target.url, bio: endBio, file: endFile, monitor: endMonitor });
+          if (problem) {
+            fail(problem);
+            continue;
+          }
+        }
+        if (cfg.backupUrl !== undefined) backups.set(key, backupUrl);
+        // A backup the file doesn't mention stays, but only checks can use it: a file that turns checks off takes it away.
+        else if (exists && mode === "overwrite" && cfg.neverCheck && before.get(key)?.backup_url) {
+          backups.set(key, null);
+          notes.push("Its backup destination was removed: the file sets the link never to be checked, and a backup is only used after a check.");
+        }
         routing = rt.json;
         preview = pv.json;
         if ([cfg.bio, cfg.broken, cfg.replacement, cfg.offRedirect, cfg.monitor, cfg.neverCheck].some((v) => v !== undefined)) withLinkState.add(key);
@@ -1200,20 +1301,30 @@ export const linksApi = new Hono<AppEnv>()
         const old = before.get(key);
         // An overwrite without settings keeps the link's routing: those destinations stay in use.
         const routing = old && !withConfig.has(key) ? old.routing : r.routing;
-        return { routing, urls: !old || old.target !== r.target || old.routing !== routing ? destinationsOf(r.target, routing) : null };
+        // And the backup the link ends up with, so a new destination's answer covers it too.
+        const backup = backups.has(key) ? backups.get(key) : (old?.backup_url ?? null);
+        // A bio page's buttons are destinations too: the page it ends up with.
+        const bio = old && !withLinkState.has(key) ? old.bio : (r.bio ?? null);
+        const changed = !old || old.target !== r.target || old.routing !== routing || (old.bio ?? null) !== bio;
+        return { routing, groups: changed ? destinationGroups(r.target, routing, backup, bio) : null };
       });
-      const { verdicts } = await safetyOfEach(c.env, lookups.flatMap((l) => (l.urls ? [l.urls] : [])), planLimits(c.env).inlineLookups);
+      const { verdicts } = await safetyOfEach(c.env, lookups.flatMap((l) => l.groups ?? []), planLimits(c.env).inlineLookups);
       let looked = 0;
-      const safety = lookups.map((l) => (l.urls ? verdicts[looked++] : undefined));
+      const safety = lookups.map((l) => {
+        if (!l.groups) return undefined;
+        const main = verdicts[looked++];
+        return unsafeFrom(main, l.groups.length > 1 ? verdicts[looked++] : null);
+      });
       // A changed destination's old flag (or "trusted anyway") doesn't carry over. The answer looked up is used
       // only while the link still has the routing it was looked up with (?32); otherwise the backlog decides.
-      const DESTINATIONS_CHANGED = "(links.target != excluded.target OR (?31 = 1 AND links.routing IS NOT excluded.routing))";
+      const DESTINATIONS_CHANGED = "(links.target != excluded.target OR (?31 = 1 AND links.routing IS NOT excluded.routing) OR (?33 = 1 AND links.bio IS NOT excluded.bio))";
       const LOOKED_UP = "(?31 = 1 OR links.routing IS ?32)";
       const fromConfig = (col: string) => `${col} = CASE WHEN ?31 = 1 THEN excluded.${col} ELSE links.${col} END`;
       const fromLinkState = (col: string) => `${col} = CASE WHEN ?33 = 1 THEN excluded.${col} ELSE links.${col} END`;
       const onConflict =
         mode === "overwrite"
           ? `DO UPDATE SET target = excluded.target, title = COALESCE(excluded.title, links.title),
+           backup_on = CASE WHEN links.target = excluded.target THEN links.backup_on ELSE 0 END,
            imported_clicks = COALESCE(excluded.imported_clicks, links.imported_clicks), source = 'import',
            import_from = COALESCE(excluded.import_from, links.import_from),
            unsafe = CASE WHEN NOT ${DESTINATIONS_CHANGED} THEN links.unsafe WHEN ${LOOKED_UP} THEN excluded.unsafe ELSE 0 END,
@@ -1257,8 +1368,8 @@ export const linksApi = new Hono<AppEnv>()
             r.import_from ?? null,
             r.created_at,
             r.updated_at,
-            safety[i] === "flagged" ? UNSAFE_FLAGGED : UNSAFE_NONE,
-            safety[i] === "flagged" || safety[i] === "clean" ? now : null,
+            safety[i]?.unsafe ?? UNSAFE_NONE,
+            safety[i]?.known ? now : null,
             r.rev ?? null,
             r.cap_since ?? null,
             r.bio ?? null,
@@ -1272,6 +1383,34 @@ export const linksApi = new Hono<AppEnv>()
               : []),
           ),
         ),
+        // Backups, before the versions so they're in them, on the rows this import wrote. A link with one is always
+        // checked; a new backup is looked up at the security DNS by the cron's backlog (src/worker/health.ts).
+        ...valid.flatMap((r) => {
+          const b = backups.get(linkKey(r.domain, r.slug));
+          if (b === undefined) return [];
+          return [
+            c.env.DB.prepare(
+              `UPDATE links SET unsafe_at = CASE WHEN backup_url IS ?3 THEN unsafe_at ELSE NULL END,
+                 unsafe_tried_at = CASE WHEN backup_url IS ?3 THEN unsafe_tried_at ELSE NULL END, backup_url = ?3
+               WHERE domain = ?1 AND slug = ?2 AND source = 'import' AND updated_at = ?4`,
+            ).bind(r.domain, r.slug, b, now),
+          ];
+        }),
+        // An overwrite that made a link a bio page or a file leaves it no destination for a backup to stand in for,
+        // and one set never to be checked could never use it.
+        c.env.DB.prepare(
+          `UPDATE links SET backup_url = NULL, backup_on = 0, unsafe_at = NULL
+           WHERE (domain, slug) IN (SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?1))
+             AND source = 'import' AND updated_at = ?2 AND backup_url IS NOT NULL AND (bio IS NOT NULL OR file IS NOT NULL OR monitor = ${MONITOR_NEVER})`,
+        ).bind(keysJson, now),
+        // A link with a backup is always checked, the one it had before included: only a check can say the destination is down.
+        c.env.DB.prepare(
+          `UPDATE links SET monitor = ${MONITOR_ON}
+           WHERE (domain, slug) IN (SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?1))
+             AND source = 'import' AND updated_at = ?2 AND backup_url IS NOT NULL AND monitor = ${MONITOR_DEFAULT}`,
+        ).bind(keysJson, now),
+        // Whether each uses its backup, for what it is now (turned on or off, a new destination, checks on or off).
+        backupOnStmt(c.env.DB, keysJson, now),
         // A version per imported link, with what D1 now holds (an overwrite keeps the link's other settings).
         // Only rows this import wrote: a link created meanwhile in skip mode isn't one.
         c.env.DB.prepare(
@@ -1382,7 +1521,7 @@ export const linksApi = new Hono<AppEnv>()
     };
     const secret = (r: LinkRow) => hide && Boolean(r.password_hash);
     const body = csv([
-      ["domain", "slug", "short_url", "target", "active", "expires_at", "utm", "utm_template", "pass_query", "title", "tags", "notes", "source", "imported_clicks", "created_at", "updated_at", "broken", "replacement", "monitor", "routing", "preview", "qr", "password_protected", "max_clicks", "off_redirect", "file"],
+      ["domain", "slug", "short_url", "target", "active", "expires_at", "utm", "utm_template", "pass_query", "title", "tags", "notes", "source", "imported_clicks", "created_at", "updated_at", "broken", "replacement", "monitor", "routing", "preview", "qr", "password_protected", "max_clicks", "off_redirect", "file", "backup_url"],
       ...results.map((r) => [
         r.domain,
         r.slug,
@@ -1410,6 +1549,7 @@ export const linksApi = new Hono<AppEnv>()
         r.max_clicks,
         r.off_redirect,
         secret(r) ? null : (parseFile(r.file)?.name ?? null),
+        secret(r) ? null : (r.backup_url ?? null),
       ]),
     ]);
     return c.body(body, 200, {
@@ -1460,6 +1600,7 @@ export const linksApi = new Hono<AppEnv>()
           offRedirect: r.off_redirect === OFF_HOME ? "home" : splitKey(r.off_redirect),
           monitor: r.monitor === MONITOR_ON,
           neverCheck: r.monitor === MONITOR_NEVER,
+          backupUrl: r.backup_url ?? null,
           passwordProtected: r.password_hash !== null,
         },
       };
@@ -1468,5 +1609,27 @@ export const linksApi = new Hono<AppEnv>()
     return c.body(body, 200, {
       "Content-Type": "application/json; charset=utf-8",
       "Content-Disposition": `attachment; filename="shorthop-links-${new Date().toISOString().slice(0, 10)}.json"`,
+    });
+  })
+
+  /**
+   * The links a plain web server can redirect without this Worker, as nginx,
+   * Apache, Caddy or _redirects rules, with a header counting what was left
+   * out and why (src/worker/redirect-export.ts).
+   */
+  .get("/export/redirects", validate("query", redirectExportQuerySchema), async (c) => {
+    const { format, domain } = c.req.valid("query");
+    const [{ results }, defaultUtm] = await Promise.all([
+      c.env.DB.prepare(`SELECT * FROM links${domain ? " WHERE domain = ?1" : ""}`)
+        .bind(...(domain ? [domain] : []))
+        .all<LinkRow>(),
+      getDefaultUtm(c.env.DB),
+    ]);
+    const now = new Date();
+    const set = staticRedirects(results, defaultUtm, Math.floor(now.getTime() / 1000));
+    const body = renderRedirects(format, set, domain ?? new URL(c.req.url).host, now.toISOString());
+    return c.body(body, 200, {
+      "Content-Type": "text/plain; charset=utf-8",
+      "Content-Disposition": `attachment; filename="${redirectFileName(format, now.toISOString().slice(0, 10))}"`,
     });
   });

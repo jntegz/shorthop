@@ -49,8 +49,11 @@ export interface LinkDTO {
   importedClicks: number | null;
   /** Imported links: where from (null for links made here, and for older imports without a record). */
   importFrom: ImportSource | null;
-  /** Cloudflare's security DNS flags the destination ("flagged": visitors are warned), or the owner trusts it anyway. */
-  unsafe: "flagged" | "trusted" | null;
+  /**
+   * Cloudflare's security DNS flags the destination ("flagged": visitors are warned), or the owner trusts it anyway.
+   * "backup": only the backup destination is flagged; visitors are warned when they're sent to it.
+   */
+  unsafe: "flagged" | "trusted" | "backup" | null;
   /** A link-in-bio page shown instead of redirecting; null for an ordinary link. */
   bio: BioPage | null;
   /** An uploaded file served instead of redirecting; null for an ordinary link. */
@@ -79,6 +82,10 @@ export interface LinkDTO {
   version: string;
   /** Advanced tracking (a click log with every detail, optionally IP addresses); null when off. */
   tracking: TrackingConfig | null;
+  /** Where people go while destination checks find the target down; null for none. */
+  backupUrl: string | null;
+  /** The target is confirmed down, so people are sent to backupUrl right now. */
+  usingBackup: boolean;
   createdAt: number;
   updatedAt: number;
 }
@@ -144,8 +151,12 @@ export interface TargetCheckDTO {
   /** When the state last changed. */
   since: number | null;
   nextAt: number | null;
-  /** The links that lead there. `part`: as their destination, by a smart-routing rule, or from a bio page (a button, or the page's fallback). */
-  links: { domain: string; slug: string; title: string | null; part: "target" | "routing" | "bio" }[];
+  /**
+   * The links that lead there. `part`: as their destination, by a smart-routing rule, or from a bio page (a button, or the page's fallback).
+   * `backup`, for a link's own destination: "used" while visitors go to the link's backup destination instead, "ready" when it has one, otherwise null.
+   * `hasBackup`: the link has a backup destination, whichever part leads here (turning its checks off must remove it).
+   */
+  links: { domain: string; slug: string; title: string | null; part: "target" | "routing" | "bio"; backup: "ready" | "used" | null; hasBackup: boolean }[];
 }
 
 export interface LinkChecksDTO {
@@ -237,6 +248,8 @@ export interface WebhookDTO {
   secretReadable: boolean;
   /** Deliveries waiting for a retry. */
   retrying: number;
+  /** It carries events this person may not see: url is only its origin. */
+  urlHidden?: boolean;
   /** Deliveries given up on in the last 7 days. */
   failedRecent: number;
   last: { ok: boolean; httpStatus: number | null; at: number; error: string | null } | null;
@@ -582,6 +595,8 @@ export interface MeDTO {
     codeMode: boolean;
     /** Which links Link health checks (the link form explains its switches by it). */
     checkScope: CheckScope;
+    /** Automatic checking is activated on Link health: without it a backup destination is never used. */
+    checksEnabled: boolean;
     /** How many days a deleted link can be brought back; null: for good. */
     deletedDays: number | null;
     /** Where "the main site" sends visitors (FALLBACK_URL). */

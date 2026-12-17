@@ -22,6 +22,7 @@ export const HISTORY_FIELDS = [
   "utm_template",
   "pass_query",
   "monitor",
+  "backup_url",
   "tags",
   "notes",
   "bio",
@@ -59,6 +60,8 @@ export interface Snapshot {
   bio?: string | null;
   /** Uploaded file JSON, or null. Versions saved before file links existed lack it. */
   file?: string | null;
+  /** The backup destination, or null. Versions saved before backups existed lack it. */
+  backup_url?: string | null;
 }
 
 /** What's stored: the restorable fields plus what re-creating a deleted link needs. */
@@ -183,6 +186,7 @@ export function snapshotOfLink(l: LinkDTO): Snapshot {
     file: l.file ? JSON.stringify(l.file) : null,
     // Compared by what they say (diffSnapshots), so the order of the keys doesn't matter.
     bio: l.bio ? JSON.stringify(l.bio) : null,
+    backup_url: l.backupUrl,
   };
 }
 
@@ -209,6 +213,7 @@ export function snapshotOf<T extends StoredSnapshot>(row: T): StoredSnapshot {
     max_clicks: row.max_clicks ?? null,
     bio: row.bio ?? null,
     file: row.file ?? null,
+    backup_url: row.backup_url ?? null,
     source: row.source,
     imported_clicks: row.imported_clicks,
     created_at: row.created_at,
@@ -234,6 +239,7 @@ export const FIELD_LABEL: Record<HistoryField, string> = {
   utm_template: "UTM template",
   pass_query: "Pass query parameters",
   monitor: "Destination checks",
+  backup_url: "Backup destination",
   tags: "Tags",
   notes: "Notes",
 };

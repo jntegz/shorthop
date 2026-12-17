@@ -16,6 +16,8 @@
 import { linkLabel } from "../shared/domains";
 import { escapeHtml } from "../shared/html";
 import {
+  BACKUP_OK_INTERVAL,
+  BACKUP_RETRY_AFTER,
   BLOCKED_INTERVAL,
   CHECK_SCOPES,
   CHECK_TIMEOUT_MS,
@@ -46,7 +48,7 @@ import {
 } from "../shared/link-check";
 import { CHECK_RUNS_PER_DAY } from "../shared/schedule";
 import type { CheckSettings, LinkChecksDTO, TargetCheckDTO } from "../shared/types";
-import { getSetting, nowSec, setSettingStmt } from "./db";
+import { DEFAULT_UTM_FALLBACK, dropFromKv, getSetting, nowSec, publish, publishLatest, samePublished, setSettingStmt, type LinkRow } from "./db";
 import { domainsOf } from "./domains";
 import { MailerError, mailerStatus, sendMail, withMailSettings } from "./mailer";
 import { planLimits } from "./plan";
@@ -75,18 +77,39 @@ export const DEFAULT_CHECK_SETTINGS: CheckSettings = { enabled: false, notify: t
 
 const validEvery = (h: unknown): h is number => Number.isInteger(h) && (h as number) >= MIN_EVERY_HOURS && (h as number) <= MAX_EVERY_HOURS;
 
-export async function getCheckSettings(db: D1Database): Promise<CheckSettings> {
+/** The settings, and what the worker keeps beside them. */
+export interface CheckState extends CheckSettings {
+  /**
+   * When automatic checking was last turned on. A status from before then is
+   * too old to send anyone to a backup: the destination may have been fixed
+   * while nothing checked it. 0: on since before this was kept.
+   */
+  onSince: number;
+}
+
+/** The saved settings with onSince: what syncBackups and backupOnFor need. */
+export async function getCheckState(db: D1Database): Promise<CheckState> {
+  return parseCheckState(await getSetting(db, SETTINGS_KEY));
+}
+
+function parseCheckState(raw: string | null): CheckState {
   try {
-    const saved = JSON.parse((await getSetting(db, SETTINGS_KEY)) ?? "{}") as Partial<CheckSettings>;
+    const saved = JSON.parse(raw ?? "{}") as Partial<CheckState>;
     return {
       enabled: typeof saved.enabled === "boolean" ? saved.enabled : DEFAULT_CHECK_SETTINGS.enabled,
       notify: typeof saved.notify === "boolean" ? saved.notify : DEFAULT_CHECK_SETTINGS.notify,
       everyHours: validEvery(saved.everyHours) ? saved.everyHours : DEFAULT_CHECK_SETTINGS.everyHours,
       scope: CHECK_SCOPES.includes(saved.scope as CheckScope) ? (saved.scope as CheckScope) : DEFAULT_CHECK_SETTINGS.scope,
+      onSince: Number.isInteger(saved.onSince) ? (saved.onSince as number) : 0,
     };
   } catch {
-    return { ...DEFAULT_CHECK_SETTINGS };
+    return { ...DEFAULT_CHECK_SETTINGS, onSince: 0 };
   }
+}
+
+export async function getCheckSettings(db: D1Database): Promise<CheckSettings> {
+  const { onSince: _, ...settings } = await getCheckState(db);
+  return settings;
 }
 
 /**
@@ -97,27 +120,32 @@ export async function getCheckSettings(db: D1Database): Promise<CheckSettings> {
  */
 export async function saveCheckSettings(env: Env, input: Partial<CheckSettings>): Promise<CheckSettings> {
   const db = env.DB;
-  const prev = await getCheckSettings(db);
+  const prev = await getCheckState(db);
   const next: CheckSettings = {
     enabled: input.enabled ?? prev.enabled,
     notify: input.notify ?? prev.notify,
     everyHours: input.everyHours ?? prev.everyHours,
     scope: input.scope ?? prev.scope,
   };
-  const writes = [setSettingStmt(db, SETTINGS_KEY, JSON.stringify(next))];
+  // Turned on: what was found while it was off doesn't count for backups until checked again.
+  const state: CheckState = { ...next, onSince: next.enabled && !prev.enabled ? nowSec() : prev.onSince };
+  const writes = [setSettingStmt(db, SETTINGS_KEY, JSON.stringify(state))];
   // A new scope changes how many destinations share the schedule.
   if (next.everyHours !== prev.everyHours || next.scope !== prev.scope) {
     const { okInterval } = await schedule(env, nowSec(), next);
     writes.push(
       db
         .prepare(
-          `UPDATE target_checks SET next_at = checked_at + CASE WHEN status = 'blocked' THEN MAX(?2, ?1) ELSE ?1 END + abs(random()) % ?3
+          `UPDATE target_checks SET next_at = checked_at + CASE WHEN status = 'blocked' THEN MAX(?2, ?1)
+             WHEN target IN (SELECT target FROM links WHERE backup_url IS NOT NULL) THEN MIN(?1, ?4) ELSE ?1 END + abs(random()) % ?3
            WHERE status IN ('ok', 'blocked')`,
         )
-        .bind(okInterval, BLOCKED_INTERVAL, JITTER_SEC),
+        .bind(okInterval, BLOCKED_INTERVAL, JITTER_SEC, BACKUP_OK_INTERVAL),
     );
   }
   await db.batch(writes);
+  // Off, or fewer links checked: backups that no check would end are ended now.
+  if (next.enabled !== prev.enabled || next.scope !== prev.scope) await syncBackups(env, state, planLimits(env).backupPublishes);
   return next;
 }
 
@@ -268,11 +296,231 @@ export interface CheckRunResult {
   recovered: string[];
 }
 
+interface Schedule {
+  destinations: number;
+  okInterval: number;
+  /** Targets of links with a backup (or still marked as using one): checked more often. */
+  backupTargets: Set<string>;
+  /** Whether syncBackups has work: a link with a backup, or links a stopped call left noted (PENDING_KEY), such as one deleted meanwhile. */
+  syncDue: boolean;
+}
+
 /** Distinct destinations that are checked, and how often a working one is: the chosen frequency, stretched for large collections. */
-async function schedule(env: Env, now: number, { everyHours, scope }: Pick<CheckSettings, "everyHours" | "scope">): Promise<{ destinations: number; okInterval: number }> {
-  const row = await env.DB.prepare(`SELECT COUNT(DISTINCT url) AS n FROM link_destinations WHERE ${MONITORED("?1", scope)}`).bind(now).first<{ n: number }>();
+async function schedule(env: Env, now: number, { everyHours, scope }: Pick<CheckSettings, "everyHours" | "scope">): Promise<Schedule> {
+  const row = await env.DB.prepare(
+    `SELECT (SELECT COUNT(DISTINCT url) FROM link_destinations WHERE ${MONITORED("?1", scope)}) AS n,
+       (SELECT json_group_array(target) FROM (SELECT DISTINCT target FROM links WHERE backup_url IS NOT NULL OR backup_on = 1)) AS backups,
+       EXISTS (SELECT 1 FROM settings WHERE key = '${PENDING_KEY}') AS pending`,
+  )
+    .bind(now)
+    .first<{ n: number; backups: string | null; pending: number }>();
   const destinations = row?.n ?? 0;
-  return { destinations, okInterval: okIntervalFor(destinations, RUNS_PER_DAY * planLimits(env).checkLimit, everyHours * 3600) };
+  let backupTargets = new Set<string>();
+  try {
+    backupTargets = new Set(JSON.parse(row?.backups ?? "[]") as string[]);
+  } catch {
+    // Not JSON: no faster checks this time.
+  }
+  return { destinations, okInterval: okIntervalFor(destinations, RUNS_PER_DAY * planLimits(env).checkLimit, everyHours * 3600), backupTargets, syncDue: backupTargets.size > 0 || row?.pending === 1 };
+}
+
+/**
+ * Whether a link sends people to its backup: it has one, it redirects (no bio
+ * page or file), its destination is checked (live, and chosen by checkedSql),
+ * and the destination was confirmed down by a check since checking was last
+ * turned on. `l` prefixes the link's columns; `c` the destination's
+ * target_checks columns. `now` and `onSince` are SQL parameters. Keep in step
+ * with backupOnFor.
+ */
+const WANTS_BACKUP = (l: string, status: string, checkedAt: string, now: string, onSince: string, checked: string) =>
+  `(${l}backup_url IS NOT NULL AND ${l}bio IS NULL AND ${l}file IS NULL AND ${l}active = 1 AND ${l}broken = 0 AND ${checked}
+    AND (${l}expires_at IS NULL OR ${l}expires_at > ${now}) AND ${status} = 'down' AND ${checkedAt} >= ${onSince})`;
+
+/**
+ * backup_on as the checks would have it: 1 or 0. ?1 is now and ?2 onSince
+ * wherever this is used. With `c`, the destination's target_checks row is
+ * joined under that name; without, it's looked up for the links row updated.
+ */
+function backupOnSql(state: Pick<CheckState, "enabled" | "scope">, l: string, c?: string): string {
+  if (!state.enabled) return "0";
+  const col = (name: string) => (c ? `${c}${name}` : `(SELECT ${name} FROM target_checks WHERE target = links.target)`);
+  return `CASE WHEN ${WANTS_BACKUP(l, col("status"), col("checked_at"), "?1", "?2", checkedSql(state.scope, `${l}monitor`))} THEN 1 ELSE 0 END`;
+}
+
+/** ?3 as a JSON array of [domain, slug] pairs. */
+const PAIRS_3 = "(SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?3))";
+
+/** A saved check setting, read inside SQL (the JSON getCheckState parses). */
+const SAVED = (path: string) => `json_extract((SELECT value FROM settings WHERE key = '${SETTINGS_KEY}'), '${path}')`;
+
+/**
+ * Works backup_on out again for the links in ?2, a JSON array of [domain,
+ * slug] pairs, in the batch that writes them: an import sets what the links
+ * end up as only in SQL. Only rows an import wrote at `importedAt` (the ones
+ * it publishes). Reads the check settings in the statement itself, so it costs
+ * no call of its own.
+ */
+export function backupOnStmt(db: D1Database, pairs: string, importedAt: number): D1PreparedStatement {
+  const enabled = `COALESCE(${SAVED("$.enabled")}, ${DEFAULT_CHECK_SETTINGS.enabled ? 1 : 0}) = 1`;
+  const scope = `COALESCE(${SAVED("$.scope")}, '${DEFAULT_CHECK_SETTINGS.scope}')`;
+  const checked = `(CASE WHEN ${scope} = 'all' THEN ${checkedSql("all")} ELSE ${checkedSql("selected")} END)`;
+  const look = (name: string) => `(SELECT ${name} FROM target_checks WHERE target = links.target)`;
+  const wants = WANTS_BACKUP("", look("status"), look("checked_at"), "?1", `COALESCE(${SAVED("$.onSince")}, 0)`, checked);
+  return db
+    .prepare(
+      `UPDATE links SET backup_on = CASE WHEN ${enabled} AND ${wants} THEN 1 ELSE 0 END
+       WHERE (backup_url IS NOT NULL OR backup_on = 1) AND source = 'import' AND updated_at = ?3
+         AND (domain, slug) IN (SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?2))`,
+    )
+    .bind(nowSec(), pairs, importedAt);
+}
+
+/**
+ * Links a switch was published for but maybe not saved, or saved but maybe
+ * not published: [domain, slug] pairs. The next syncBackups publishes them
+ * again from what D1 holds, so KV can't stay on a state D1 has left.
+ */
+const PENDING_KEY = "backup_pending";
+
+/** "Check now" waits a few seconds between one person's (or key's) checks: a settings row each, its value the last check's time. */
+export const CHECK_NOW_PREFIX = "check_now:";
+
+/** For the daily cleanup's batch: rows of people and keys that haven't checked for a day, so they don't pile up or go into every backup. */
+export function checkNowPruneStmt(db: D1Database, now: number): D1PreparedStatement {
+  // The prefix range uses the settings primary key: "check_now;" is the first key after every "check_now:…".
+  return db.prepare("DELETE FROM settings WHERE key >= ?1 AND key < ?2 AND CAST(value AS INTEGER) <= ?3").bind(CHECK_NOW_PREFIX, "check_now;", now - 86400);
+}
+
+const pairOf = (r: Pick<LinkRow, "domain" | "slug">): [string, string] => [r.domain, r.slug];
+const keyOf = (r: Pick<LinkRow, "domain" | "slug">) => `${r.domain}/${r.slug}`;
+
+/**
+ * Switches links to their backup destination, or back, where the checks say
+ * so, and republishes them: a run's new results, and whatever a save, import
+ * or restore left out of step. At most `limit` links a call; the rest follow
+ * with the next run. With automatic checking off every backup ends, since no
+ * check would notice the destination working again.
+ *
+ * KV first, then D1: the links about to change are noted (PENDING_KEY), their
+ * new records published, and only then is backup_on saved, worked out again
+ * from what D1 holds at that moment. A link edited or deleted meanwhile is
+ * published again (or removed) from what came back, and whatever didn't get
+ * through stays noted for the next call. Calls: one batch to read, one to
+ * note, a KV write per link, one batch to save; more only after a clash.
+ */
+export async function syncBackups(env: Env, state: Pick<CheckState, "enabled" | "scope" | "onSince">, limit: number): Promise<{ on: string[]; off: string[] }> {
+  const none = { on: [], off: [] };
+  if (limit <= 0) return none;
+  const db = env.DB;
+  const n = Math.floor(limit);
+  const pendingPairs = `(SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(COALESCE((SELECT value FROM settings WHERE key = '${PENDING_KEY}'), '[]')))`;
+  type Candidate = LinkRow & { want_backup: number };
+  const [changing, noted, missing, pending, utm] = (await db.batch([
+    db
+      .prepare(
+        `SELECT l.*, ${backupOnSql(state, "l.", "c.")} AS want_backup FROM links l LEFT JOIN target_checks c ON c.target = l.target
+         WHERE (l.backup_url IS NOT NULL OR l.backup_on = 1) AND l.backup_on != ${backupOnSql(state, "l.", "c.")}
+         ORDER BY l.domain, l.slug LIMIT ?3`,
+      )
+      .bind(nowSec(), state.onSince, n),
+    db
+      .prepare(
+        `SELECT l.*, ${backupOnSql(state, "l.", "c.")} AS want_backup FROM links l LEFT JOIN target_checks c ON c.target = l.target
+         WHERE (l.domain, l.slug) IN ${pendingPairs} ORDER BY l.domain, l.slug LIMIT ?3`,
+      )
+      .bind(nowSec(), state.onSince, n),
+    db.prepare(
+      `SELECT p.domain, p.slug FROM (SELECT json_extract(value, '$[0]') AS domain, json_extract(value, '$[1]') AS slug FROM json_each(COALESCE((SELECT value FROM settings WHERE key = '${PENDING_KEY}'), '[]'))) p
+       WHERE NOT EXISTS (SELECT 1 FROM links WHERE links.domain = p.domain AND links.slug = p.slug)`,
+    ),
+    db.prepare(`SELECT value FROM settings WHERE key = '${PENDING_KEY}'`),
+    db.prepare("SELECT value FROM settings WHERE key = 'default_utm'"),
+  ])) as [D1Result<Candidate>, D1Result<Candidate>, D1Result<{ domain: string; slug: string }>, D1Result<{ value: string }>, D1Result<{ value: string }>];
+  let before: [string, string][] = [];
+  try {
+    before = JSON.parse(pending.results[0]?.value ?? "[]") as [string, string][];
+  } catch {
+    // Unreadable: started again below.
+  }
+  // Noted links first (they may be out of step in KV), then new switches, up to the limit.
+  const work = new Map<string, Candidate>();
+  for (const r of [...noted.results, ...changing.results]) if (work.size < n && !work.has(keyOf(r))) work.set(keyOf(r), r);
+  // A noted link that no longer exists: its record may have been published after the delete.
+  const gone = missing.results.map(pairOf);
+  if (!work.size && !before.length) return none;
+  const defaultUtm = utm.results[0]?.value ?? DEFAULT_UTM_FALLBACK;
+  const rows = [...work.values()].map(({ want_backup, ...r }) => ({ ...(r as LinkRow), backup_on: want_backup }));
+  const was = new Map([...work.values()].map((r) => [keyOf(r), r.backup_on]));
+
+  // Noted before anything is published, so a call that stops halfway is finished by the next.
+  const noting = new Map<string, [string, string]>([...before, ...rows.map(pairOf)].map((p) => [`${p[0]}/${p[1]}`, p]));
+  if (rows.length) await db.batch([setSettingStmt(db, PENDING_KEY, JSON.stringify([...noting.values()]))]);
+
+  const failed = new Set<string>();
+  await Promise.all([
+    ...rows.map((r) =>
+      publish(env, r, defaultUtm).catch((err) => {
+        console.error(JSON.stringify({ message: "backup publish failed", domain: r.domain, slug: r.slug, error: String(err) }));
+        failed.add(keyOf(r));
+      }),
+    ),
+    ...gone.map(([d, s]) => dropFromKv(env, d, s)),
+  ]);
+  const done = rows.filter((r) => !failed.has(keyOf(r)));
+  // Saved as worked out now, not as read: a save in between may have changed the link or the check.
+  const leftNoted = [...noting.values()].filter(([d, s]) => failed.has(`${d}/${s}`) || (!work.has(`${d}/${s}`) && !gone.some((g) => g[0] === d && g[1] === s)));
+  const [saved] = (await db.batch([
+    db
+      .prepare(`UPDATE links SET backup_on = ${backupOnSql(state, "")} WHERE (domain, slug) IN ${PAIRS_3} RETURNING *`)
+      .bind(nowSec(), state.onSince, JSON.stringify(done.map(pairOf))),
+    leftNoted.length ? setSettingStmt(db, PENDING_KEY, JSON.stringify(leftNoted)) : db.prepare(`DELETE FROM settings WHERE key = '${PENDING_KEY}'`),
+  ])) as [D1Result<LinkRow>, D1Result];
+  // What D1 holds now differs from what was published (edited meanwhile), or the link is gone: KV follows D1.
+  const latest = new Map(saved.results.map((r) => [keyOf(r), r]));
+  await Promise.all(
+    done.map((r) => {
+      const now = latest.get(keyOf(r));
+      if (!now) return dropFromKv(env, r.domain, r.slug);
+      return samePublished(now, r) ? null : publishLatest(env, now);
+    }),
+  );
+  const out = {
+    on: saved.results.filter((r) => r.backup_on === 1 && was.get(keyOf(r)) !== 1).map(keyOf),
+    off: saved.results.filter((r) => r.backup_on !== 1 && was.get(keyOf(r)) === 1).map(keyOf),
+  };
+  if (out.on.length || out.off.length || failed.size || gone.length) console.log(JSON.stringify({ message: "backups switched", ...out, failed: [...failed], gone: gone.length }));
+  return out;
+}
+
+type BackupFields = Pick<LinkRow, "backup_url" | "bio" | "file" | "active" | "broken" | "monitor" | "expires_at" | "target">;
+
+/** The link side of WANTS_BACKUP: everything but the settings and the destination's check. */
+const mayUseBackup = (r: BackupFields) => Boolean(r.backup_url) && !r.bio && !r.file && r.active === 1 && r.broken !== 1 && (r.expires_at === null || r.expires_at > nowSec());
+
+/**
+ * The same rule as syncBackups for links being saved (an edit, a bulk change,
+ * a restore), so a save puts them on their backup, or takes them off, at once.
+ * One call for all of them, none when no link has a backup it could use.
+ */
+export async function backupOnForEach(env: Env, rows: readonly BackupFields[]): Promise<number[]> {
+  const targets = [...new Set(rows.filter(mayUseBackup).map((r) => r.target))];
+  if (!targets.length) return rows.map(() => 0);
+  const [saved, checks] = (await env.DB.batch([
+    env.DB.prepare("SELECT value FROM settings WHERE key = ?").bind(SETTINGS_KEY),
+    env.DB.prepare("SELECT target, status, checked_at FROM target_checks WHERE target IN (SELECT value FROM json_each(?))").bind(JSON.stringify(targets)),
+  ])) as [D1Result<{ value: string }>, D1Result<{ target: string; status: string; checked_at: number }>];
+  const state = parseCheckState(saved.results[0]?.value ?? null);
+  const down = new Map(checks.results.map((c) => [c.target, c.status === "down" && c.checked_at >= state.onSince]));
+  return rows.map((r) => (state.enabled && mayUseBackup(r) && isChecked(r.monitor, state.scope) && down.get(r.target) ? 1 : 0));
+}
+
+export async function backupOnFor(env: Env, r: BackupFields): Promise<number> {
+  return (await backupOnForEach(env, [r]))[0] ?? 0;
+}
+
+/** A destination that just got a backup is checked within the hour, not at its old turn a day away. */
+export async function hurryCheck(env: Env, target: string): Promise<void> {
+  await env.DB.prepare("UPDATE target_checks SET next_at = MIN(next_at, ?2) WHERE target = ?1").bind(target, nowSec() + BACKUP_OK_INTERVAL).run();
 }
 
 /** Checks the given targets (in order, within the budget) and stores the results. */
@@ -282,9 +530,10 @@ async function checkAndStore(
   budget: Budget,
   fetcher: typeof fetch,
   settings: CheckSettings,
+  planned?: Schedule,
 ): Promise<CheckRunResult> {
   const now = nowSec();
-  const { okInterval } = await schedule(env, now, settings);
+  const { okInterval, backupTargets } = planned ?? (await schedule(env, now, settings));
   const queue = [...items];
   const results: { target: string; prev: CheckRow | null; outcome: CheckOutcome }[] = [];
   const worker = async () => {
@@ -307,7 +556,8 @@ async function checkAndStore(
        confirmed_at = CASE WHEN excluded.status = 'blocked' THEN target_checks.confirmed_at ELSE NULL END`,
   );
   const writes = results.map(({ target, prev, outcome }) => {
-    const next = nextRecord(prev ? toRecord(prev) : null, outcome, now, okInterval);
+    const fast = backupTargets.has(target);
+    const next = nextRecord(prev ? toRecord(prev) : null, outcome, now, fast ? Math.min(okInterval, BACKUP_OK_INTERVAL) : okInterval, fast ? BACKUP_RETRY_AFTER : undefined);
     if (next.status === "down" && !next.notified) newlyDown.push(target);
     if (prev?.notified === 1 && next.status === "ok") recovered.push(target);
     const jitter = next.status === "ok" || next.status === "blocked" ? Math.floor(Math.random() * JITTER_SEC) : 0;
@@ -370,23 +620,42 @@ async function emitHealthChanges(env: Env, results: { target: string; prev: Chec
 
 /** The scheduled run: due targets, the email for changes, and cleanup of rows no link uses. */
 export async function runLinkChecks(env: Env, opts: { budget?: Budget; fetcher?: typeof fetch; force?: boolean } = {}): Promise<CheckRunResult & { skipped?: string }> {
-  const settings = await getCheckSettings(env.DB);
-  if (!settings.enabled && !opts.force) return { checked: 0, remaining: 0, newlyDown: [], recovered: [], skipped: "Destination checks are turned off" };
-  const { checkBudget, checkLimit } = planLimits(env);
-  const budget = opts.budget ?? { left: checkBudget };
+  const settings = await getCheckState(env.DB);
+  const { checkLimit, backupPublishes } = planLimits(env);
+  if (!settings.enabled && !opts.force) {
+    // Backups still in use when checking was turned off end here, a few a run (saving that setting ends the first ones).
+    if (await env.DB.prepare(`SELECT 1 WHERE EXISTS (SELECT 1 FROM links WHERE backup_on = 1) OR EXISTS (SELECT 1 FROM settings WHERE key = '${PENDING_KEY}')`).first()) await syncBackups(env, settings, backupPublishes);
+    return { checked: 0, remaining: 0, newlyDown: [], recovered: [], skipped: "Destination checks are turned off" };
+  }
+  const now = nowSec();
+  const planned = await schedule(env, now, settings);
+  const budget = opts.budget ?? { left: checkBudgetFor(env, planned) };
   // Look further ahead than one run's worth, so a site with many links can't fill the run.
-  const due = spreadByHost(await dueTargets(env.DB, settings.scope, nowSec(), checkLimit * 4), checkLimit, MAX_PER_HOST_PER_RUN);
-  const result = await checkAndStore(env, due, budget, opts.fetcher ?? fetch, settings);
+  const due = spreadByHost(await dueTargets(env.DB, settings.scope, now, checkLimit * 4), checkLimit, MAX_PER_HOST_PER_RUN);
+  const result = await checkAndStore(env, due, budget, opts.fetcher ?? fetch, settings, planned);
   await env.DB.prepare("DELETE FROM target_checks WHERE target NOT IN (SELECT url FROM link_destinations)").run();
+  if (planned.syncDue) await syncBackups(env, settings, backupPublishes);
   if (settings.notify) await notifyChanges(env);
   return result;
 }
 
+/**
+ * Requests the checks may make: the plan's budget, less room for switching
+ * links to their backup or back afterwards (syncBackups: the KV writes and the
+ * D1 calls around them) when syncBackups will run.
+ */
+function checkBudgetFor(env: Env, planned: Schedule): number {
+  const { checkBudget, backupReserve } = planLimits(env);
+  return checkBudget - (planned.syncDue ? backupReserve : 0);
+}
+
 /** "Check problems now": warnings, failures and never-checked targets, as far as one request's budget goes. */
 export async function recheckProblems(env: Env, fetcher: typeof fetch = fetch): Promise<CheckRunResult> {
-  const settings = await getCheckSettings(env.DB);
+  const settings = await getCheckState(env.DB);
   const items = spreadByHost(await dueTargets(env.DB, settings.scope, nowSec(), 200, "problems"), 200, MAX_PER_HOST_PER_RUN * 2);
-  const result = await checkAndStore(env, items, { left: planLimits(env).checkBudget }, fetcher, settings);
+  const planned = await schedule(env, nowSec(), settings);
+  const result = await checkAndStore(env, items, { left: checkBudgetFor(env, planned) }, fetcher, settings, planned);
+  if (planned.syncDue) await syncBackups(env, settings, planLimits(env).backupPublishes);
   if (settings.notify) await notifyChanges(env);
   return result;
 }
@@ -396,6 +665,8 @@ interface LinkRef {
   slug: string;
   title: string | null;
   target: string;
+  /** 1 while the link sends people to its backup and this row is its own destination (only read for the email). */
+  on_backup?: number;
 }
 
 /**
@@ -422,7 +693,10 @@ export async function notifyChanges(baseEnv: Env): Promise<{ sent: boolean; reas
 
     const targets = [...down.map((d) => d.target), ...back];
     const { results: links } = await db
-      .prepare(`SELECT DISTINCT domain, slug, title, url AS target FROM link_destinations WHERE url IN (SELECT value FROM json_each(?1)) ORDER BY domain, slug`)
+      .prepare(
+        `SELECT DISTINCT d.domain, d.slug, d.title, d.url AS target, CASE WHEN d.url = d.target THEN (SELECT b.backup_on FROM links b WHERE b.domain = d.domain AND b.slug = d.slug) ELSE 0 END AS on_backup
+         FROM link_destinations d WHERE d.url IN (SELECT value FROM json_each(?1)) ORDER BY d.domain, d.slug`,
+      )
       .bind(JSON.stringify(targets))
       .all<LinkRef>();
     const { subject, text, html } = renderCheckEmail(env, down, back, links);
@@ -455,9 +729,16 @@ function renderCheckEmail(env: Env, down: CheckRow[], back: string[], links: Lin
     ? `Shorthop: ${down.length === 1 ? "a link stopped working" : `${down.length} links stopped working`}`
     : `Shorthop: ${back.length === 1 ? "a link works again" : `${back.length} links work again`}`;
 
+  // Links whose backup now stands in for the destination (the run switched them before this email).
+  const onBackup = (target: string) => linksOf(target).filter((l) => l.on_backup === 1).map(label);
+  const backupNote = (target: string) => {
+    const names = onBackup(target);
+    return names.length ? `People are sent to the backup destination of ${names.join(", ")} until it works again.` : "";
+  };
   const textDown = down.map((d) => {
     const names = linksOf(d.target).map(label).join(", ") || "(no links)";
-    return `- ${names}\n  ${d.target}\n  ${problemText(isCheckProblem(d.problem) ? d.problem : null, d.http_status)}, failing since ${day(d.since)}`;
+    const note = backupNote(d.target);
+    return `- ${names}\n  ${d.target}\n  ${problemText(isCheckProblem(d.problem) ? d.problem : null, d.http_status)}, failing since ${day(d.since)}${note ? `\n  ${note}` : ""}`;
   });
   const textBack = back.map((t) => `- ${linksOf(t).map(label).join(", ") || t}`);
   const text = [
@@ -473,7 +754,8 @@ function renderCheckEmail(env: Env, down: CheckRow[], back: string[], links: Lin
     const names = own
       .map((l) => `<a href="https://${escapeHtml(admin)}/_admin/links/${encodeURIComponent(l.domain)}/${encodeURIComponent(l.slug)}" style="color:#6554c0;font-weight:600;text-decoration:none;">${escapeHtml(label(l))}</a>`)
       .join(", ");
-    return `<li style="margin:0 0 12px;">${names || "(no links)"}<br><span style="color:#656b80;font-size:13px;word-break:break-all;">${escapeHtml(d.target)}</span><br><span style="font-size:13px;">${escapeHtml(problemText(isCheckProblem(d.problem) ? d.problem : null, d.http_status))} · failing since ${escapeHtml(day(d.since))}</span></li>`;
+    const note = backupNote(d.target);
+    return `<li style="margin:0 0 12px;">${names || "(no links)"}<br><span style="color:#656b80;font-size:13px;word-break:break-all;">${escapeHtml(d.target)}</span><br><span style="font-size:13px;">${escapeHtml(problemText(isCheckProblem(d.problem) ? d.problem : null, d.http_status))} · failing since ${escapeHtml(day(d.since))}</span>${note ? `<br><span style="font-size:13px;">${escapeHtml(note)}</span>` : ""}</li>`;
   };
   const html = `<!doctype html><html><body style="margin:0;padding:24px;background:#f8f9fc;font-family:-apple-system,Segoe UI,Roboto,sans-serif;color:#222438;">
 <div style="max-width:600px;margin:0 auto;background:#fff;border:1px solid #e6e8ef;border-radius:12px;padding:24px;">
@@ -514,9 +796,15 @@ function toDTO(target: string, row: CheckRow | undefined, links: TargetCheckDTO[
   };
 }
 
-type LinkPart = Pick<TargetCheckDTO["links"][number], "part">;
-/** Where in the link a row of link_destinations (as d) comes from: what fixes it depends on that. */
-const PART_SQL = `CASE WHEN EXISTS (SELECT 1 FROM links b WHERE b.domain = d.domain AND b.slug = d.slug AND b.bio IS NOT NULL) THEN 'bio' WHEN d.url = d.target THEN 'target' ELSE 'routing' END`;
+type LinkPart = Pick<TargetCheckDTO["links"][number], "part" | "backup"> & { has_backup: number };
+/**
+ * Where in the link a row of link_destinations (as d) comes from: what fixes it depends on that.
+ * Then whether a backup destination stands in for it (only ever for the link's own destination),
+ * and whether the link has one at all (stopping its checks must remove it, whichever part failed).
+ */
+const PART_SQL = `CASE WHEN EXISTS (SELECT 1 FROM links b WHERE b.domain = d.domain AND b.slug = d.slug AND b.bio IS NOT NULL) THEN 'bio' WHEN d.url = d.target THEN 'target' ELSE 'routing' END AS part,
+  CASE WHEN d.url = d.target THEN (SELECT CASE WHEN b.backup_on = 1 THEN 'used' WHEN b.backup_url IS NOT NULL THEN 'ready' END FROM links b WHERE b.domain = d.domain AND b.slug = d.slug) END AS backup,
+  EXISTS (SELECT 1 FROM links b WHERE b.domain = d.domain AND b.slug = d.slug AND b.backup_url IS NOT NULL) AS has_backup`;
 
 /** Everything the Link health page shows. */
 export async function listChecks(env: Env): Promise<Omit<LinkChecksDTO, "lastRun">> {
@@ -525,7 +813,7 @@ export async function listChecks(env: Env): Promise<Omit<LinkChecksDTO, "lastRun
   const settings = await getCheckSettings(db);
   const [monitored, rows, excluded] = await Promise.all([
     db
-      .prepare(`SELECT DISTINCT d.domain, d.slug, d.title, d.url AS target, ${PART_SQL} AS part FROM link_destinations d WHERE ${MONITORED("?1", settings.scope)} ORDER BY d.domain, d.slug`)
+      .prepare(`SELECT DISTINCT d.domain, d.slug, d.title, d.url AS target, ${PART_SQL} FROM link_destinations d WHERE ${MONITORED("?1", settings.scope)} ORDER BY d.domain, d.slug`)
       .bind(now)
       .all<LinkRef & LinkPart>(),
     db.prepare("SELECT * FROM target_checks").all<CheckRow>(),
@@ -538,7 +826,7 @@ export async function listChecks(env: Env): Promise<Omit<LinkChecksDTO, "lastRun
   const grouped = new Map<string, TargetCheckDTO["links"]>();
   for (const l of monitored.results) {
     const list = grouped.get(l.target) ?? [];
-    list.push({ domain: l.domain, slug: l.slug, title: l.title, part: l.part });
+    list.push({ domain: l.domain, slug: l.slug, title: l.title, part: l.part, backup: l.backup ?? null, hasBackup: l.has_backup === 1 });
     grouped.set(l.target, list);
   }
   const items = [...grouped.entries()].map(([target, links]) => toDTO(target, byTarget.get(target), links));
@@ -587,12 +875,12 @@ export async function linkCheck(
   const notProtected = hideProtected ? "AND NOT EXISTS (SELECT 1 FROM links p WHERE p.domain = d.domain AND p.slug = d.slug AND p.password_hash IS NOT NULL)" : "";
   const [rows, users] = await Promise.all([
     env.DB.prepare("SELECT * FROM target_checks WHERE target IN (SELECT value FROM json_each(?1))").bind(JSON.stringify(all)).all<CheckRow>(),
-    env.DB.prepare(`SELECT DISTINCT d.domain, d.slug, d.title, d.url AS target, ${PART_SQL} AS part FROM link_destinations d WHERE d.url IN (SELECT value FROM json_each(?1)) AND ${MONITORED("?2", scope)} ${notProtected} ORDER BY d.domain, d.slug`)
+    env.DB.prepare(`SELECT DISTINCT d.domain, d.slug, d.title, d.url AS target, ${PART_SQL} FROM link_destinations d WHERE d.url IN (SELECT value FROM json_each(?1)) AND ${MONITORED("?2", scope)} ${notProtected} ORDER BY d.domain, d.slug`)
       .bind(JSON.stringify(all), now)
       .all<LinkRef & LinkPart>(),
   ]);
   const rowOf = new Map(rows.results.map((r) => [r.target, r]));
-  const dto = (url: string) => toDTO(url, rowOf.get(url), users.results.filter((u) => u.target === url).map(({ domain, slug, title, part }) => ({ domain, slug, title, part })));
+  const dto = (url: string) => toDTO(url, rowOf.get(url), users.results.filter((u) => u.target === url).map(({ domain, slug, title, part, backup, has_backup }) => ({ domain, slug, title, part, backup: backup ?? null, hasBackup: has_backup === 1 })));
   const row = rowOf.get(link.target);
   const hidden = hideProtected && link.password_hash !== null;
   return {
@@ -614,8 +902,10 @@ export async function checkLinkNow(env: Env, domain: string, slug: string, fetch
   )
     .bind(domain, slug)
     .all<CheckRow & { status: CheckStatus | null }>();
-  const settings = await getCheckSettings(env.DB);
-  const result = await checkAndStore(env, results.map((r) => ({ target: r.target, row: r.status === null ? null : r })), { left: planLimits(env).checkBudget }, fetcher, settings);
+  const settings = await getCheckState(env.DB);
+  const planned = await schedule(env, nowSec(), settings);
+  const result = await checkAndStore(env, results.map((r) => ({ target: r.target, row: r.status === null ? null : r })), { left: checkBudgetFor(env, planned) }, fetcher, settings, planned);
+  if (result.checked && planned.syncDue) await syncBackups(env, settings, planLimits(env).backupPublishes);
   if (result.checked && settings.notify) await notifyChanges(env);
   return result.checked > 0;
 }

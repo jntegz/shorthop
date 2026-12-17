@@ -455,7 +455,12 @@ curl -X POST ${api}/sites/${site.id}/payments \\
 # Trusted identify (overwrites what the browser sent). Needs a ref or visitorId: skip it when you have neither.
 curl -X POST ${api}/sites/${site.id}/identify \\
   -H "Authorization: Bearer $SHORTHOP_API_KEY" -H "Content-Type: application/json" \\
-  -d '{"ref": "<shorthop.ref()>", "email": "buyer@example.com"}'`;
+  -d '{"ref": "<shorthop.ref()>", "email": "buyer@example.com"}'
+
+# A conversion only your server sees (a signup confirmed, a lead qualified): a goal of that visit.
+curl -X POST ${api}/sites/${site.id}/events \\
+  -H "Authorization: Bearer $SHORTHOP_API_KEY" -H "Content-Type: application/json" \\
+  -d '{"name": "signup", "ref": "<shorthop.ref()>", "props": {"plan": "pro"}}'`;
   const prompt = `Add Shorthop revenue analytics to this project.
 1. In the <head> of every page add: <script defer src="${origin}/_t/script.js" data-site="${site.id}"></script>
 2. Find where checkouts are created (Stripe, Paddle, Lemon Squeezy, Dodo Payments or Creem). Hosted checkout links on our pages are tagged automatically. Where a checkout is created on the server, read the visit reference in the browser with window.shorthop.ref(callback) and pass it through: Stripe client_reference_id "sh_" + ref; Paddle customData.sh_ref; Lemon Squeezy checkout_data.custom.sh_ref; Dodo and Creem metadata.sh_ref. The callback always runs, and gets null when there is no reference (Global Privacy Control, Do Not Track, tracking off): then leave the field out and continue the checkout.
@@ -469,7 +474,7 @@ ${site.idMode === "consent" ? 'The site counts visitors cookieless until consent
       title="Server API"
       sub={
         <>
-          For billing without a native connection, and to identify customers from your server. Use a personal API key (
+          For billing without a native connection, to identify customers, and to report conversions only your server sees. Use a personal API key (
           <Link className="ui-text-button" to="/settings#api">
             Settings → API, MCP and webhooks
           </Link>

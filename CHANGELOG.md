@@ -3,6 +3,74 @@
 What changed in each Shorthop release, and what to do when you upgrade.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [2.0.6] - 2026-12-17
+
+The headline is **backup destinations**: while destination checks find a link's destination down, visitors go to a backup you chose, and back once it works. The release also tells link previews and AI agents apart from people in your statistics, gives A/B splits a steady variant per person and results per variant, takes conversions from your server, exports your links as redirect rules for another web server, and fixes the findings of a December security audit. Read **Upgrading** before you update.
+
+### Added: a backup destination per link
+
+In the link form, under destination checks: **Backup destination**, then its address.
+
+- **While checks confirm the destination is down** (3 failures in a row), the link sends visitors to the backup. After the first check that finds the destination working, it sends them back. Smart routing rules still apply: the backup stands in for the link's own destination only.
+- **Checked sooner:** a link with a backup is always checked, at least hourly, and a failure is tried again on the next two half-hourly runs, so the switch usually comes within two hours. Saving a backup brings the next check forward, and a backup added while the destination is already down is used at once.
+- **Clicks still cost one KV read.** Only links that switch are republished: on Workers Free at most 2 a run (Paid: 100), the rest in the next run.
+- **Where you see it:** the alert email, a **Using backup** badge in the links list, Link health, the link page and its history. Webhooks carry `backup_url` and `using_backup`.
+- **Not allowed** on bio pages, file links and links set to never be checked, or when it's the same address as the destination. Turning automatic checks off, disabling the link or letting it expire ends the switch.
+- **In the API:** `backupUrl` when creating or changing a link, in imports and in the JSON export; `usingBackup` on every link.
+
+The backup is looked up at Cloudflare's security DNS like the link's other destinations, and only visitors sent to a flagged backup see the warning. Clicks sent to the backup count for the link as usual.
+
+### Added: bots by kind
+
+The **Bots and previews** tab (on the overview and each link page) lists kinds instead of single names: link previews, AI agents, AI crawlers, search engines, scanners and scripts, and other bots, each with its top names underneath and a hover note on what it covers. The bots figure says, for example, "80 previews · 20 AI · 10 other".
+
+- **AI agents** (ChatGPT-User, Claude-User, Perplexity-User and others: an assistant opening the link because a person asked it to) are told apart from **AI crawlers** (GPTBot, ClaudeBot, CCBot and others, collecting pages for training or search). Requests signed with Web Bot Auth (a `Signature-Agent` header) count as AI agents, unless their user agent names a known bot.
+- It applies to every day already saved, because the kinds are worked out when statistics are read.
+
+### Added: A/B results per variant
+
+- **The same person gets the same variant all day.** A split used to choose again on every click. It now places each person by a hash of their IP address, browser, the UTC day and the link, with a secret. Still no cookie, and nothing is stored.
+- **Results per rule and variant** on the link page, for destinations on your tracked websites: visits, conversions, sales, revenue and revenue per click. A variant is marked **Leading** once it beats the runner-up by more than chance (a two-proportion test at 95%, with at least 100 clicks each). Sales and revenue need **See revenue**.
+- **In the API:** `GET /api/sites/by-link/:domain/:slug/routes?from=…&to=…`, and the `link_route_results` MCP tool.
+
+### Added: conversions from your server
+
+`POST /api/sites/:id/events` with `{ "name": "signup", "ref": "<shorthop.ref()>", "props": { "plan": "pro" } }` (or a `visitorId` instead of `ref`) records a conversion only your server sees, such as a confirmed signup or a qualified lead. It counts as a goal of that visit, with its source and short link, in goal lists, funnels and conversion rates, and in the variant results above. It needs **Manage websites**, and is ignored while the site's tracking is paused, for an erased visitor, and past the day's budget on Workers Free.
+
+### Added: your links as redirect rules for another server
+
+Settings → General → **Exports** writes your plain links as redirect rules for **nginx**, **Apache** (mod_rewrite), **Caddy** or a **`_redirects`** file (Netlify, Cloudflare Pages), so they keep working without Shorthop. With several domains, each file is for one domain. Links a static file can't serve (a password, smart routing, a file, a bio page, a visit limit, off, expired, broken or flagged as unsafe) are left out and counted in the file's header, which also notes end dates and passed-on parameters the file can't keep. Clicks aren't counted there. In the API: `GET /api/export/redirects?format=nginx|apache|caddy|netlify[&domain=…]`.
+
+### Security
+
+Fixes from a review of the whole code on 12 December 2026.
+
+- **Owners' passkeys go with the owners' password.** A passkey added under the old `ADMIN_PASSWORD_HASH` (or `SESSION_SECRET`) is removed at the next owner sign-in or passkey attempt, so someone who learned the old password can't keep a way in.
+- **Code Mode can't create or change webhooks,** and preview fetches made from it drop the address's query and fragment, so a script can't carry data out. Its results are marked as untrusted text, and its description no longer promises "no internet".
+- **PayPal:** a delivery that already carried one event can't carry another, because PayPal signs only a CRC32 of the body.
+- **Webhooks:** a protected link's backup address stays hidden from receivers that hide protected links. Deleting a webhook needs the permissions its events need, and the list shows only the origin of a webhook whose events you can't see.
+- **Test emails and manual runs** (the health test alert, the digest test, the rollup, **Check problems now** and **Check now**) go through once per interval, also when several arrive at once.
+- **A shorter Advanced tracking retention** applies to clicks already recorded too.
+- **Bio pages:** each button's address is looked up at the security DNS, and a flagged one shows the warning before the page.
+- **Smaller fixes:** a manager's key revoke can't reach someone just made an admin; new recovery codes end your other sessions and send an email, like every other two-factor change; a password change in Settings sends an email too; a website with identified visitors needs **See revenue** to delete; `identify` ignores erased visitor ids; the erasure ledger counts a visitor as refused when it can't be read; a deleted link leaves campaign reports; spike alert subjects never quote a source; path globs can't be made slow; refused deliveries don't hide a real connection error; backups can't plant passwords, factors or secrets in a restore; refused requests are logged.
+
+### Changed
+
+- **A/B splits are steady per person per day** (see above), where each click used to choose on its own.
+
+### Upgrading
+
+1. **Update as usual.** Two migrations: `0052` adds `backup_url` and `backup_on` to links, and `0053` adds the route of a visit and of a checkout click. Nothing existing changes.
+2. **Owners' passkeys** belong to `ADMIN_PASSWORD_HASH` from now on. Those added before this release keep working until the password changes.
+
+#### Changes that can break scripts or habits
+
+- **`DELETE /api/shares/:id`** answers 409 for a share that still works: revoke it first.
+- **Code Mode** can no longer create or change webhooks (`POST /webhooks`, `PUT /webhooks/:id`).
+- **`GET /api/webhooks`** shows only the origin of a webhook's URL (with `urlHidden: true`) to people who can't see all its events.
+- **`DELETE /api/webhooks/:id`** answers 403 for a webhook with events you can't see.
+- **Manual runs and test emails** can answer 429 when asked again too soon.
+
 ## [2.0.5] - 2026-12-05
 
 The headline is **file links**: a short link that opens a file you upload, such as a pitch deck or a menu, which you can replace without changing the link. The release also lets admins choose how long link history is kept, adds tag suggestions and a digest summary from Workers AI, and fixes password-protected links and statistics pages, which since 2.0.4 refused the right password in Chrome.
@@ -617,6 +685,7 @@ A new admin, and the features that make Shorthop a place to move your links to.
 
 First release.
 
+[2.0.6]: https://github.com/jntegz/shorthop/compare/v2.0.5...v2.0.6
 [2.0.5]: https://github.com/jntegz/shorthop/compare/v2.0.4...v2.0.5
 [2.0.4]: https://github.com/jntegz/shorthop/compare/v2.0.3...v2.0.4
 [2.0.3]: https://github.com/jntegz/shorthop/compare/v2.0.2...v2.0.3

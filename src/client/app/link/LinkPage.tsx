@@ -372,7 +372,7 @@ function Loaded({ link }: { link: LinkDTO }) {
                 <>
                   <LinkChart s={s} chart={chart} metric={metric} money={money} />
                   {/* Routing results lead when something was routed; otherwise a one-line summary after the lists. */}
-                  {link.routing && routed ? <RoutingPanel routing={link.routing} rows={s.dims.route} period={period} from={s.from} onPeriod={setPeriod} /> : null}
+                  {link.routing && routed ? <RoutingPanel routing={link.routing} rows={s.dims.route} period={period} from={s.from} to={s.to} domain={domain} slug={slug} onPeriod={setPeriod} /> : null}
                   <Columns className="ui-ld-columns">
                     <SourcesPanel s={s} />
                     {money.state === "ready" || money.state === "loading" || money.state === "error" ? <MoneyPanel money={money} period={period} domain={domain} slug={slug} /> : <PlacesPanel s={s} />}
@@ -380,7 +380,7 @@ function Loaded({ link }: { link: LinkDTO }) {
                     <DevicesPanel s={s} />
                     <OtherPanel s={s} />
                   </Columns>
-                  {link.routing && !routed ? <RoutingPanel routing={link.routing} rows={s.dims.route} period={period} from={s.from} onPeriod={setPeriod} /> : null}
+                  {link.routing && !routed ? <RoutingPanel routing={link.routing} rows={s.dims.route} period={period} from={s.from} to={s.to} domain={domain} slug={slug} onPeriod={setPeriod} /> : null}
                 </>
               )}
             </>

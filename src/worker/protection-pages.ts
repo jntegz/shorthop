@@ -84,8 +84,10 @@ export async function unavailablePage(env: Env, domain: string, slug: string): P
 /**
  * A link whose destination Cloudflare's security DNS lists as malware or
  * phishing (src/worker/safety.ts): visitors are told, and may still go on.
+ * `page`: the link is a bio page and one of its buttons is flagged;
+ * `destination` is then the page itself, to go on to.
  */
-export async function unsafePage(env: Env, domain: string, slug: string, destination: string): Promise<Response> {
+export async function unsafePage(env: Env, domain: string, slug: string, destination: string, page = false): Promise<Response> {
   const style = await publicNotFoundPage(env);
   let host = destination;
   try {
@@ -98,7 +100,9 @@ export async function unsafePage(env: Env, domain: string, slug: string, destina
     code: "⚠️",
     heading: "This link may not be safe",
     address: null,
-    message: `It leads to ${host}, which Cloudflare's security service lists as malware or phishing. Only continue if you trust it.`,
+    message: page
+      ? "Some of the buttons on this page lead to sites Cloudflare's security service lists as malware or phishing. Only continue if you trust them."
+      : `It leads to ${host}, which Cloudflare's security service lists as malware or phishing. Only continue if you trust it.`,
     button: { label: "Continue anyway", href: destination },
     note: address(domain, slug),
   });

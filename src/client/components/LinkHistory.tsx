@@ -40,7 +40,7 @@ function Value({ field, value, old }: { field: HistoryField; value: Snapshot[His
   if (BOOLEAN_FIELDS.has(field)) return <span className={cls}>{value ? "On" : "Off"}</span>;
   if (field === "monitor") return <span className={cls}>{MONITOR_LABEL[Number(value ?? 1)] ?? "On"}</span>;
   if (value === null || value === "") {
-    const none = field === "expires_at" ? "Never" : field === "routing" || field === "preview" || field === "file" ? "Off" : field === "password_hash" ? "None" : field === "max_clicks" ? "No limit" : field === "replacement" ? "None" : field === "off_redirect" ? "Not-found page" : field === "utm_template" ? "Default" : "Empty";
+    const none = field === "expires_at" ? "Never" : field === "routing" || field === "preview" || field === "file" ? "Off" : field === "password_hash" ? "None" : field === "max_clicks" ? "No limit" : field === "replacement" || field === "backup_url" ? "None" : field === "off_redirect" ? "Not-found page" : field === "utm_template" ? "Default" : "Empty";
     return <span className={cn(cls, "italic")}>{none}</span>;
   }
   if (field === "password_hash") return <span className={cls}>{value ? "Set" : "None"}</span>;

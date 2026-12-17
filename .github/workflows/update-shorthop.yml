@@ -181,7 +181,8 @@ jobs:
             echo "Your copy is from before 1.2.0 and has no updater, so this run uses the one from Shorthop 2.0.2 (commit \`$FALLBACK_UPDATER\`)." | tee -a "$GITHUB_STEP_SUMMARY"
             rm -rf "$RUNNER_TEMP/updater"
             mkdir -p "$RUNNER_TEMP/updater"
-            if ! curl -sSfL "https://github.com/$UPSTREAM/archive/$FALLBACK_UPDATER.tar.gz" | tar -xz -C "$RUNNER_TEMP/updater" --strip-components=1; then
+            # pipefail: a failed download stops here, whatever tar makes of the empty input.
+            if ! (set -o pipefail; curl -sSfL "https://github.com/$UPSTREAM/archive/$FALLBACK_UPDATER.tar.gz" | tar -xz -C "$RUNNER_TEMP/updater" --strip-components=1); then
               echo "::error::Couldn't download the updater. Update with git instead: docs/SETUP.md#update-button."
               exit 1
             fi

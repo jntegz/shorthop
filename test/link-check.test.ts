@@ -1,11 +1,12 @@
 import { createExecutionContext, env, waitOnExecutionContext } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { DOWN_AFTER_FAILS, everyText, isFetchableUrl, MAX_HOPS, nextRecord, OK_INTERVAL, okIntervalFor, spreadByHost, type CheckOutcome } from "../src/shared/link-check";
+import { BACKUP_OK_INTERVAL, DOWN_AFTER_FAILS, everyText, isFetchableUrl, MAX_HOPS, nextRecord, OK_INTERVAL, okIntervalFor, spreadByHost, type CheckOutcome } from "../src/shared/link-check";
 import type { LinkChecksDTO, LinkListItem, TargetCheckDTO } from "../src/shared/types";
-import { isCleanupRun, isRevenueRun, isTrackingRun, isWebRollupRun, systemHealth } from "../src/worker/health";
+import { isCleanupRun, isRevenueRun, isTrackingRun, isWebRollupRun, pruneSaltsAndBudget, systemHealth } from "../src/worker/health";
 import worker from "../src/worker/index";
-import { checkUrl, runLinkChecks } from "../src/worker/link-check";
-import { API, bearer, call, enableChecks, json, resetData } from "./helpers";
+import { checkUrl, getCheckState, runLinkChecks, syncBackups } from "../src/worker/link-check";
+import type { KvLink } from "../src/worker/db";
+import { API, bearer, call, enableChecks, json, ORIGIN, resetData } from "./helpers";
 
 /** Now, unless that's the half-hourly cron's 02:00 cleanup, 02:30 website rollup or 03:00 revenue slot (UTC): then two hours earlier, so the run checks destinations. */
 const checksRunTime = () => {
@@ -527,5 +528,345 @@ describe("checks API", () => {
     const res = await call(`${API}/checks/recheck`, { method: "POST", headers: bearer });
     expect(await res.json()).toEqual({ checked: 1, remaining: 0 });
     expect(await row("https://b.example/")).toMatchObject({ status: "ok" });
+  });
+});
+
+describe("Check now's waits", () => {
+  it("are forgotten a day after someone's last check, by the daily cleanup", async () => {
+    const now = Math.floor(Date.now() / 1000);
+    await env.DB.batch([
+      env.DB.prepare("INSERT INTO settings (key, value) VALUES ('check_now:old@example.com', ?1), ('check_now:ünï@example.com', ?1), ('check_now:new@example.com', ?2), ('checks_recheck_at', ?1)").bind(String(now - 2 * 86400), String(now - 60)),
+    ]);
+    await pruneSaltsAndBudget(env, new Date(now * 1000));
+    const { results } = await env.DB.prepare("SELECT key FROM settings WHERE key LIKE 'check%' ORDER BY key").all<{ key: string }>();
+    expect(results.map((r) => r.key)).toEqual(["check_now:new@example.com", "checks_recheck_at"]);
+  });
+});
+
+describe("backup destinations", () => {
+  beforeEach(() => enableChecks());
+
+  const kv = (slug: string) => env.LINKS.get<KvLink>(`sh.example/${slug}`, "json");
+  const link = async (slug: string) => ((await (await call(`${API}/links/sh.example/${slug}`, { headers: bearer })).json()) as { link: { backupUrl: string | null; usingBackup: boolean; monitor: boolean } }).link;
+  const location = async (slug: string) => (await call(new Request(`${ORIGIN}/${slug}`, { headers: { "User-Agent": "Mozilla/5.0 (Macintosh) AppleWebKit/537.36 Chrome/130.0 Safari/537.36" } }))).headers.get("Location");
+  const patch = (slug: string, body: unknown) => call(`${API}/links/sh.example/${slug}`, { ...json(body), method: "PATCH" });
+  async function confirmDown() {
+    for (let i = 0; i < DOWN_AFTER_FAILS; i++) {
+      await runLinkChecks(mailEnv);
+      await makeDue();
+    }
+  }
+
+  it("sends people to the backup while the destination is down, and back once it works", async () => {
+    routes["https://shop.example/"] = status(503);
+    const res = await call(`${API}/links`, json({ slug: "shop", target: "https://shop.example/", backupUrl: "status.example/shop" }));
+    expect(res.status).toBe(201);
+    // A backup needs checks, so the link is switched on for them.
+    expect(await link("shop")).toMatchObject({ backupUrl: "https://status.example/shop", usingBackup: false, monitor: true });
+    expect(await location("shop")).toBe("https://shop.example/");
+
+    await runLinkChecks(mailEnv);
+    // A destination a backup depends on is retried within the next run, not an hour later.
+    const first = await row("https://shop.example/");
+    expect(Number(first!.next_at) - Number(first!.checked_at)).toBeLessThan(30 * 60);
+    expect(await link("shop")).toMatchObject({ usingBackup: false });
+
+    await makeDue();
+    await confirmDown();
+    expect(await row("https://shop.example/")).toMatchObject({ status: "down" });
+    expect(await link("shop")).toMatchObject({ usingBackup: true });
+    expect((await kv("shop"))?.bk).toBe("https://status.example/shop");
+    expect(await location("shop")).toBe("https://status.example/shop");
+    expect(emails()[0]!.text).toContain("People are sent to the backup destination of /shop until it works again.");
+
+    routes["https://shop.example/"] = status(200);
+    await makeDue();
+    await runLinkChecks(mailEnv);
+    expect(await link("shop")).toMatchObject({ usingBackup: false });
+    expect((await kv("shop"))?.bk).toBeUndefined();
+    expect(await location("shop")).toBe("https://shop.example/");
+    // Working again: checked at least hourly while it has a backup.
+    const ok = await row("https://shop.example/");
+    expect(Number(ok!.next_at) - Number(ok!.checked_at)).toBeLessThanOrEqual(BACKUP_OK_INTERVAL + 30 * 60);
+  });
+
+  it("uses the backup at once when it's added to a link whose destination is already down", async () => {
+    routes["https://gone.example/"] = status(404);
+    await createLink("first", "https://gone.example/");
+    await confirmDown();
+    const res = await call(`${API}/links`, json({ slug: "second", target: "https://gone.example/", backupUrl: "https://home.example/" }));
+    expect(res.status).toBe(201);
+    expect(await link("second")).toMatchObject({ usingBackup: true });
+    expect(await location("second")).toBe("https://home.example/");
+    // Removing it sends people to the destination again, and the link stays checked.
+    expect((await patch("second", { backupUrl: null })).status).toBe(200);
+    expect(await link("second")).toMatchObject({ backupUrl: null, usingBackup: false, monitor: true });
+    expect(await location("second")).toBe("https://gone.example/");
+  });
+
+  it("ends every backup when automatic checking is turned off", async () => {
+    routes["https://down.example/"] = status(500);
+    await createLink("down", "https://down.example/", { backupUrl: "https://elsewhere.example/" });
+    await confirmDown();
+    expect(await link("down")).toMatchObject({ usingBackup: true });
+    const res = await call(`${API}/checks/settings`, { ...json({ enabled: false }), method: "PUT" });
+    expect(res.status).toBe(200);
+    expect(await link("down")).toMatchObject({ usingBackup: false });
+    expect(await location("down")).toBe("https://down.example/");
+  });
+
+  it("moves with a link through the JSON export, and an older file leaves it alone", async () => {
+    await createLink("moved", "https://a.example/", { backupUrl: "https://b.example/" });
+    const { links } = (await (await call(`${API}/export/links.json`, { headers: bearer })).json()) as { links: { config: Record<string, unknown> }[] };
+    expect(links[0]!.config).toMatchObject({ backupUrl: "https://b.example/", monitor: true });
+    const rows = links.map(({ clicks, ...l }: Record<string, unknown>) => (void clicks, l));
+    await call(`${API}/links/sh.example/moved`, { method: "DELETE", headers: bearer });
+    // monitor left out: a backup still switches checks on.
+    delete (rows[0]!.config as Record<string, unknown>).monitor;
+    expect(await (await call(`${API}/import`, json({ rows, mode: "skip" }))).json()).toMatchObject({ created: 1 });
+    expect(await link("moved")).toMatchObject({ backupUrl: "https://b.example/", monitor: true, usingBackup: false });
+    const history = (await (await call(`${API}/links/sh.example/moved/history`, { headers: bearer })).json()) as { versions: { snapshot?: { backup_url?: string } }[] };
+    expect(JSON.stringify(history)).toContain("https://b.example/");
+
+    // A file from before backups overwrites the link and keeps its backup.
+    delete (rows[0]!.config as Record<string, unknown>).backupUrl;
+    expect(await (await call(`${API}/import`, json({ rows, mode: "overwrite" }))).json()).toMatchObject({ updated: 1 });
+    expect(await link("moved")).toMatchObject({ backupUrl: "https://b.example/" });
+    // One that says "none" removes it; a bad one fails only its row.
+    (rows[0]!.config as Record<string, unknown>).backupUrl = null;
+    await call(`${API}/import`, json({ rows, mode: "overwrite" }));
+    expect(await link("moved")).toMatchObject({ backupUrl: null });
+    (rows[0]!.config as Record<string, unknown>).backupUrl = "https://a.example/";
+    expect((await (await call(`${API}/import`, json({ rows, mode: "overwrite" }))).json()) as { rows: { message?: string }[] }).toMatchObject({ errors: 1 });
+  });
+
+  it("fails an overwrite's backup when the link it keeps couldn't use one", async () => {
+    await createLink("kept", "https://a.example/", { monitor: false, neverCheck: true });
+    // A hand-made row: a backup, and nothing about checks, a page or a file, so the link keeps "never check".
+    const rows = [{ domain: "sh.example", slug: "kept", target: "https://a.example/", config: { backupUrl: "https://b.example/" } }];
+    const out = (await (await call(`${API}/import`, json({ rows, mode: "overwrite" }))).json()) as { errors: number; rows: { message?: string }[] };
+    expect(out).toMatchObject({ errors: 1 });
+    expect(out.rows[0]!.message).toContain("never be checked");
+    expect(await link("kept")).toMatchObject({ backupUrl: null });
+  });
+
+  it("leaves the backup when an import gives the link a new destination, and drops it from one that became a file", async () => {
+    routes["https://old.example/"] = status(500);
+    await createLink("swap", "https://old.example/", { backupUrl: "https://spare.example/" });
+    await confirmDown();
+    expect(await link("swap")).toMatchObject({ usingBackup: true });
+    // An overwrite with a working destination: visitors go there at once, the backup stays for next time.
+    const rows = [{ domain: "sh.example", slug: "swap", target: "https://new.example/" }];
+    expect(await (await call(`${API}/import`, json({ rows, mode: "overwrite" }))).json()).toMatchObject({ updated: 1 });
+    expect(await link("swap")).toMatchObject({ backupUrl: "https://spare.example/", usingBackup: false });
+    expect(await location("swap")).toBe("https://new.example/");
+
+    const key = "0".repeat(24);
+    await env.DB.prepare("INSERT INTO files (key, name, type, bytes, created_at, created_by, claimed_at) VALUES (?, 'a.pdf', 'application/pdf', 1, 1, 'x', 1)").bind(key).run();
+    const asFile = [{ ...rows[0], config: { file: { key, name: "a.pdf", type: "application/pdf", size: 1 } } }];
+    expect(await (await call(`${API}/import`, json({ rows: asFile, mode: "overwrite" }))).json()).toMatchObject({ updated: 1 });
+    expect(await link("swap")).toMatchObject({ backupUrl: null, usingBackup: false });
+  });
+
+  const putSettings = async (body: Record<string, unknown>) => expect((await call(`${API}/checks/settings`, { ...json(body), method: "PUT" })).status).toBe(200);
+  const pending = () => env.DB.prepare("SELECT value FROM settings WHERE key = 'backup_pending'").first<{ value: string }>();
+  /** Down, as the checks found it, while the links had no backup yet: the next syncBackups has them to switch. */
+  async function downWithoutSwitch(target: string, ...slugs: string[]) {
+    routes[target] = status(500);
+    for (const slug of slugs) await createLink(slug, target);
+    await confirmDown();
+    await env.DB.prepare("UPDATE links SET backup_url = 'https://spare.example/' WHERE slug IN (SELECT value FROM json_each(?))").bind(JSON.stringify(slugs)).run();
+  }
+  /** env.LINKS with `before` run ahead of each write. */
+  function kvWith(before: (key: string) => Promise<void> | void): KVNamespace {
+    const real = env.LINKS;
+    return new Proxy(real, {
+      get(t, p) {
+        if (p === "put") return async (key: string, ...rest: unknown[]) => (await before(key), (t.put as (...a: unknown[]) => Promise<void>)(key, ...rest));
+        const v = Reflect.get(t, p) as unknown;
+        return typeof v === "function" ? (v as (...a: unknown[]) => unknown).bind(t) : v;
+      },
+    });
+  }
+
+  it("doesn't use a backup on what was found before checking was turned back on", async () => {
+    routes["https://late.example/"] = status(500);
+    await createLink("late", "https://late.example/", { backupUrl: "https://spare.example/" });
+    await confirmDown();
+    expect(await link("late")).toMatchObject({ usingBackup: true });
+    await putSettings({ enabled: false });
+    expect(await link("late")).toMatchObject({ usingBackup: false });
+
+    // On again a month later: the old "down" is still stored, but nothing has checked it since.
+    await env.DB.prepare("UPDATE target_checks SET checked_at = checked_at - 30 * 86400").run();
+    await putSettings({ enabled: true });
+    expect(await link("late")).toMatchObject({ usingBackup: false });
+    expect((await patch("late", { title: "Late" })).status).toBe(200);
+    expect(await link("late")).toMatchObject({ usingBackup: false });
+    await env.DB.prepare("UPDATE target_checks SET next_at = ?").bind(Math.floor(Date.now() / 1000) + 3600).run();
+    await runLinkChecks(mailEnv);
+    expect(await link("late")).toMatchObject({ usingBackup: false });
+    expect(await location("late")).toBe("https://late.example/");
+
+    // A check now finds it still down: then it switches.
+    await makeDue();
+    await runLinkChecks(mailEnv);
+    expect(await link("late")).toMatchObject({ usingBackup: true });
+  });
+
+  it("finishes a switch whose save failed, even once the destination works again", async () => {
+    await downWithoutSwitch("https://flaky.example/", "flaky");
+    // Published, then saving it fails (the third batch: read, note, save).
+    let batches = 0;
+    const DB = new Proxy(env.DB, {
+      get(t, p) {
+        if (p === "batch") return (stmts: D1PreparedStatement[]) => (++batches === 3 ? Promise.reject(new Error("D1 is unavailable")) : t.batch(stmts));
+        const v = Reflect.get(t, p) as unknown;
+        return typeof v === "function" ? (v as (...a: unknown[]) => unknown).bind(t) : v;
+      },
+    });
+    await expect(syncBackups({ ...env, DB } as Env, await getCheckState(env.DB), 10)).rejects.toThrow("D1 is unavailable");
+    expect((await kv("flaky"))?.bk).toBe("https://spare.example/");
+    expect(await link("flaky")).toMatchObject({ usingBackup: false });
+    expect(JSON.parse((await pending())!.value)).toEqual([["sh.example", "flaky"]]);
+
+    // Fixed before the next run. D1 never said "on the backup", but the note has the run publish what D1 holds.
+    routes["https://flaky.example/"] = status(200);
+    await makeDue();
+    await runLinkChecks(mailEnv);
+    expect((await kv("flaky"))?.bk).toBeUndefined();
+    expect(await location("flaky")).toBe("https://flaky.example/");
+    expect(await pending()).toBeNull();
+  });
+
+  it("drops a deleted link a stopped switch left in KV, when no link has a backup any more", async () => {
+    // A call that published, then stopped, for the last link with a backup, deleted meanwhile: only its note and its record are left.
+    const leftOver = async () => {
+      await env.LINKS.put("sh.example/ghost", JSON.stringify({ u: "https://spare.example/" }));
+      await env.DB.prepare("INSERT INTO settings (key, value) VALUES ('backup_pending', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value").bind(JSON.stringify([["sh.example", "ghost"]])).run();
+    };
+    await leftOver();
+    await runLinkChecks(mailEnv);
+    expect(await kv("ghost")).toBeNull();
+    expect(await pending()).toBeNull();
+
+    // With checking turned off too.
+    await putSettings({ enabled: false });
+    await leftOver();
+    expect(await runLinkChecks(mailEnv)).toMatchObject({ skipped: expect.any(String) });
+    expect(await kv("ghost")).toBeNull();
+    expect(await pending()).toBeNull();
+  });
+
+  it("keeps a switch whose KV write failed for the next run", async () => {
+    await downWithoutSwitch("https://stuck.example/", "stuck");
+    const LINKS = kvWith(() => {
+      throw new Error("KV is unavailable");
+    });
+    expect(await syncBackups({ ...env, LINKS } as Env, await getCheckState(env.DB), 10)).toEqual({ on: [], off: [] });
+    expect(await link("stuck")).toMatchObject({ usingBackup: false });
+    expect(await pending()).not.toBeNull();
+    expect(await syncBackups(env, await getCheckState(env.DB), 10)).toEqual({ on: ["sh.example/stuck"], off: [] });
+    expect((await kv("stuck"))?.bk).toBe("https://spare.example/");
+    expect(await pending()).toBeNull();
+  });
+
+  it("publishes what an edit made meanwhile, and nothing for a link deleted meanwhile", async () => {
+    await downWithoutSwitch("https://busy.example/", "busy", "bye");
+    // Each is changed between being read and being published, so the switch publishes old data.
+    const raced = new Set<string>();
+    const LINKS = kvWith(async (key) => {
+      if (raced.has(key)) return;
+      raced.add(key);
+      if (key === "sh.example/busy") expect((await patch("busy", { target: "https://moved.example/" })).status).toBe(200);
+      if (key === "sh.example/bye") expect((await call(`${API}/links/sh.example/bye`, { method: "DELETE", headers: bearer })).status).toBe(200);
+    });
+    routes["https://moved.example/"] = status(200);
+    await syncBackups({ ...env, LINKS } as Env, await getCheckState(env.DB), 10);
+    expect(await kv("busy")).toMatchObject({ u: "https://moved.example/" });
+    expect((await kv("busy"))?.bk).toBeUndefined();
+    expect(await link("busy")).toMatchObject({ usingBackup: false });
+    expect(await kv("bye")).toBeNull();
+    expect(await pending()).toBeNull();
+  });
+
+  it("keeps a backup an older file doesn't mention working, and drops it when the file turns checks off", async () => {
+    await createLink("kept", "https://a.example/", { backupUrl: "https://b.example/" });
+    const row = (config: Record<string, unknown>) => [{ domain: "sh.example", slug: "kept", target: "https://a.example/", config }];
+    // Checks off in the file: a backup still needs them, so the link stays checked.
+    expect(await (await call(`${API}/import`, json({ rows: row({ monitor: false, neverCheck: false }), mode: "overwrite" }))).json()).toMatchObject({ updated: 1 });
+    expect(await link("kept")).toMatchObject({ backupUrl: "https://b.example/", monitor: true });
+    // Never checked: the backup could never be used, so it goes, and the row says so.
+    const res = (await (await call(`${API}/import`, json({ rows: row({ neverCheck: true }), mode: "overwrite" }))).json()) as { updated: number; rows: { message?: string }[] };
+    expect(res.updated).toBe(1);
+    expect(res.rows[0]!.message).toContain("backup destination was removed");
+    expect(await link("kept")).toMatchObject({ backupUrl: null, usingBackup: false });
+    // And the link can still be edited.
+    expect((await patch("kept", { title: "Still editable" })).status).toBe(200);
+  });
+
+  it("uses the backup at once when a down link is turned on in bulk, restored, brought back or imported", async () => {
+    routes["https://dead.example/"] = status(500);
+    await createLink("dead", "https://dead.example/", { backupUrl: "https://spare.example/" });
+    await confirmDown();
+    expect(await link("dead")).toMatchObject({ usingBackup: true });
+    const bulk = (action: string) => call(`${API}/links/bulk`, json({ links: [{ domain: "sh.example", slug: "dead" }], action }));
+
+    // Turned off and on in bulk, with a check run in between (it takes a link that's off off its backup).
+    expect((await bulk("disable")).status).toBe(200);
+    expect(await link("dead")).toMatchObject({ usingBackup: false });
+    await runLinkChecks(mailEnv);
+    expect((await bulk("enable")).status).toBe(200);
+    expect(await link("dead")).toMatchObject({ usingBackup: true });
+    expect(await location("dead")).toBe("https://spare.example/");
+
+    // Turned off, then an earlier (on) version restored.
+    expect((await patch("dead", { active: false })).status).toBe(200);
+    expect(await link("dead")).toMatchObject({ usingBackup: false });
+    await runLinkChecks(mailEnv);
+    const { versions } = (await (await call(`${API}/links/sh.example/dead/history`, { headers: bearer })).json()) as { versions: { id: number; snapshot: { active: number } }[] };
+    const on = versions.find((v) => v.snapshot.active === 1)!;
+    expect((await call(`${API}/links/sh.example/dead/history/${on.id}/restore`, { method: "POST", headers: bearer })).status).toBe(200);
+    expect(await link("dead")).toMatchObject({ usingBackup: true });
+
+    // Deleted and brought back.
+    expect((await call(`${API}/links/sh.example/dead`, { method: "DELETE", headers: bearer })).status).toBe(200);
+    expect((await call(`${API}/deleted/sh.example/dead/restore`, { method: "POST", headers: bearer })).status).toBe(201);
+    expect(await link("dead")).toMatchObject({ usingBackup: true });
+    expect((await kv("dead"))?.bk).toBe("https://spare.example/");
+
+    // Turned off and on again by an import.
+    const rows = (active: boolean) => [{ domain: "sh.example", slug: "dead", target: "https://dead.example/", config: { active, monitor: true } }];
+    await call(`${API}/import`, json({ rows: rows(false), mode: "overwrite" }));
+    expect(await link("dead")).toMatchObject({ usingBackup: false });
+    await runLinkChecks(mailEnv);
+    await call(`${API}/import`, json({ rows: rows(true), mode: "overwrite" }));
+    expect(await link("dead")).toMatchObject({ usingBackup: true });
+    expect((await kv("dead"))?.bk).toBe("https://spare.example/");
+  });
+
+  it("says a link has a backup when only its routed destination fails, so stopping its checks can remove it", async () => {
+    routes["https://main.example/"] = status(200);
+    routes["https://variant.example/"] = status(500);
+    const routing = { rules: [{ id: "r1", name: "", enabled: true, devices: ["ios"], countries: [], countryMode: "in", variants: [{ id: "v0", label: "V0", url: "https://variant.example/", weight: 100 }] }] };
+    await createLink("split", "https://main.example/", { backupUrl: "https://spare.example/", routing });
+    await runLinkChecks(mailEnv);
+    const list = (await (await call(`${API}/checks`, { headers: bearer })).json()) as LinkChecksDTO;
+    const failing = list.items.find((i) => i.target === "https://variant.example/")!;
+    expect(failing.links).toEqual([expect.objectContaining({ slug: "split", part: "routing", backup: null, hasBackup: true })]);
+    expect(list.items.find((i) => i.target === "https://main.example/")!.links).toEqual([expect.objectContaining({ part: "target", backup: "ready", hasBackup: true })]);
+    // What "Stop checking" sends for it: refused without removing the backup, accepted with.
+    expect((await patch("split", { neverCheck: true })).status).toBe(400);
+    expect((await patch("split", { neverCheck: true, backupUrl: null })).status).toBe(200);
+  });
+
+  it("refuses a backup it could never use", async () => {
+    const create = (body: Record<string, unknown>) => call(`${API}/links`, json({ target: "https://a.example/", ...body }));
+    expect(await (await create({ backupUrl: "https://a.example/" })).json()).toMatchObject({ error: expect.stringContaining("different address") });
+    expect(await (await create({ backupUrl: "https://b.example/", neverCheck: true })).json()).toMatchObject({ error: expect.stringContaining("never be checked") });
+    expect((await create({ backupUrl: "http://b.example/" })).status).toBe(400);
+    expect((await create({ backupUrl: `${ORIGIN}/loop` })).status).toBe(400);
+    await createLink("keep", "https://a.example/", { backupUrl: "https://b.example/" });
+    expect((await patch("keep", { neverCheck: true })).status).toBe(400);
   });
 });

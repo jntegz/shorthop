@@ -89,6 +89,11 @@ export const LINK_HELP = {
     "Never check this link",
     "Keeps this link out of destination checks for good: it isn't checked when Link health checks only the links switched on, nor when it checks all links. Use it for pages that only work when signed in, or that you know block automated visitors, so they never alert. Check now on the link's page still works. Switching on “Check that the destination works” turns this off.",
   ),
+  backup: h(
+    "Backup destination",
+    `Where visitors go while the destination is down: a mirror, a status page, another copy of the offer. After ${DOWN_AFTER_FAILS} failed checks in a row this link sends people to the backup, and back to the destination after the first check that works. A link with a backup is checked at least every hour, and a failed check is tried again within half an hour, so the switch usually happens within two hours. It needs automatic checking turned on under Link health. Smart routing rules still apply: only visitors who would go to the destination get the backup. Pages that refuse automated visitors never count as down, so they never switch.`,
+    "sh.example/shop → shop.example.com, or backup.example.com while it's down",
+  ),
   passQuery: h(
     "Pass query parameters through",
     "Forwards extra ?parameters from the short link to the destination, unchanged and in order. Two are kept by Shorthop for its stats and never forwarded: s (source tag) and q=1 (QR scan). When this is off, extra parameters are dropped. A parameter that's already in the destination keeps the destination's value. Anyone opening the link can add others, so the destination shouldn't trust them. On a hosted checkout, a visitor can't set the checkout reference.",
@@ -137,7 +142,7 @@ export const SETTINGS_HELP = {
   ),
   exports: h(
     "Exports",
-    "Links CSV: every link with all its settings. Daily stats CSV: human clicks, daily unique visitors and bots per link and day, from the saved daily summaries, so today isn't included. Daily uniques add up per day, so a visitor who returns on three days counts three times. Cells starting with =, +, - or @ get a leading ' so spreadsheets don't run them as formulas.",
+    "Links CSV: every link with all its settings. Daily stats CSV: human clicks, daily unique visitors and bots per link and day, from the saved daily summaries, so today isn't included. Daily uniques add up per day, so a visitor who returns on three days counts three times. Cells starting with =, +, - or @ get a leading ' so spreadsheets don't run them as formulas. Static redirects: active links that only redirect, as 302 rules for nginx, Apache, Caddy or a _redirects file (Netlify, Cloudflare Pages). UTM tags are filled in as for a click without a source tag. Clicks through another server aren't counted here and end dates aren't kept; the file's first lines list what else differs.",
   ),
   api: h(
     "API and iOS Shortcut",

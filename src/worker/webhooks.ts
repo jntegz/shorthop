@@ -14,7 +14,7 @@ import { isFetchableUrl } from "../shared/link-check";
 import { fromBase64Url, toBase64Url } from "../shared/password";
 import type { WebhookDTO, WebhookDeliveryDTO } from "../shared/types";
 import { DELIVERY_RETENTION_DAYS, DELIVERY_TIMEOUT_MS, milestoneFor, RETRY_DELAYS_SEC, type WebhookEvent, type WebhookFieldSet } from "../shared/webhooks";
-import { getSetting, nowSec, setSettingStmt, type LinkRow } from "./db";
+import { getSetting, nowSec, setSettingStmt, usesBackup, type LinkRow } from "./db";
 import { webhookSignature } from "./mailer";
 import { planLimits } from "./plan";
 import { limiterKey } from "./session";
@@ -120,6 +120,9 @@ export function linkPayload(row: LinkRow): Record<string, unknown> {
     smart_routing: Boolean(row.routing),
     /** The uploaded file's name, when the link serves one. */
     file: parseFile(row.file)?.name ?? null,
+    /** Where people go while destination checks find the target down, and whether they do now. */
+    backup_url: row.backup_url ?? null,
+    using_backup: usesBackup(row),
     created_at: iso(row.created_at),
     updated_at: iso(row.updated_at),
   };
@@ -133,6 +136,7 @@ const FIELD_NAMES: Record<HistoryField, string> = {
   qr: "qr_design",
   password_hash: "password",
   max_clicks: "max_clicks",
+  backup_url: "backup_url",
   bio: "bio_page",
   file: "file",
   title: "title",
@@ -201,7 +205,7 @@ export async function protectedLinks(db: D1Database): Promise<Set<string>> {
   return new Set(results.map((r) => linkKey(r.domain, r.slug)));
 }
 
-type PayloadLink = { domain: string; slug: string; target?: string; file?: string | null; password_protected?: boolean };
+type PayloadLink = { domain: string; slug: string; target?: string; file?: string | null; backup_url?: string | null; using_backup?: boolean; password_protected?: boolean };
 
 /**
  * A stored event without where password-protected links go: those that had a
@@ -221,6 +225,9 @@ export function withoutProtected(type: string, payload: string, hidden: Readonly
   if (data?.link && "target" in data.link && (data.link.password_protected || isHidden(data.link))) {
     data.link.target = "";
     if ("file" in data.link) data.link.file = null;
+    // The backup is where the link sends people while its target is down: as hidden as the target.
+    if ("backup_url" in data.link) data.link.backup_url = null;
+    if ("using_backup" in data.link) data.link.using_backup = false;
     return JSON.stringify(event);
   }
   if (data && Array.isArray(data.links) && data.links.some(isHidden)) {
@@ -255,17 +262,17 @@ const subscribed = (h: HookRow, type: string) => {
   }
 };
 
+/** Anything that can keep background work alive (Workers' or Hono's execution context). */
+export interface Background {
+  waitUntil(p: Promise<unknown>): void;
+}
+
 /**
  * Queues an event for every active endpoint that wants it. With `ctx`, the
  * deliveries are attempted right away in the background; otherwise the next
  * cron run sends them. Never throws: a webhook problem must not fail the
  * action that caused it.
  */
-/** Anything that can keep background work alive (Workers' or Hono's execution context). */
-export interface Background {
-  waitUntil(p: Promise<unknown>): void;
-}
-
 export async function emit(env: Env, type: WebhookEvent, data: Record<string, unknown>, opts: { ctx?: Background; only?: number } = {}): Promise<string[]> {
   return emitAll(env, [{ type, data }], opts);
 }
@@ -398,13 +405,14 @@ async function attempt(env: Env, d: DeliveryRow, hook: HookRow | undefined, fetc
 
 /**
  * What a cron run sends: payments first, then the oldest of the rest with
- * traffic spikes (whose sources visitors can make up) behind everything else.
+ * traffic spikes and tracked clicks (which any visitor can set off) behind
+ * everything else.
  * One place stays for the rest, so a run of payments can't hold it back for good.
  */
 async function dueDeliveries(db: D1Database, now: number, budget: number): Promise<DeliveryRow[]> {
   const [payments, others] = await db.batch<DeliveryRow>([
     db.prepare("SELECT * FROM webhook_deliveries WHERE status = 'pending' AND next_at <= ?1 AND event_type = 'site.payment' ORDER BY next_at LIMIT ?2").bind(now, budget),
-    db.prepare("SELECT * FROM webhook_deliveries WHERE status = 'pending' AND next_at <= ?1 AND event_type != 'site.payment' ORDER BY event_type = 'site.traffic_spike', next_at LIMIT ?2").bind(now, budget),
+    db.prepare("SELECT * FROM webhook_deliveries WHERE status = 'pending' AND next_at <= ?1 AND event_type != 'site.payment' ORDER BY event_type IN ('site.traffic_spike', 'link.tracked_click'), next_at LIMIT ?2").bind(now, budget),
   ]);
   const rest = others?.results ?? [];
   const first = (payments?.results ?? []).slice(0, rest.length && budget > 1 ? budget - 1 : budget);

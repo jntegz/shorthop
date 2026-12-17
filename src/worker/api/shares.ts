@@ -147,7 +147,8 @@ export const sharesApi = new Hono<AppEnv>()
     const row = await c.env.DB.prepare("SELECT show_revenue FROM stat_shares WHERE id = ?").bind(id).first<Pick<ShareRow, "show_revenue">>();
     if (!row) return c.json({ error: "Share not found" }, 404);
     if (row.show_revenue === 1 && !can(c.get("actor"), "revenue.view")) return c.json(REVENUE_REPORT, 403);
-    const res = await c.env.DB.prepare("DELETE FROM stat_shares WHERE id = ?").bind(id).run();
-    if (!res.meta.changes) return c.json({ error: "Share not found" }, 404);
+    // Only an ended one, as the admin offers it: one still working is stopped first, with a record of when.
+    const res = await c.env.DB.prepare("DELETE FROM stat_shares WHERE id = ?1 AND (revoked_at IS NOT NULL OR (expires_at IS NOT NULL AND expires_at <= ?2))").bind(id, nowSec()).run();
+    if (!res.meta.changes) return c.json({ error: "This share still works. Stop sharing it first (revoke), then remove it." }, 409);
     return c.json({ ok: true });
   });

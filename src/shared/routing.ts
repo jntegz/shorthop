@@ -113,6 +113,26 @@ export function pickRoute(rules: readonly MatchableRule[], ctx: RouteContext, ra
   return null;
 }
 
+/** Clicks each variant needs before splitLeader names one. */
+export const MIN_SPLIT_SAMPLE = 100;
+
+/**
+ * The variant of a split that is ahead by more than chance would explain: a
+ * two-proportion z-test of the best rate against the runner-up's, at 95%, once
+ * every variant has MIN_SPLIT_SAMPLE clicks. `wins` is the success counted per
+ * click (new customers, or visits with a goal). Null while it's too early to say.
+ */
+export function splitLeader(variants: readonly { key: string; clicks: number; wins: number }[]): string | null {
+  if (variants.length < 2 || variants.some((v) => v.clicks < MIN_SPLIT_SAMPLE)) return null;
+  // A token can bring a few visitors, so a variant could show more wins than clicks: never more than one per click here.
+  const rated = variants.map((v) => ({ key: v.key, n: v.clicks, w: Math.min(Math.max(v.wins, 0), v.clicks) }));
+  const [a, b] = rated.sort((x, y) => y.w / y.n - x.w / x.n) as [(typeof rated)[number], (typeof rated)[number]];
+  const pooled = (a.w + b.w) / (a.n + b.n);
+  const se = Math.sqrt(pooled * (1 - pooled) * (1 / a.n + 1 / b.n));
+  if (!(se > 0)) return null;
+  return (a.w / a.n - b.w / b.n) / se > 1.96 ? a.key : null;
+}
+
 /** The first enabled rule that matches, for the simulator. */
 export function matchingRule(routing: Routing | null, ctx: RouteContext): { rule: RouteRule; index: number } | null {
   if (!routing) return null;

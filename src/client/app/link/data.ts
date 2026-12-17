@@ -81,6 +81,16 @@ export function useLinkRevenueYear(domain: string, slug: string, enabled: boolea
   });
 }
 
+/** What the visits of each smart-routing route did in the stats' period (from, to: inclusive UTC days). */
+export function useLinkRouteResults(domain: string, slug: string, from: string, to: string, enabled: boolean) {
+  return useQuery({
+    queryKey: keys.linkRoutes(domain, slug, from, to),
+    queryFn: () => call(api.sites["by-link"][":domain"][":slug"].routes.$get({ param: { domain, slug }, query: { from, to } })),
+    enabled,
+    staleTime: 60_000,
+  });
+}
+
 // ---- Revenue in the chosen period ----
 
 export interface LinkSiteMoney {

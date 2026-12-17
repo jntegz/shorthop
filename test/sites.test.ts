@@ -1,16 +1,17 @@
 import { env } from "cloudflare:test";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { SiteDTO, SiteOverviewDTO, SiteBreakdownRow, SitePaymentDTO, ConnectionDTO, LinkRevenueDTO } from "../src/shared/sites";
+import type { SiteDTO, SiteOverviewDTO, SiteBreakdownRow, SitePaymentDTO, ConnectionDTO, LinkRevenueDTO, LinkRouteResultsDTO } from "../src/shared/sites";
 import { hostBelongs, pathMatches } from "../src/shared/sites";
 import { bucketEdges, localDate, localMidnight } from "../src/shared/tz";
 import { bytesToBase64, bytesToHex, sign } from "../src/worker/revenue/crypto";
 import { convert } from "../src/worker/revenue/fx";
 import { signClickToken, verifyClickToken } from "../src/worker/web/token";
 import { attributionOf } from "../src/worker/web/source";
+import { withdrawVisitor } from "../src/worker/web/erasure";
 import { FLUSH_ROWS, resetCollectBudget } from "../src/worker/web/budget";
 import { FREE } from "../src/worker/plan";
 import type { SystemHealthDTO } from "../src/shared/types";
-import { API, call, json, ORIGIN, putLink, resetData } from "./helpers";
+import { API, call, captureClicks, json, ORIGIN, putLink, resetData } from "./helpers";
 import { addUser, adminCall } from "./people";
 
 beforeEach(async () => {
@@ -110,6 +111,16 @@ describe("shared helpers", () => {
     expect(await verifyClickToken("other", t, 1010)).toBeNull();
     expect(await verifyClickToken("secret", t, 1000 + 8 * 86400)).toBeNull();
     expect(await verifyClickToken("secret", t.replace(/^./, "A"), 1010)).toBeNull();
+  });
+
+  it("carries the smart-routing route in a click token, and reads tokens from before it", async () => {
+    const routed = await signClickToken("secret", { domain: "sh.example", slug: "a", source: "x", at: 1000, site: "s1", route: "r1.b" });
+    expect(await verifyClickToken("secret", routed, 1010)).toMatchObject({ slug: "a", site: "s1", route: "r1.b" });
+    const plain = await verifyClickToken("secret", await signClickToken("secret", { domain: "sh.example", slug: "a", source: "x", at: 1000 }), 1010);
+    expect(plain).not.toBeNull();
+    expect(plain).not.toHaveProperty("route");
+    // Signed, but not a route key: ignored rather than stored.
+    expect(await verifyClickToken("secret", await signClickToken("secret", { domain: "sh.example", slug: "a", source: "x", at: 1000, route: "../x" }), 1010)).not.toHaveProperty("route");
   });
 
   it("converts through EUR at the day's rate", async () => {
@@ -262,6 +273,57 @@ describe("short link → site", () => {
     const site2 = await createSite();
     const forged = await pageview(site2, `${SITE_ORIGIN}/`, { c: `${token!.split(".")[0]}.AAAAAAAAAAA` });
     expect(await env.DB.prepare("SELECT channel FROM web_sessions WHERE id = ?").bind(forged).first("channel")).toBe("Direct");
+  });
+
+  it("credits visits, goals and sales to the variant of a split that brought them", async () => {
+    const site = await createSite();
+    const variant = (id: string) => ({ id, url: `${SITE_ORIGIN}/${id}`, weight: 50, l: id.toUpperCase() });
+    await putLink("ab", { u: `${SITE_ORIGIN}/`, ro: [{ id: "r1", devices: [], countries: [], countryMode: "in", variants: [variant("a"), variant("b")] }] });
+    const click = async (ip: string) => {
+      const res = await call(`${ORIGIN}/ab`, { headers: { "User-Agent": UA, "CF-Connecting-IP": ip }, redirect: "manual" });
+      const to = new URL(res.headers.get("Location")!);
+      return { path: to.pathname, token: to.searchParams.get("sh_c")! };
+    };
+    // The same person gets the same variant every time today, without a cookie.
+    const first = await click("198.51.100.1");
+    for (let i = 0; i < 5; i++) expect((await click("198.51.100.1")).path).toBe(first.path);
+    // Someone on another network may get the other one.
+    let other: { ip: string; path: string; token: string } | null = null;
+    for (let i = 2; i < 60 && !other; i++) {
+      const c = await click(`198.51.100.${i}`);
+      if (c.path !== first.path) other = { ip: `198.51.100.${i}`, ...c };
+    }
+    expect(other).not.toBeNull();
+    const keyOf = (path: string) => `r1.${path.slice(1)}`;
+    expect((await verifyClickToken(env.SESSION_SECRET, first.token, now()))?.route).toBe(keyOf(first.path));
+
+    // The first visitor signs up; the second buys.
+    const visitor = (ip: string) => ({ "CF-Connecting-IP": ip });
+    const firstRef = await pageview(site, `${SITE_ORIGIN}${first.path}`, { c: first.token }, visitor("198.51.100.1"));
+    expect(await env.DB.prepare("SELECT link_route FROM web_sessions WHERE id = ?").bind(firstRef).first("link_route")).toBe(keyOf(first.path));
+    expect((await collect(site, { t: "goal", n: "signup", u: `${SITE_ORIGIN}${first.path}` }, visitor("198.51.100.1"))).status).toBe(200);
+    const otherRef = await pageview(site, `${SITE_ORIGIN}${other!.path}`, { c: other!.token }, visitor(other!.ip));
+    await call(`${API}/sites/${site.id}/payments`, json({ id: "o-1", amount: 49, currency: "USD", ref: otherRef }));
+
+    const today = new Date().toISOString().slice(0, 10);
+    const path = `/sites/by-link/sh.example/ab/routes?from=${today}&to=${today}`;
+    const results = await (await call(`${API}${path}`, { headers: json({}).headers })).json<LinkRouteResultsDTO>();
+    expect(results).toMatchObject({ currency: "USD", money: true, otherCurrencies: false });
+    const byKey = new Map(results.routes.map((r) => [r.key, r]));
+    expect(byKey.get(keyOf(first.path))).toMatchObject({ visits: 1, converted: 1, payments: 0, revenue: 0 });
+    expect(byKey.get(keyOf(other!.path))).toMatchObject({ visits: 1, converted: 0, payments: 1, customers: 1, revenue: 4900 });
+
+    // Statistics without money for people who can't see revenue; a day before the visits has none.
+    await addUser("viewer@example.com", "user", ["stats.view"]);
+    const viewer = await (await adminCall("viewer@example.com", path)).json<LinkRouteResultsDTO>();
+    expect(viewer.money).toBe(false);
+    // Not even which currency earned most.
+    expect(viewer).toMatchObject({ currency: null, otherCurrencies: false });
+    expect(viewer.routes.every((r) => r.revenue === 0 && r.payments === 0 && r.customers === 0)).toBe(true);
+    expect(viewer.routes.reduce((n, r) => n + r.visits, 0)).toBe(2);
+    const yesterday = new Date(Date.now() - 86400_000).toISOString().slice(0, 10);
+    expect((await (await call(`${API}/sites/by-link/sh.example/ab/routes?from=${yesterday}&to=${yesterday}`, { headers: json({}).headers })).json<LinkRouteResultsDTO>()).routes).toEqual([]);
+    expect((await call(`${API}/sites/by-link/sh.example/ab/routes?from=${today}&to=${yesterday}`, { headers: json({}).headers })).status).toBe(400);
   });
 
   it("doesn't tag clicks while the site's tracking is paused", async () => {
@@ -487,6 +549,61 @@ describe("matching without a reference", () => {
     await call(`${API}/sites/${site.id}/payments`, json({ id: "o-1", amount: 99, currency: "USD", ref }));
     const rev = await (await call(`${API}/sites/by-link/sh.example/launch`, { headers: json({}).headers })).json<LinkRevenueDTO>();
     expect(rev).toMatchObject({ revenue: 9900, payments: 1, sessions: 1 });
+  });
+});
+
+describe("conversions from your server", () => {
+  it("counts a server's event as a goal of the visit, with its source and link", async () => {
+    const site = await createSite();
+    await putLink("launch", { u: `${SITE_ORIGIN}/` });
+    const token = new URL((await call(`${ORIGIN}/launch?s=li`, { headers: { "User-Agent": UA }, redirect: "manual" })).headers.get("Location")!).searchParams.get("sh_c");
+    const ref = await pageview(site, `${SITE_ORIGIN}/`, { c: token });
+    const visitor = (await env.DB.prepare("SELECT visitor_id FROM web_sessions WHERE id = ?").bind(ref).first<{ visitor_id: string }>())!.visitor_id;
+
+    const { points, CLICKS: WEB } = captureClicks();
+    const send = (body: unknown) => call(`${API}/sites/${site.id}/events`, json(body), { WEB });
+    const res = await send({ name: "signup", ref, props: { plan: "pro", seats: 3 } });
+    expect(res.status).toBe(201);
+    expect(await res.json()).toEqual({ ok: true, visit: ref });
+    // By the visitor id too: its latest visit.
+    expect((await send({ name: "trial_started", visitorId: visitor })).status).toBe(201);
+    expect(await env.DB.prepare("SELECT goals FROM web_sessions WHERE id = ?").bind(ref).first("goals")).toBe(2);
+    // The same event the tracker writes for a goal: the visit's source, link and visitor, the name and props.
+    const blobs = points[0]!.blobs!;
+    expect(blobs[0]).toBe("goal");
+    expect(blobs[4]).toBe("LinkedIn");
+    expect(blobs[5]).toBe("Short link");
+    expect(blobs[15]).toBe(ref);
+    expect(blobs[16]).toBe(visitor);
+    expect(blobs[17]).toBe("signup");
+    expect(blobs[18]).toBe("launch");
+    expect(blobs[19]).toBe("plan=pro; seats=3");
+    expect(points[1]!.blobs![17]).toBe("trial_started");
+
+    // Refusals: no visit, nothing to find it by, a bad property, too many.
+    expect((await send({ name: "signup", ref: "AAAAAAAAAAAAAAAA" })).status).toBe(404);
+    expect((await send({ name: "signup" })).status).toBe(400);
+    expect((await send({ name: "signup", ref, props: { "bad key": 1 } })).status).toBe(400);
+    expect((await send({ name: "signup", ref, props: Object.fromEntries(Array.from({ length: 11 }, (_, i) => [`k${i}`, i])) })).status).toBe(400);
+    // Only people who manage websites may report them.
+    await addUser("viewer@example.com", "user", ["stats.view"]);
+    expect((await adminCall("viewer@example.com", `/sites/${site.id}/events`, json({ name: "signup", ref }))).status).toBe(403);
+    expect(points).toHaveLength(2);
+  });
+
+  it("ignores events while tracking is paused, and for a visitor who was erased", async () => {
+    const site = await createSite();
+    const ref = await pageview(site);
+    const { points, CLICKS: WEB } = captureClicks();
+    const send = () => call(`${API}/sites/${site.id}/events`, json({ name: "signup", ref }), { WEB });
+    expect((await call(`${API}/sites/${site.id}`, { ...json({ tracking: false }), method: "PATCH" })).status).toBe(200);
+    expect(await (await send()).json()).toMatchObject({ ok: true, ignored: "paused" });
+    expect((await call(`${API}/sites/${site.id}`, { ...json({ tracking: true }), method: "PATCH" })).status).toBe(200);
+    const visitor = (await env.DB.prepare("SELECT visitor_id FROM web_sessions WHERE id = ?").bind(ref).first<{ visitor_id: string }>())!.visitor_id;
+    expect(await withdrawVisitor(env, site.id, visitor, now())).toBeGreaterThan(0);
+    expect(await (await send()).json()).toMatchObject({ ok: true, ignored: "erased" });
+    expect(await env.DB.prepare("SELECT goals FROM web_sessions WHERE id = ?").bind(ref).first("goals")).toBe(0);
+    expect(points).toHaveLength(0);
   });
 });
 

@@ -98,6 +98,9 @@ describe("link types in the admin", () => {
     const flagged = { unsafe: "flagged" as const, file: null };
     expect(warnsVisitors(flagged)).toBe(true);
     expect(warnsVisitors({ ...flagged, unsafe: "trusted" })).toBe(false);
+    // A flagged backup: only while visitors are sent to it.
+    expect(warnsVisitors({ ...flagged, unsafe: "backup", usingBackup: false })).toBe(false);
+    expect(warnsVisitors({ ...flagged, unsafe: "backup", usingBackup: true })).toBe(true);
     const { key } = await upload();
     const link = await create({ file: { key } });
     expect(warnsVisitors({ ...link, unsafe: "flagged" })).toBe(false);

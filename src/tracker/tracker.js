@@ -22,7 +22,8 @@
  * data-sh-scroll="name" (+ -threshold 0–1, -delay ms) when scrolled into view.
  *
  * Cookieless sites store nothing on the device. Persistent sites keep one
- * first-party ID in localStorage (sh_vid), unless the browser sends GPC/DNT.
+ * first-party ID in localStorage (sh_vid), unless the browser sends GPC/DNT and the
+ * site respects it (the default; its settings can turn that off).
  * Consent sites do that only after shorthop("consent", true).
  *
  * Other scripts on the page can read sh_vid, shorthop.visitor() and

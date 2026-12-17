@@ -66,6 +66,10 @@ interface FormState {
   monitor: boolean;
   /** Never checked, even when Link health checks every link. Switching it on switches monitor off, and the other way round. */
   neverCheck: boolean;
+  /** A backup destination, used while checks say the destination is down. Needs checks, so it switches monitor on. */
+  backupOn: boolean;
+  /** Kept while backupOn is off, so switching it back on brings it back. */
+  backupUrl: string;
   broken: boolean;
   /** While broken: the "no longer working" page alone, or pointing to another of your links. */
   deadEnd: "page" | "link";
@@ -107,6 +111,8 @@ function initial(link?: LinkDTO, slug = "", domain = "", target = "", title = ""
     passQuery: link?.passQuery ?? false,
     monitor: link?.monitor ?? false,
     neverCheck: link?.neverCheck ?? false,
+    backupOn: Boolean(link?.backupUrl),
+    backupUrl: link?.backupUrl ?? "",
     broken: link?.broken ?? false,
     deadEnd: link?.replacement ? "link" : "page",
     replacement: link?.replacement ? linkKey(link.replacement.domain, link.replacement.slug) : "",
@@ -141,11 +147,16 @@ function fieldsOf(f: FormState) {
     passQuery: f.passQuery,
     monitor: f.monitor,
     neverCheck: f.neverCheck,
+    // A bio page or a file has no destination for a backup to stand in for.
+    backupUrl: hasBackup(f) ? f.backupUrl.trim() : null,
     routing: f.rules.length ? { rules: f.rules } : null,
     preview: f.preview,
     maxClicks: f.capOn ? Number(f.maxClicks) : null,
   };
 }
+
+/** Whether the form saves a backup destination. */
+const hasBackup = (f: FormState): boolean => f.backupOn && !f.bio && !f.asFile && Boolean(f.backupUrl.trim());
 
 /** What only an existing link has. */
 function editFieldsOf(f: FormState) {
@@ -173,7 +184,11 @@ export function LinkForm({ open, onOpenChange, link, initialSlug, initialDomain,
   const policyQ = useTrackingPolicy(open && canTrack);
   const checkAll = useMe().data?.workspace.checkScope === "all";
   const fallbackUrl = useMe().data?.workspace.fallbackUrl ?? "";
+  const checksOff = useMe().data?.workspace.checksEnabled === false;
   const [f, setF] = useState<FormState>(() => initial(link, initialSlug, initialDomain, initialTarget, initialTitle));
+  // The security service's answer is about the saved destinations: shown (and its "trust" sent) only while they're unchanged.
+  const flagShown =
+    Boolean(link?.unsafe) && f.target.trim() === link?.target && (link?.unsafe !== "backup" || (hasBackup(f) && f.backupUrl.trim() === link.backupUrl));
   const filesOn = useMe().data?.workspace.filesAvailable ?? false;
   const [uploading, setUploading] = useState(false);
   const [touched, setTouched] = useState(false);
@@ -246,6 +261,7 @@ export function LinkForm({ open, onOpenChange, link, initialSlug, initialDomain,
     slug: !editing && f.slug ? validateSlug(f.slug, "native") : null,
     utmTemplate: f.utm && f.utmCustom ? (f.utmProblem ?? (f.utmTemplate ? validateUtmTemplate(f.utmTemplate) : "Fill in at least one parameter.")) : null,
     replacement: editing && f.broken && f.deadEnd === "link" && !f.replacement ? "Pick the link to send visitors to, or choose Error page." : null,
+    backupUrl: backupError(f, link, domains),
   };
   // Other links already going to this destination: a warning, never a block.
   const normalizedTarget = targetCheck?.ok ? targetCheck.url : "";
@@ -301,7 +317,7 @@ export function LinkForm({ open, onOpenChange, link, initialSlug, initialDomain,
     !trackingError &&
     !fileError &&
     bioProblems.length === 0 &&
-    !errors.target && !errors.slug && !errors.utmTemplate && !errors.replacement && routingErrors.length === 0 && previewProblems.length === 0 && !passwordError && !capError;
+    !errors.target && !errors.slug && !errors.utmTemplate && !errors.replacement && !errors.backupUrl && routingErrors.length === 0 && previewProblems.length === 0 && !passwordError && !capError;
 
   const save = useMutation({
     mutationFn: async () => {
@@ -311,7 +327,7 @@ export function LinkForm({ open, onOpenChange, link, initialSlug, initialDomain,
         const json = {
           ...changedFields(editFieldsOf(f), editFieldsOf(initial(base ?? link))),
           ...password,
-          ...(link.unsafe && f.target.trim() === link.target ? { trustDestination: trust } : {}),
+          ...(flagShown ? { trustDestination: trust } : {}),
         };
         return (await call(api.links[":domain"][":slug"].$patch({ param: { domain: link.domain, slug: link.slug }, json }))).link;
       }
@@ -430,10 +446,14 @@ export function LinkForm({ open, onOpenChange, link, initialSlug, initialDomain,
             </p>
           ) : null}
           {checkout ? <p className="mt-1.5 text-xs text-muted">{checkout}</p> : null}
-          {link?.unsafe && f.target.trim() === link.target ? (
+          {flagShown && link?.unsafe !== "backup" ? (
             <div className="mt-2 rounded-md border border-danger/30 bg-danger-soft px-3 py-2 text-xs text-danger">
-              Cloudflare's security service lists this {f.asFile ? "address" : "destination"} as malware or phishing
-              {trust ? "" : f.asFile ? ". Visitors who are sent here because the file is missing see a warning first" : ", so visitors see a warning before going on"}.
+              {f.bio
+                ? `Cloudflare's security service lists one of this page's buttons, or its fallback address, as malware or phishing${trust ? "" : ", so visitors see a warning before the page"}.`
+                : <>
+                    Cloudflare's security service lists this {f.asFile ? "address" : "destination"} as malware or phishing
+                    {trust ? "" : f.asFile ? ". Visitors who are sent here because the file is missing see a warning first" : ", so visitors see a warning before going on"}.
+                  </>}
               <label className="mt-1.5 flex items-center gap-2 text-fg">
                 <input type="checkbox" checked={trust} onChange={(e) => setTrust(e.target.checked)} />I trust this destination: don't warn visitors
               </label>
@@ -796,7 +816,8 @@ export function LinkForm({ open, onOpenChange, link, initialSlug, initialDomain,
           <Switch
             id="monitor"
             checked={f.monitor}
-            onCheckedChange={(v) => setF((s) => ({ ...s, monitor: v, neverCheck: v ? false : s.neverCheck }))}
+            // A backup is only used when checks find the destination down.
+            onCheckedChange={(v) => setF((s) => ({ ...s, monitor: v, neverCheck: v ? false : s.neverCheck, backupOn: v ? s.backupOn : false }))}
             label="Check that the destination works"
             description={
               checkAll
@@ -808,11 +829,53 @@ export function LinkForm({ open, onOpenChange, link, initialSlug, initialDomain,
           <Switch
             id="neverCheck"
             checked={f.neverCheck}
-            onCheckedChange={(v) => setF((s) => ({ ...s, neverCheck: v, monitor: v ? false : s.monitor }))}
+            onCheckedChange={(v) => setF((s) => ({ ...s, neverCheck: v, monitor: v ? false : s.monitor, backupOn: v ? false : s.backupOn }))}
             label="Never check this link"
             description="Keeps it out of destination checks, even when Link health checks every link. For pages behind a login, or that block automated visitors."
             info={LINK_HELP.neverCheck}
           />
+          {f.bio || f.asFile ? null : (
+            <>
+              <Switch
+                id="backupOn"
+                checked={f.backupOn}
+                onCheckedChange={(v) => setF((s) => ({ ...s, backupOn: v, monitor: v ? true : s.monitor, neverCheck: v ? false : s.neverCheck }))}
+                label="Backup destination"
+                description="Where visitors go while checks find the destination down, until it works again. Switches on checking for this link."
+                info={LINK_HELP.backup}
+              />
+              {f.backupOn ? (
+                <Field label="Backup URL" htmlFor="backupUrl" error={touched || f.backupUrl ? errors.backupUrl : null}>
+                  <Input
+                    id="backupUrl"
+                    type="url"
+                    inputMode="url"
+                    placeholder="https://example.com/…"
+                    aria-invalid={Boolean((touched || f.backupUrl) && errors.backupUrl)}
+                    value={f.backupUrl}
+                    onChange={(e) => set("backupUrl", e.target.value)}
+                    onBlur={() => {
+                      const checked = normalizeTarget(f.backupUrl, { selfHosts: domains });
+                      if (checked.ok && lacksScheme(f.backupUrl)) set("backupUrl", checked.url);
+                    }}
+                  />
+                  {checksOff ? (
+                    <p className="mt-1.5 text-xs text-muted">
+                      Automatic checks are off under Link health, so the backup is only used once they're turned on.
+                    </p>
+                  ) : null}
+                  {flagShown && link?.unsafe === "backup" ? (
+                    <div className="mt-2 rounded-md border border-danger/30 bg-danger-soft px-3 py-2 text-xs text-danger">
+                      Cloudflare's security service lists this backup as malware or phishing{trust ? "" : ", so visitors sent to it see a warning before going on"}. The destination itself isn't affected.
+                      <label className="mt-1.5 flex items-center gap-2 text-fg">
+                        <input type="checkbox" checked={trust} onChange={(e) => setTrust(e.target.checked)} />I trust this backup: don't warn visitors
+                      </label>
+                    </div>
+                  ) : null}
+                </Field>
+              ) : null}
+            </>
+          )}
             </>
           )}
         </div>
@@ -830,6 +893,17 @@ export function LinkForm({ open, onOpenChange, link, initialSlug, initialDomain,
       </form>
     </Dialog>
   );
+}
+
+/** Why the backup destination can't be saved, as the server would say it. */
+function backupError(f: FormState, link: LinkDTO | undefined, domains: string[]): string | null {
+  if (!f.backupOn || f.bio || f.asFile) return null;
+  if (!f.backupUrl.trim()) return "Enter the backup URL, or switch the backup off.";
+  const checked = normalizeTarget(f.backupUrl, { allowHttp: f.backupUrl.trim() === link?.backupUrl, selfHosts: domains });
+  if (!checked.ok) return checked.error;
+  const target = normalizeTarget(f.target, { allowHttp: true, selfHosts: domains });
+  if (target.ok && target.url === checked.url) return "Use a different address from the destination.";
+  return null;
 }
 
 /** Whether the comma-separated tags as typed already hold `tag` (saved in lower case, spaces as hyphens). */

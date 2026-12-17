@@ -83,6 +83,7 @@ export const RULES: Record<string, Rule> = {
   "GET /backup/:table": session("admin"),
   "POST /resync": need({ any: ["links.edit", "settings.manage"] }),
   "GET /export/links.csv": linkReader,
+  "GET /export/redirects": linkReader,
   // Shared statistics pages: they publish a link's stats, so both are needed.
   "GET /links/:domain/:slug/shares": need({ all: ["stats.view", "links.edit"] }),
   "POST /links/:domain/:slug/shares": need({ all: ["stats.view", "links.edit"] }),
@@ -212,6 +213,7 @@ export const RULES: Record<string, Rule> = {
   "GET /sites": need("stats.view"),
   "POST /sites": need("sites.manage"),
   "GET /sites/by-link/:domain/:slug": need("revenue.view"),
+  "GET /sites/by-link/:domain/:slug/routes": need("stats.view"),
   "GET /sites/:id": need("stats.view"),
   "PATCH /sites/:id": need("sites.manage"),
   "DELETE /sites/:id": need("sites.manage"),
@@ -252,6 +254,7 @@ export const RULES: Record<string, Rule> = {
   "POST /sites/:id/connections/:conn/check": need("sites.manage"),
   "POST /sites/:id/payments": need("sites.manage"),
   "POST /sites/:id/identify": need("sites.manage"),
+  "POST /sites/:id/events": need("sites.manage"),
 };
 
 /** The writes the API token may make by default (import also refuses overwrite mode). */
@@ -277,6 +280,7 @@ export const TOKEN_READS: ReadonlySet<string> = new Set([
   "GET /tags",
   "GET /export/links.json",
   "GET /export/links.csv",
+  "GET /export/redirects",
   "GET /stats/overview",
   "GET /stats/account",
   "GET /stats/live",
@@ -324,6 +328,11 @@ export const authorize: MiddlewareHandler<AppEnv> = async (c, next) => {
   const key = routeKey(c);
   if (!key) return next(); // nothing but middleware matched: the app's 404
   const rule = RULES[key];
-  if (!rule || !allowed(c.get("actor"), rule)) return c.json(FORBIDDEN, 403);
+  if (!rule || !allowed(c.get("actor"), rule)) {
+    // Who was refused what, for the logs: a run of these is someone trying what they may not.
+    const actor = c.get("actor");
+    console.warn(JSON.stringify({ message: "permission refused", route: key, by: c.get("identity"), via: actor.via, key: actor.key?.id ?? null }));
+    return c.json(FORBIDDEN, 403);
+  }
   await next();
 };

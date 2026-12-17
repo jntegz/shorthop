@@ -3,10 +3,13 @@ import { can } from "../../shared/permissions";
 import { checkConfirmSchema, checkSettingsSchema, linkParamSchema } from "../../shared/schemas";
 import type { CheckRunDTO, LinkChecksDTO } from "../../shared/types";
 import { linkKey } from "../../shared/domains";
-import { getLink } from "../db";
+import { claimSlot, getLink } from "../db";
 import { lastJobRun } from "../health";
 import { validate, type AppEnv } from "../hono";
-import { checkLinkNow, confirmTarget, linkCheck, listChecks, recheckProblems, saveCheckSettings } from "../link-check";
+import { CHECK_NOW_PREFIX, checkLinkNow, confirmTarget, linkCheck, listChecks, recheckProblems, saveCheckSettings } from "../link-check";
+
+/** Between one person's "Check now"s. */
+const CHECK_NOW_INTERVAL_SEC = 5;
 
 export const checksApi = new Hono<AppEnv>()
   .get("/", async (c) => {
@@ -34,6 +37,9 @@ export const checksApi = new Hono<AppEnv>()
 
   /** Warnings, failures and never-checked destinations, as many as one request can check. */
   .post("/recheck", async (c) => {
+    // Each run spends a whole check budget on other people's sites: one a minute for the workspace.
+    const wait = await claimSlot(c.env.DB, "checks_recheck_at", 60);
+    if (wait !== null) return c.json({ error: `Problems were rechecked less than a minute ago. Try again in ${wait} seconds.` }, 429);
     const { checked, remaining } = await recheckProblems(c.env);
     const dto: CheckRunDTO = { checked, remaining };
     return c.json(dto);
@@ -58,6 +64,9 @@ export const checksApi = new Hono<AppEnv>()
     const { domain, slug } = c.req.valid("param");
     const link = await getLink(c.env.DB, domain, slug);
     if (!link) return c.json({ error: "Link not found" }, 404);
+    // Each check fetches every destination of the link: a few seconds apart per person.
+    const wait = await claimSlot(c.env.DB, `${CHECK_NOW_PREFIX}${c.get("identity")}`, CHECK_NOW_INTERVAL_SEC);
+    if (wait !== null) return c.json({ error: `Wait ${wait} seconds between checks.` }, 429);
     if (!(await checkLinkNow(c.env, domain, slug))) return c.json({ error: "The check couldn't run. Try again in a minute." }, 503);
     const result = await linkCheck(c.env, domain, slug, { hideProtected: !can(c.get("actor"), "links.edit") });
     return c.json(result!);

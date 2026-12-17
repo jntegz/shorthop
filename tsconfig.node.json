@@ -11,6 +11,6 @@
   },
   "references": [{ "path": "./tsconfig.shared.json" }],
   "include": ["vite.config.ts", "vitest.config.ts", "scripts", "test/node"],
-  // Reads the Worker's API catalog, which belongs to the worker project; tsx runs it untyped.
-  "exclude": ["scripts/skill-reference.ts"]
+  // Read the Worker's API catalog, which belongs to the worker project; tsx runs them untyped.
+  "exclude": ["scripts/skill-reference.ts", "test/node/skill-reference.test.ts"]
 }

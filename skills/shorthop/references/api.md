@@ -33,6 +33,7 @@ Generated from the server's own catalog (`scripts/skill-reference.ts`). Base URL
 | `POST /resync` | Republish links to the edge, a page at a time; call again with next until it is null | links.edit or settings.manage |
 | `GET /export/links.csv` | Links as CSV, optionally filtered | any permission |
 | `GET /export/links.json` | Every link with its settings, as import rows (never passwords; click counts need stats.view) | any permission |
+| `GET /export/redirects` | Plain links as nginx, Apache, Caddy or _redirects (format=netlify) rules for serving them without this Worker; domain= for one domain. The file's header counts what was left out | any permission |
 
 ## Advanced tracking
 
@@ -135,6 +136,7 @@ Generated from the server's own catalog (`scripts/skill-reference.ts`). Base URL
 | `GET /sites` | Tracked websites with visitors and revenue | stats.view |
 | `POST /sites` | Add a website | sites.manage |
 | `GET /sites/by-link/{domain}/{slug}` | Revenue a short link brought to your websites | revenue.view |
+| `GET /sites/by-link/{domain}/{slug}/routes` | Visits, conversions and sales per smart-routing rule and A/B variant of a short link, from= to= (days); sales and revenue need revenue.view | stats.view |
 | `GET /sites/{id}` | One website's settings | stats.view |
 | `PATCH /sites/{id}` | Change a website's settings | sites.manage |
 | `DELETE /sites/{id}` | Delete a website and all its data | sites.manage |
@@ -167,3 +169,4 @@ Generated from the server's own catalog (`scripts/skill-reference.ts`). Base URL
 | `POST /sites/{id}/rematch` | Try matching unmatched payments again | sites.manage |
 | `POST /sites/{id}/payments` | Record a payment from your own backend (billing without a provider adapter) | sites.manage |
 | `POST /sites/{id}/identify` | Tell who a visitor is, from your own backend | sites.manage |
+| `POST /sites/{id}/events` | Report a conversion (a signup, a lead) for a visit, from your own backend | sites.manage |

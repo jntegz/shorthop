@@ -392,10 +392,10 @@ export async function erasePerson(env: Env, site: SiteDTO, person: Person, by: s
     copies: db
       .prepare(
         `INSERT INTO web_sessions (id, site_id, visitor_id, started_at, last_seen_at, entry_path, exit_path, referrer_host, source, channel, utm_source, utm_medium, utm_campaign,
-           link_domain, link_slug, country, continent, device, os, browser, via)
+           link_domain, link_slug, link_route, country, continent, device, os, browser, via)
          SELECT ${renamed("web_sessions.id", 2)}, site_id, '${ERASED_VISITOR_PREFIX}' || lower(hex(randomblob(9))), started_at - started_at % 86400, started_at - started_at % 86400,
            ${noFragment("entry_path")}, ${noFragment("exit_path")}, referrer_host, source, channel, utm_source, utm_medium, utm_campaign,
-           link_domain, link_slug, country, continent, device, os, browser, 'erased'
+           link_domain, link_slug, link_route, country, continent, device, os, browser, 'erased'
          FROM web_sessions WHERE site_id = ?1 AND ${inRenamed("web_sessions.id", 2)}`,
       )
       .bind(site.id, copyIds),

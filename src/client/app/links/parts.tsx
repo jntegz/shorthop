@@ -41,9 +41,17 @@ export function StatusBadges({ l }: { l: LinkListItem }) {
       ),
     );
   } else if (l.check && (l.check.state === "down" || l.check.state === "warning")) {
+    // Down with a backup in use: visitors still land somewhere, so a warning rather than a danger.
+    const backup = l.usingBackup && l.check.state === "down";
     out.push(
-      <Link key="c" to={`/health?state=${l.check.state}`} className="links-badge-link" tabIndex={-1} title={`${problemText(l.check.problem, l.check.httpStatus)}. Opens Link health.`}>
-        <Badge tone={l.check.state === "down" ? "danger" : "warn"}>{l.check.state === "down" ? "Destination down" : "Destination issue"}</Badge>
+      <Link
+        key="c"
+        to={`/health?state=${l.check.state}`}
+        className="links-badge-link"
+        tabIndex={-1}
+        title={`${problemText(l.check.problem, l.check.httpStatus)}.${backup ? " Visitors go to the backup destination until it works again." : ""} Opens Link health.`}
+      >
+        <Badge tone={l.check.state === "down" && !backup ? "danger" : "warn"}>{backup ? "Using backup" : l.check.state === "down" ? "Destination down" : "Destination issue"}</Badge>
       </Link>,
     );
   }
