@@ -25,7 +25,7 @@ import { planLimits } from "../plan";
 import { changedFields, emit, emitAll, linkPayload, type Event } from "../webhooks";
 import { deletedLink, deletedLinks, getVersion, listVersions, savedVersionStmt, SNAPSHOT_SQL, versionStmt } from "../history";
 import { clicksByLink } from "../stats-data";
-import { deleteLinkClicksStmts, trackingPolicy } from "../tracking";
+import { deleteLinkClicksStmts, readTrackingPolicy } from "../tracking";
 import { fetchNetworkListsOnce, resolveTracking } from "./tracking";
 import { backupOnFor, backupOnForEach, backupOnStmt, checkedSql, getCheckSettings, hurryCheck } from "../link-check";
 import { redirectFileName, renderRedirects, staticRedirects } from "../redirect-export";
@@ -681,7 +681,7 @@ export const linksApi = new Hono<AppEnv>()
     let tracking: string | null = null;
     if (body.tracking) {
       if (!can(c.get("actor"), "clicks.view")) return c.json({ error: "Switching on Advanced tracking needs the See click logs permission.", code: "forbidden" }, 403);
-      const resolved = resolveTracking(c, body.tracking, null, await trackingPolicy(c.env));
+      const resolved = resolveTracking(c, body.tracking, null, await readTrackingPolicy(c.env));
       if (!resolved.ok) return c.json({ error: `tracking: ${resolved.error}`, code: resolved.code }, resolved.status);
       tracking = JSON.stringify(resolved.config);
     }

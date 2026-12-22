@@ -17,9 +17,9 @@ const NAMES = Object.keys(GENERATED) as Name[];
 // Per isolate: the values never change once written. Not a promise for them:
 // one started by a request that has ended may never settle for the others.
 let loaded: Record<Name, string> | null = null;
-/** Longest a request waits for them. Redirects do too, in an isolate that has none yet. */
-const WAIT_MS = 1_000;
-/** After a read that failed, requests go on without them for this long. */
+/** Longest a click waits for them, in an isolate that has none yet. */
+const BRIEF_WAIT_MS = 1_000;
+/** After a read that failed, clicks go on without them for this long. */
 const RETRY_MS = 5_000;
 let failedAt = 0;
 
@@ -64,15 +64,25 @@ export function generatedSecretNames(env: Env): Name[] {
 
 /**
  * The env with any missing SESSION_SECRET or VISITOR_SALT filled in from D1.
- * If D1 can't be read in time, the env is returned as it is: the admin then stays
+ * If D1 can't be read, the env is returned as it is: the admin then stays
  * closed (no session secret), and clicks are still recorded.
+ *
+ * With `brief` (a click, a public image: needsSecrets in src/worker/index.ts), it
+ * waits a second at most, and the read goes on behind the answer for the next
+ * one. Everything else (the admin, payment webhooks, website visits, cron runs)
+ * can't do its work without them, and waits for D1's answer.
  */
-export async function withGeneratedSecrets(env: Env): Promise<Env> {
+export async function withGeneratedSecrets(env: Env, brief?: Pick<ExecutionContext, "waitUntil">): Promise<Env> {
   const missing = generatedSecretNames(env);
   if (!missing.length) return env;
-  if (!loaded && Date.now() - failedAt < RETRY_MS) return env;
+  if (brief && !loaded && Date.now() - failedAt < RETRY_MS) return env;
   try {
-    const values = loaded ?? (await withTimeout(load(env.DB), WAIT_MS, "generated secrets read"));
+    let values = loaded;
+    if (!values) {
+      const reading = load(env.DB);
+      brief?.waitUntil(reading.catch(() => undefined));
+      values = await (brief ? withTimeout(reading, BRIEF_WAIT_MS, "generated secrets read") : reading);
+    }
     const filled: Env = { ...env, ...Object.fromEntries(missing.map((n) => [n, values[n]])) };
     filledFromD1.set(filled, missing);
     return filled;

@@ -83,6 +83,8 @@ export interface NormalizedSubscription {
   intervalUnit?: "day" | "week" | "month" | "year" | null;
   intervalCount?: number;
   amountMinor?: number | null;
+  /** The event lists what is subscribed to, but not what it will cost (a tiered or metered price): a price stored earlier no longer holds. */
+  priceUnknown?: boolean;
   currency?: string | null;
   startedAt?: number | null;
   canceledAt?: number | null;

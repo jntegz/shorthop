@@ -228,15 +228,16 @@ export const stripe: ProviderAdapter = {
     if (type.startsWith("customer.subscription.")) {
       const items = arr(obj(o.items).data).map(obj);
       const cur = currency(obj(items[0]?.price).currency) ?? currency(o.currency);
+      // What metered usage will come to isn't known ahead, so it isn't part of the monthly value. With nothing else, that value is unknown.
+      const metered = (item: Obj) => obj(obj(item.price).recurring).usage_type === "metered";
+      const fixed = items.filter((item) => !metered(item));
       const total = recurringTotal(
-        items
-          // What metered usage will come to isn't known ahead, so it isn't part of the monthly value.
-          .filter((item) => obj(obj(item.price).recurring).usage_type !== "metered")
+        (fixed.length ? fixed : items)
           .map((item) => {
             const price = obj(item.price);
             const recurring = obj(price.recurring);
             // Fractions of a cent come only as unit_amount_decimal; a tiered price has neither.
-            const each = minor(price.unit_amount ?? price.unit_amount_decimal, cur);
+            const each = metered(item) ? null : minor(price.unit_amount ?? price.unit_amount_decimal, cur);
             return { amount: each === null ? null : each * (num(item.quantity) ?? 1), unit: str(recurring.interval), count: num(recurring.interval_count) ?? 1 };
           }),
       );

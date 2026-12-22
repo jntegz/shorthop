@@ -902,6 +902,8 @@ export interface PrivacyRequestDTO {
 // Currencies without the usual two decimals (ISO 4217; MGA as payment providers count it, in whole ariary).
 const NO_DECIMALS: ReadonlySet<string> = new Set(["BIF", "CLP", "DJF", "GNF", "ISK", "JPY", "KMF", "KRW", "MGA", "PYG", "RWF", "UGX", "UYI", "VND", "VUV", "XAF", "XOF", "XPF"]);
 const THREE_DECIMALS: ReadonlySet<string> = new Set(["BHD", "IQD", "JOD", "KWD", "LYD", "OMR", "TND"]);
+/** Units of account, not money anyone pays with: Chile's UF and Uruguay's wage unit. */
+const FOUR_DECIMALS: ReadonlySet<string> = new Set(["CLF", "UYW"]);
 
 /**
  * Minor units per major unit for a currency (JPY 1, USD 100, KWD 1000): the
@@ -911,7 +913,7 @@ const THREE_DECIMALS: ReadonlySet<string> = new Set(["BHD", "IQD", "JOD", "KWD",
  * runtime's version, which would change what stored amounts are worth.
  */
 export function minorFactor(currency: string): number {
-  return NO_DECIMALS.has(currency) ? 1 : THREE_DECIMALS.has(currency) ? 1000 : 100;
+  return NO_DECIMALS.has(currency) ? 1 : THREE_DECIMALS.has(currency) ? 1000 : FOUR_DECIMALS.has(currency) ? 10_000 : 100;
 }
 
 /** `locale` undefined: the viewer's own; emails pass "en-US" so they read the same everywhere. */

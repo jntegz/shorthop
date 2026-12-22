@@ -59,6 +59,7 @@ import { monthlyMinor } from "./recurring";
 import { claimRefs, hasRef, liveSession, matchPayment, PAYMENT_COLS, type PaymentRow } from "./match";
 import { ADAPTERS } from "./providers";
 import { announcePayments } from "./notify";
+import { correctWholeCharge, settleAmountUnits, UNITS_NOW, wholeUnitsFactor } from "./units";
 import { awaitsRef, firstOfRef, partOfRef, type Billing, type NormalizedEvent, type NormalizedLink, type NormalizedPayment, type NormalizedSubscription, type ParentHint } from "./types";
 
 export type { ConnectionRow };
@@ -388,9 +389,10 @@ interface ParentRow {
   amount_site_minor: number | null;
   currency: string;
   unverified: number;
+  amount_units: number;
 }
 
-const PARENT_COLS = "id, order_ref, session_id, visitor_id, credited_session_id, matched_by, confidence, proves_identity, personal_cleared_at, amount_minor, amount_site_minor, currency, unverified";
+const PARENT_COLS = "id, order_ref, session_id, visitor_id, credited_session_id, matched_by, confidence, proves_identity, personal_cleared_at, amount_minor, amount_site_minor, currency, unverified, amount_units";
 
 /**
  * A refund or dispute against its charge. In the charge's currency, what is
@@ -400,18 +402,23 @@ const PARENT_COLS = "id, order_ref, session_id, visitor_id, credited_session_id,
  * unconfirmed refund takes no room from a confirmed one. settleCharge applies
  * the same limits to everything stored under the charge.
  */
-async function checkAgainstCharge(db: D1Database, p: NormalizedPayment, parent: ParentRow | null, id: string, totalAt: number | null, amount: number): Promise<{ amount: number; anomaly: PaymentAnomaly | null }> {
+async function checkAgainstCharge(db: D1Database, site: SiteDTO, provider: string, p: NormalizedPayment, parent: ParentRow | null, id: string, totalAt: number | null, amount: number): Promise<{ amount: number; anomaly: PaymentAnomaly | null }> {
   if (!parent) return { amount, anomaly: "no_charge" };
   if (parent.currency !== p.currency) return { amount, anomaly: "refund_currency" };
-  let room = Math.abs(parent.amount_minor);
+  // What a running total replaces (refunds up to when it was read) is not counted beside it. `old`: stored before the fixed list of units.
+  let beside = { now: 0, old: 0 };
   if (p.kind === "refund") {
-    // What a running total replaces (refunds up to when it was read) is not counted beside it.
-    const others = await db
-      .prepare("SELECT COALESCE(SUM(ABS(amount_minor)), 0) AS n FROM payments WHERE parent_id = ?1 AND kind = 'refund' AND currency = ?2 AND id != ?3 AND (?4 IS NULL OR occurred_at > ?4) AND (?5 = 1 OR unverified = 0)")
-      .bind(parent.id, p.currency, id, totalAt, p.unverified ? 1 : 0)
-      .first<{ n: number }>();
-    room = Math.max(0, room - (others?.n ?? 0));
+    beside =
+      (await db
+        .prepare(
+          `SELECT COALESCE(SUM(CASE WHEN amount_units != 0 THEN ABS(amount_minor) END), 0) AS now, COALESCE(SUM(CASE WHEN amount_units = 0 THEN ABS(amount_minor) END), 0) AS old
+           FROM payments WHERE parent_id = ?1 AND kind = 'refund' AND currency = ?2 AND id != ?3 AND (?4 IS NULL OR occurred_at > ?4) AND (?5 = 1 OR unverified = 0)`,
+        )
+        .bind(parent.id, p.currency, id, totalAt, p.unverified ? 1 : 0)
+        .first<{ now: number; old: number }>()) ?? beside;
   }
+  if (await correctWholeCharge(db, site, provider, parent, { now: Math.abs(amount) + beside.now, old: beside.old })) beside.old *= wholeUnitsFactor(provider, p.currency);
+  const room = Math.max(0, Math.abs(parent.amount_minor) - beside.now - beside.old);
   return Math.abs(amount) > room ? { amount: Math.sign(amount) * room, anomaly: "refund_capped" } : { amount, anomaly: null };
 }
 
@@ -518,7 +525,12 @@ async function settleCharge(db: D1Database, site: SiteDTO, provider: string, cha
     if (held) siteAmount = 0;
     else if (allowed < size || (siteAmount === 0 && amount !== 0)) siteAmount = await convertNow(db, amount, r.currency, site.currency, new Date(r.occurred_at * 1000).toISOString().slice(0, 10));
     if (amount === r.amount_minor && siteAmount === r.amount_site_minor && anomaly === r.anomaly) continue;
-    stmts.push(db.prepare("UPDATE payments SET amount_minor = ?2, amount_site_minor = ?3, anomaly = ?4 WHERE id = ?1").bind(r.id, amount, siteAmount, anomaly));
+    // Cut to the charge's amount, it is in the charge's units.
+    stmts.push(
+      db
+        .prepare("UPDATE payments SET amount_minor = ?2, amount_site_minor = ?3, anomaly = ?4, amount_units = CASE WHEN amount_units = 0 THEN ?5 ELSE amount_units END WHERE id = ?1")
+        .bind(r.id, amount, siteAmount, anomaly, allowed < size ? charge.amount_units : 0),
+    );
     if (anomaly !== r.anomaly && (anomaly === "refund_capped" || anomaly === "refund_currency")) flagged.push([anomaly, r.id]);
   }
   if (stmts.length) await db.batch(stmts);
@@ -710,6 +722,7 @@ export async function storePayment(
   takenElsewhere: () => Promise<boolean> = () => Promise.resolve(false),
 ): Promise<string | null> {
   if (!p.providerId || !Number.isFinite(p.amountMinor)) return null;
+  await settleAmountUnits(db);
   const now = Math.floor(Date.now() / 1000);
   if (productFilter.length) {
     if (p.productIds.length) {
@@ -822,7 +835,7 @@ export async function storePayment(
     if (total) return total.id;
   }
   const reported = p.amountUnknown ? 0 : SIGN[p.kind] * Math.abs(Math.round(p.amountMinor));
-  const checked = p.kind === "charge" ? { amount: reported, anomaly: null } : await checkAgainstCharge(db, p, parent, id, totalAt, reported);
+  const checked = p.kind === "charge" ? { amount: reported, anomaly: null } : await checkAgainstCharge(db, site, provider, p, parent, id, totalAt, reported);
   const amount = checked.amount;
   const anomaly: PaymentAnomaly | null = p.amountUnknown ? "refund_unknown" : checked.anomaly;
   const day = new Date(p.occurredAt * 1000).toISOString().slice(0, 10);
@@ -834,8 +847,8 @@ export async function storePayment(
   const write = () => db
     .prepare(
       `INSERT INTO payments (id, site_id, connection_id, provider, kind, billing, occurred_at, amount_minor, currency, amount_site_minor,
-         customer_id, email, subscription_id, order_ref, parent_id, ref, session_id, visitor_id, credited_session_id, matched_by, confidence, test_mode, created_at, personal_cleared_at, total_at, anomaly, unverified, started_at, proves_identity)
-       SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?25, ?26, ?27, ?28, ?29, ?30
+         customer_id, email, subscription_id, order_ref, parent_id, ref, session_id, visitor_id, credited_session_id, matched_by, confidence, test_mode, created_at, personal_cleared_at, total_at, anomaly, unverified, started_at, proves_identity, amount_units)
+       SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?25, ?26, ?27, ?28, ?29, ?30, ${UNITS_NOW}
        -- Checked again as it is written: the payment's other event may have been stored since the look above.
        WHERE ?31 IS NULL OR NOT EXISTS (SELECT 1 FROM payments WHERE ${isTwin("?1", "?2", "?4", "?7", "?31")})
        ON CONFLICT (id) DO UPDATE SET
@@ -845,6 +858,7 @@ export async function storePayment(
          amount_site_minor = CASE WHEN ${CONFIRMS} OR ${GROWS} THEN excluded.amount_site_minor
            WHEN excluded.unverified > payments.unverified THEN payments.amount_site_minor
            ELSE COALESCE(payments.amount_site_minor, excluded.amount_site_minor) END,
+         amount_units = CASE WHEN ${CONFIRMS} OR ${GROWS} THEN excluded.amount_units ELSE payments.amount_units END,
          -- A total's date is its latest refund's. An import only knows the charge's date, and must not move it back.
          occurred_at = CASE WHEN ${CONFIRMS} THEN excluded.occurred_at WHEN ${GROWS} THEN MAX(payments.occurred_at, excluded.occurred_at) ELSE payments.occurred_at END,
          started_at = COALESCE(payments.started_at, excluded.started_at),
@@ -976,6 +990,7 @@ const ENDED_STATES = "('canceled', 'ended')";
  */
 export async function storeSubscription(db: D1Database, site: SiteDTO, provider: string, s: NormalizedSubscription): Promise<void> {
   if (!s.providerId) return;
+  await settleAmountUnits(db);
   const now = Math.floor(Date.now() / 1000);
   let mrr: number | null = null;
   if (s.amountMinor != null && s.currency && s.intervalUnit) {
@@ -987,8 +1002,8 @@ export async function storeSubscription(db: D1Database, site: SiteDTO, provider:
   const stays = `(subscriptions.status IN ${ENDED_STATES} AND excluded.status NOT IN ${ENDED_STATES})`;
   const written = await db
     .prepare(
-      `INSERT INTO subscriptions (id, site_id, provider, customer_id, status, interval_unit, interval_count, amount_minor, currency, mrr_site_minor, started_at, canceled_at, ended_at, updated_at, last_event_at)
-       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+      `INSERT INTO subscriptions (id, site_id, provider, customer_id, status, interval_unit, interval_count, amount_minor, currency, mrr_site_minor, started_at, canceled_at, ended_at, updated_at, last_event_at, amount_units)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ${UNITS_NOW})
        ON CONFLICT (id) DO UPDATE SET
          status = excluded.status,
          last_event_at = COALESCE(MAX(excluded.last_event_at, subscriptions.last_event_at), excluded.last_event_at, subscriptions.last_event_at),
@@ -996,9 +1011,19 @@ export async function storeSubscription(db: D1Database, site: SiteDTO, provider:
          customer_id = CASE WHEN subscriptions.personal_cleared_at IS NULL THEN COALESCE(excluded.customer_id, subscriptions.customer_id) END,
          interval_unit = COALESCE(excluded.interval_unit, subscriptions.interval_unit),
          interval_count = CASE WHEN excluded.interval_unit IS NULL THEN subscriptions.interval_count ELSE excluded.interval_count END,
-         amount_minor = COALESCE(excluded.amount_minor, subscriptions.amount_minor),
+         -- An event that doesn't mention the price keeps it. One whose price isn't known (?16) ends the old one.
+         amount_minor = CASE WHEN ?16 = 0 THEN COALESCE(excluded.amount_minor, subscriptions.amount_minor) END,
          currency = COALESCE(excluded.currency, subscriptions.currency),
-         mrr_site_minor = COALESCE(excluded.mrr_site_minor, subscriptions.mrr_site_minor),
+         mrr_site_minor = CASE WHEN ?16 = 0 THEN COALESCE(excluded.mrr_site_minor, subscriptions.mrr_site_minor) END,
+         amount_units = CASE WHEN ?16 = 1 OR excluded.amount_minor IS NOT NULL THEN excluded.amount_units ELSE subscriptions.amount_units END,
+         -- Earlier payments were for the price or the interval it had before (subscriptionStats). A price from before
+         -- the update (amount_units 0, or 2 once corrected) proves nothing: tiered ones were stored as 0, metered ones as the price of a unit.
+         price_unknown_at = CASE
+           WHEN ?16 = 0 THEN CASE WHEN excluded.amount_minor IS NULL THEN subscriptions.price_unknown_at END
+           WHEN subscriptions.amount_minor IS NOT NULL AND subscriptions.amount_units = ${UNITS_NOW} THEN COALESCE(?15, ?14)
+           WHEN subscriptions.interval_unit IS NOT NULL AND excluded.interval_unit IS NOT NULL
+             AND (subscriptions.interval_unit != excluded.interval_unit OR subscriptions.interval_count != excluded.interval_count) THEN COALESCE(?15, ?14)
+           ELSE subscriptions.price_unknown_at END,
          started_at = MIN(subscriptions.started_at, excluded.started_at),
          canceled_at = COALESCE(excluded.canceled_at, subscriptions.canceled_at),
          ended_at = COALESCE(excluded.ended_at, subscriptions.ended_at),
@@ -1013,7 +1038,7 @@ export async function storeSubscription(db: D1Database, site: SiteDTO, provider:
          WHEN excluded.last_event_at = subscriptions.last_event_at THEN NOT ${stays}
          ELSE 0 END`,
     )
-    .bind(id, site.id, provider, s.customerId ?? null, s.status, s.intervalUnit ?? null, s.intervalCount ?? 1, s.amountMinor ?? null, s.currency ?? null, mrr, s.startedAt ?? now, s.canceledAt ?? null, s.endedAt ?? null, now, eventAt)
+    .bind(id, site.id, provider, s.customerId ?? null, s.status, s.intervalUnit ?? null, s.intervalCount ?? 1, s.amountMinor ?? null, s.currency ?? null, mrr, s.startedAt ?? now, s.canceledAt ?? null, s.endedAt ?? null, now, eventAt, s.priceUnknown ? 1 : 0)
     .run();
   if (!written.meta.changes) {
     const owner = await db.prepare("SELECT site_id FROM subscriptions WHERE id = ?1").bind(id).first<{ site_id: string }>();
@@ -1075,9 +1100,9 @@ async function holdSubscriptionEnd(db: D1Database, site: SiteDTO, provider: stri
 async function adoptFirstRefunds(db: D1Database, site: SiteDTO, provider: string, subscriptionId: string, orderRef: string): Promise<void> {
   const siteId = site.id;
   const { results } = await db
-    .prepare(`SELECT id, amount_minor, amount_site_minor, occurred_at FROM payments WHERE site_id = ?1 AND provider = ?2 AND kind = 'refund' AND parent_id IS NULL AND ${hasRef("?3")}`)
+    .prepare(`SELECT id, amount_minor, amount_site_minor, amount_units, occurred_at FROM payments WHERE site_id = ?1 AND provider = ?2 AND kind = 'refund' AND parent_id IS NULL AND ${hasRef("?3")}`)
     .bind(siteId, provider, firstOfRef(subscriptionId))
-    .all<{ id: string; amount_minor: number; amount_site_minor: number | null; occurred_at: number }>();
+    .all<{ id: string; amount_minor: number; amount_site_minor: number | null; amount_units: number; occurred_at: number }>();
   if (!results.length) return;
   const charge = await findParent(db, siteId, provider, [orderRef]);
   if (!charge) return;
@@ -1100,8 +1125,8 @@ async function adoptFirstRefunds(db: D1Database, site: SiteDTO, provider: string
     // The order's refund is stored already: both are running totals of the same money, the larger is the later one.
     await db.batch([
       db
-        .prepare("UPDATE payments SET amount_minor = ?2, amount_site_minor = ?3, occurred_at = ?4 WHERE id = ?1 AND ABS(amount_minor) < ABS(?2)")
-        .bind(target, orphan.amount_minor, orphan.amount_site_minor, orphan.occurred_at),
+        .prepare("UPDATE payments SET amount_minor = ?2, amount_site_minor = ?3, occurred_at = ?4, amount_units = ?5 WHERE id = ?1 AND ABS(amount_minor) < ABS(?2)")
+        .bind(target, orphan.amount_minor, orphan.amount_site_minor, orphan.occurred_at, orphan.amount_units),
       db.prepare("DELETE FROM payments WHERE id = ?1").bind(orphan.id),
     ]);
   }

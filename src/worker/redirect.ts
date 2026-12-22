@@ -23,6 +23,7 @@ import { accessCookie, hasAccess, tryPassword } from "./link-password";
 import { previewResponse } from "./preview";
 import { limitPage, passwordPage, unavailablePage, unlockedPage, unsafePage } from "./protection-pages";
 import { renderBio, type BioPage } from "../shared/bio";
+import { withGeneratedSecrets } from "./secrets";
 import { limiterKey } from "./session";
 import { checkoutProviders, trackedSiteFor, trackedSites, type TrackedHost } from "./web/sites";
 import { sendClickWebhooks } from "./webhooks";
@@ -240,7 +241,7 @@ export async function handleRedirect(request: Request, env: Env, ctx: ExecutionC
   }
 
   // Started together with the link, so an isolate that has no list yet waits for the slower of the two, not for both.
-  const sites = env.SESSION_SECRET ? trackedSites.get(env.DB, ctx) : Promise.resolve([]);
+  let sites = env.SESSION_SECRET ? trackedSites.get(env.DB, ctx) : Promise.resolve([]);
   let link: KvLink | null;
   try {
     link = await readLink(env, kvKey(domain, slug));
@@ -300,6 +301,12 @@ export async function handleRedirect(request: Request, env: Env, ctx: ExecutionC
 
   const ua = request.headers.get("User-Agent") ?? "";
   const shortUrl = `${url.origin}/${encodeURIComponent(slug)}`;
+
+  // These two can't be answered without it. On a Deploy to Cloudflare install it may only have been late.
+  if ((link.pw || (link.f && env.FILES)) && !env.SESSION_SECRET) {
+    env = await withGeneratedSecrets(env);
+    if (env.SESSION_SECRET) sites = trackedSites.get(env.DB, ctx);
+  }
 
   // Password first: nothing about the destination is revealed before it.
   if (link.pw) {

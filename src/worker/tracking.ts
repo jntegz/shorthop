@@ -22,6 +22,7 @@ import { escapeHtml } from "../shared/html";
 import { scrubText } from "../shared/scrub";
 import { fromBase64Url, toBase64Url } from "../shared/password";
 import {
+  DEFAULT_TRACKING_POLICY,
   NOTIFY_EVERY_MIN_SEC,
   parseTrackingPolicy,
   PIXEL_PREFIX,
@@ -36,6 +37,7 @@ import { isRoutableSlug } from "../shared/slug";
 import { getSetting, isKvLink, KV_TIMEOUT_MS, kvKey, setSettingStmt, withTimeout, type KvLink } from "./db";
 import { domainsOf } from "./domains";
 import { mailerStatus, sendMail, withMailSettings } from "./mailer";
+import { withGeneratedSecrets } from "./secrets";
 import { decryptSecret, emit, encryptSecret, wanted, type Background } from "./webhooks";
 
 /** Cloudflare's country code for Tor exit nodes. */
@@ -99,34 +101,46 @@ export function normalizeIp(ip: string): string {
 const POLICY_KEY = "tracking_policy";
 const POLICY_TTL_MS = 60_000;
 let policyCache: { value: TrackingPolicy; at: number } | null = null;
+/** Counts saves in this isolate, so a read that began before one can't put the old rules back. */
+let policySaves = 0;
+/** While the rules can't be read: what may have been switched off stays off. */
+const POLICY_UNREAD: TrackingPolicy = { ...DEFAULT_TRACKING_POLICY, enabled: false, allowIp: false, allowBrowser: false, allowPixel: false };
+
+/** The rules as saved now, for the admin. Throws when they can't be read. */
+export async function readTrackingPolicy(env: Env): Promise<TrackingPolicy> {
+  const saves = policySaves;
+  const value = parseTrackingPolicy(await getSetting(env.DB, POLICY_KEY));
+  if (saves === policySaves) policyCache = { value, at: Date.now() };
+  return value;
+}
 
 /**
  * The workspace's rules (src/shared/tracking.ts TrackingPolicy), cached a
  * minute per isolate. Read for tracked links only, so an untracked click
- * never pays for it. A failed read falls back to the cautious defaults.
+ * never pays for it. If they can't be read (within `waitMs`, for a click that
+ * waits for them), nothing is tracked, and the next click reads them again.
  */
-export async function trackingPolicy(env: Env): Promise<TrackingPolicy> {
+export async function trackingPolicy(env: Env, waitMs?: number): Promise<TrackingPolicy> {
   if (policyCache && Date.now() - policyCache.at < POLICY_TTL_MS) return policyCache.value;
-  let value: TrackingPolicy;
   try {
-    // A click on a link with browser details waits for this one: an old copy could allow what was just forbidden.
-    value = parseTrackingPolicy(await withTimeout(getSetting(env.DB, POLICY_KEY), 500, "tracking policy read"));
+    const reading = readTrackingPolicy(env);
+    return await (waitMs === undefined ? reading : withTimeout(reading, waitMs, "tracking policy read"));
   } catch (err) {
     console.error(JSON.stringify({ message: "tracking policy read failed", error: String(err) }));
-    value = parseTrackingPolicy(null);
+    return POLICY_UNREAD;
   }
-  policyCache = { value, at: Date.now() };
-  return value;
 }
 
 export async function saveTrackingPolicy(env: Env, policy: TrackingPolicy): Promise<void> {
   await setSettingStmt(env.DB, POLICY_KEY, JSON.stringify(policy)).run();
+  policySaves++;
   policyCache = { value: policy, at: Date.now() };
 }
 
 /** Whether the browser-details page may be shown now (the rules may have changed since the link was published). */
 export async function browserDetailsAllowed(env: Env): Promise<boolean> {
-  const p = await trackingPolicy(env);
+  // The click waits for this, so not for long: without an answer it goes straight to the destination.
+  const p = await trackingPolicy(env, 500);
   return p.enabled && p.allowBrowser;
 }
 
@@ -556,6 +570,8 @@ export async function scheduledTracking(env: Env): Promise<void> {
 export async function recordTrackedClick(request: Request, env: Env, url: URL, input: TrackInput, ctx?: Background): Promise<void> {
   let row: TrackedRow;
   try {
+    // Nobody waits here, so a click that went on without the secrets kept in D1 gets them now.
+    env = await withGeneratedSecrets(env);
     const policy = await trackingPolicy(env);
     if (!policy.enabled || (input.kind === "open" && !(policy.allowPixel && input.link.tp === 1))) return;
     row = await buildTrackedRow(request, env, url, input);

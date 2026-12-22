@@ -11,10 +11,10 @@ A review of the whole code for wasted Cloudflare usage, slow paths, wrong revenu
 
 - **Changing a website's currency** either finishes or changes nothing. On Workers Free it could stop halfway on a long history, and the old amounts stayed under the new currency. The same goes for changing how sales are credited.
 - **Stripe payments in ISK and UGX** were shown 100 times too high. Stored ones are corrected by the update.
-- **Currency units no longer depend on the runtime.** They came from the JavaScript engine's own tables, which differ between versions (for HUF and IDR, for example). They are now a fixed list from ISO 4217.
+- **Currency units no longer depend on the runtime.** They came from the JavaScript engine's own tables, which differ between versions (for HUF and IDR, for example). They are now a fixed list from ISO 4217. Amounts converted from or to HUF and IDR were off by a factor of 100, and the update has them converted again. Every stored amount now says which rule it was stored by.
 - **Disputes that end without a loss** give the money back: Stripe's closed early warnings, PayPal disputes the buyer cancelled and Dodo's `dispute.cancelled`.
 - **Two part payments of one PayPal order** count as two, not one. Two Stripe events about one sale that arrive together count as one, not two.
-- **MRR of Stripe and Paddle subscriptions** adds up all their items, not only the first. A price that isn't known counts as unknown, not 0.
+- **MRR of Stripe and Paddle subscriptions** adds up all their items, not only the first. A price that isn't known (tiered or metered) counts as unknown, not 0 and not the price before it, and the latest payment stands in for it.
 - **Importing past payments** keeps refunds on their own date, includes Gumroad refunds, and can go on from where a failed import stopped. The hint says what each provider's import leaves out.
 
 ### Changed: less of your Cloudflare allowance
@@ -41,9 +41,11 @@ A review of the whole code for wasted Cloudflare usage, slow paths, wrong revenu
 
 ### Upgrading
 
-1. **Update as usual.** One migration, `0054`: a new index on tracked clicks, a smaller one on daily totals, and the correction of Stripe amounts in ISK and UGX. Building the indexes writes one row per tracked click, daily link total and missed path you have stored, once. On Workers Free with tens of thousands of them, update when little else is happening, because those writes count towards that day's 100,000.
-2. **If you take ISK or UGX through Stripe:** payments in your website's own currency are right at once. Others count as 0 until the 03:00 UTC run converts them, which takes a few nights on Free if you have more than 200. A backup made before this update still holds the old amounts, and restoring it brings them back.
-3. **Password-only mode:** change your rate-limiting rule from "equals `/_admin/login`" to "starts with `/_admin/login`", so it also covers the code step and passkeys ([SECURITY.md](SECURITY.md#password-only-mode-add-a-rate-limiting-rule)).
+1. **Update as usual.** Two migrations: `0054` adds an index on tracked clicks and makes the one on daily totals smaller. `0055` marks which units each stored amount is in. The new version corrects the wrong ones when the next payment arrives, or in its first half-hourly run (steps 2 and 3). Building the indexes writes one row per tracked click, daily link total and missed path you have stored, once. On Workers Free with tens of thousands of them, update when little else is happening, because those writes count towards that day's 100,000.
+2. **If you take ISK or UGX through Stripe:** payments in your website's own currency are right after that. The half-hourly run converts up to 200 others on Free and 500 on Paid. The rest count as 0 until the next nights' 03:00 UTC runs. A backup made before this update still holds the old amounts. Restored with this version's script, they are corrected in the same way.
+3. **If a website is in HUF or IDR, or is paid in them:** its converted amounts are cleared and worked out again, in the same steps of 200 or 500. What waits counts as 0. **Match again** in the website's Payments list does the next batch at once. Backups are the same as in step 2.
+4. **If you take HUF, IDR, COP, PKR or a similar currency through the API, PayPal or FastSpring:** older payments may now show 100 times too low. Check a few, and correct them with the command in [SETUP.md](docs/SETUP.md#old-amounts).
+5. **Password-only mode:** change your rate-limiting rule from "equals `/_admin/login`" to "starts with `/_admin/login`", so it also covers the code step and passkeys ([SECURITY.md](SECURITY.md#password-only-mode-add-a-rate-limiting-rule)).
 
 For scripts: `GET /api/links?light=1` leaves out click counts, checks and shares, for lists that need only the links.
 

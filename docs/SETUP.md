@@ -513,6 +513,29 @@ Names of the Worker's own secrets (`SESSION_SECRET` and the like) are refused. O
 
 **Billing without a connection:** send payments and identities from your server to `POST /api/sites/<id>/payments` and `POST /api/sites/<id>/identify`, with a personal [API key](#api-keys) that has Manage websites. The site's Settings & setup shows the request bodies. Requests about one person (lookup, export, erasure) are in [PRIVACY.md](PRIVACY.md#requests-from-visitors-and-customers).
 
+<a id="old-amounts"></a>
+### Old amounts that show 100 times too low
+
+Only for payments in HUF, IDR, COP, PKR and a few other currencies that came through the API, PayPal or FastSpring before the update with migration `0055`. They were usually stored in whole units, and are now read as hundredths: 5,000 HUF shows as 50 HUF. The update can't correct them by itself, because a right amount and a wrong one look the same in the database. (One it does correct: a payment that is refunded later for at least twice what it seems to have been.) Payments from other providers aren't affected, and neither is what the new version stores.
+
+**1. Look.** This lists the latest 50 old ones with the amount Shorthop shows. Compare a few with PayPal, FastSpring or your own records:
+
+```sh
+npx wrangler d1 execute DB --remote --command "SELECT date(occurred_at, 'unixepoch') AS day, provider, currency, amount_minor / 100.0 AS shown FROM payments WHERE provider IN ('api','paypal','fastspring') AND currency IN ('AFN','ALL','COP','HUF','IDR','IRR','KPW','LAK','LBP','MMK','PKR','RSD','SLL','SOS','SYP','YER') AND amount_units = 0 ORDER BY occurred_at DESC LIMIT 50"
+```
+
+If they are right, or nothing is listed, stop here.
+
+**2. Correct them.** If only some currencies or providers are wrong, first take the others out of the lists, in both halves of the command. Corrected amounts are marked, so running it again changes nothing more:
+
+```sh
+npx wrangler d1 execute DB --remote --command "UPDATE payments SET amount_minor = amount_minor * 100, amount_site_minor = CASE WHEN amount_site_minor = 0 THEN 0 WHEN currency = (SELECT s.currency FROM sites s WHERE s.id = payments.site_id) THEN amount_minor * 100 END, fx_tried_at = NULL, amount_units = 2 WHERE provider IN ('api','paypal','fastspring') AND currency IN ('AFN','ALL','COP','HUF','IDR','IRR','KPW','LAK','LBP','MMK','PKR','RSD','SLL','SOS','SYP','YER') AND amount_units = 0; UPDATE subscriptions SET amount_minor = amount_minor * 100, mrr_site_minor = NULL, amount_units = 2 WHERE provider IN ('api','paypal','fastspring') AND currency IN ('AFN','ALL','COP','HUF','IDR','IRR','KPW','LAK','LBP','MMK','PKR','RSD','SLL','SOS','SYP','YER') AND amount_units = 0"
+```
+
+Amounts in the website's own currency are right at once. The others count as 0 until the 03:00 UTC run converts them, or until you press **Match again** in the website's Payments list.
+
+Installed with the [Deploy to Cloudflare button](#deploy-button)? Paste the part between the double quotes into your D1 database's console in the Cloudflare dashboard. For IQD, put only `'IQD'` in the currency lists and use 1000 instead of 100, in both commands.
+
 <a id="secrets"></a>
 ## Secrets
 
@@ -566,6 +589,7 @@ Afterwards, open `https://<admin host>/_admin/`. Dashboard → **System status**
 | `ADMIN_AUTH must be empty, "access+password" or "password"` | A typo in `ADMIN_AUTH` in `wrangler.jsonc`; fix it and deploy |
 | Logins fail or time out on Workers Free | The password hash is too expensive for 10 ms CPU: set the plan to Free in the setup, then `npm run setup -- password` |
 | Stats are empty | No analytics token (`npm run setup -- analytics`), or no clicks yet. "Today" is never shown in local dev |
+| Old payments in HUF, IDR, COP or PKR show 100 times too low | They came through the API, PayPal or FastSpring before the units were corrected: [Old amounts](#old-amounts) |
 | The digest isn't sent | Dashboard → System status names the problem. With Cloudflare Email Service, check the destination address is verified |
 | A new link shows the 404 page | Someone opened it before it was created, and KV caches that miss where it was opened for up to `KV_CACHE_TTL` seconds (60 by default). Wait that long, or try from another location |
 | "Missing required secrets" on deploy | A secret upload failed: `npm run setup` re-uploads what's missing |

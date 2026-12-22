@@ -4,6 +4,7 @@
 import { HOSTNAME_RE } from "../shared/domains";
 import { scrubText } from "../shared/scrub";
 import { getMissPolicy, hasLinkIgnoringCase } from "./misses";
+import { withGeneratedSecrets } from "./secrets";
 
 export type HitEvent = "click" | "bot" | "miss";
 
@@ -408,6 +409,8 @@ export function coarse(v: string | number | undefined | null): number {
 /** Records one hit. Never throws: analytics must not affect redirects. */
 export async function logHit(request: Request, env: Env, url: URL, input: HitInput): Promise<void> {
   try {
+    // Runs after the answer: a click that went on without the salt kept in D1 waits for it here, so the visitor isn't counted twice.
+    env = await withGeneratedSecrets(env);
     let c = classify(request, url, input.sourceTag, input.qr, siteHostOf(env));
     if (input.kind === "miss") {
       // Browsers load an address while it's being typed: for a miss that is a person's typo, not a bot.

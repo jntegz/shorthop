@@ -9,7 +9,7 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { BACKUP_VERSION, isBackupTable, LINK_PASSWORDS_VERSION, MAX_STATEMENT, newEpochSql, newRestoreContext, restoreOrder, restoreRow, rowSql, TABLE_KEYS, type BackupRow } from "../src/shared/backup-restore";
+import { BACKUP_VERSION, hasOldUnits, isBackupTable, LINK_PASSWORDS_VERSION, MAX_STATEMENT, newEpochSql, newRestoreContext, restoreOrder, restoreRow, rowSql, TABLE_KEYS, UNITS_PENDING_SQL, type BackupRow } from "../src/shared/backup-restore";
 import { args, fail } from "./lib";
 
 const { flags, opts } = args();
@@ -49,6 +49,8 @@ function rowsOf(table: string): BackupRow[] {
 const context = newRestoreContext(Math.floor(Date.now() / 1000), randomUUID);
 /** Each row's statements: a row too long for one statement is several (rowSql), and they stay in one file. */
 const groups: string[][] = [];
+/** Those with amounts from before the fixed list of currency units: every file with one asks the Worker to correct them, as files can be loaded days apart. */
+const oldUnits = new Set<string[]>();
 const left: string[] = [];
 const keysOf = (table: string) => (TABLE_KEYS as Record<string, string | undefined>)[table]?.split(", ") ?? [];
 for (const table of restoreOrder(Object.keys(manifest.tables))) {
@@ -58,7 +60,10 @@ for (const table of restoreOrder(Object.keys(manifest.tables))) {
   if (!count) left.push(table);
   for (const row of rows) {
     const restored = restoreRow(table, row, context);
-    if (restored) groups.push(rowSql(table, restored, keysOf(table)));
+    if (!restored) continue;
+    const group = rowSql(table, restored, keysOf(table));
+    groups.push(group);
+    if (hasOldUnits(table, row)) oldUnits.add(group);
   }
 }
 groups.push([newEpochSql(context)]);
@@ -67,18 +72,23 @@ const statements = groups.flat();
 const tooLong = statements.filter((s) => Buffer.byteLength(s) > MAX_STATEMENT).length;
 mkdirSync(out, { recursive: true });
 const files: string[] = [];
-const write = (lines: string[]) => {
+const write = (batch: string[][]) => {
   const file = join(out, `restore-${String(files.length + 1).padStart(4, "0")}.sql`);
+  const lines = batch.flat();
+  if (batch.some((g) => oldUnits.has(g))) lines.push(UNITS_PENDING_SQL);
   writeFileSync(file, `${lines.join("\n")}\n`);
   files.push(file);
 };
-let batch: string[] = [];
+let batch: string[][] = [];
+let size = 0;
 for (const group of groups) {
-  if (batch.length && batch.length + group.length > perFile) {
+  if (batch.length && size + group.length > perFile) {
     write(batch);
     batch = [];
+    size = 0;
   }
-  batch.push(...group);
+  batch.push(group);
+  size += group.length;
 }
 if (batch.length) write(batch);
 

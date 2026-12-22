@@ -19,6 +19,7 @@ import { notFoundResponse, serveNotFoundImage } from "./not-found";
 import { serveShare, SHARE_PREFIX } from "./share";
 import { handleRedirect, publicLimit, redirectTo } from "./redirect";
 import { handlePaymentWebhook, PAY_PREFIX } from "./revenue/ingest";
+import { amountUnitsPending, repairAmountUnits } from "./revenue/units";
 import { redactSecrets, safePath } from "./redact";
 import { withHsts } from "./hsts";
 import { withGeneratedSecrets } from "./secrets";
@@ -39,6 +40,14 @@ const LOGIN_PATHS = new Set([
   "/_admin/forgot",
   "/_admin/bot-check",
 ]);
+
+/**
+ * What can't be answered without SESSION_SECRET or VISITOR_SALT: the admin and
+ * the API, payment webhooks, shared reports, website visits, files and the
+ * browser-details beacon. A click, an image or a page anyone may see can.
+ */
+const needsSecrets = (path: string) =>
+  path === COLLECT_PATH || path === TRACKING_BEACON_PATH || ["/api/", "/_admin", PAY_PREFIX, SHARE_PREFIX, FILE_PATH].some((prefix) => path.startsWith(prefix));
 
 // The click-limit counter (a Durable Object class must be exported here).
 export { ClickCap } from "./click-cap";
@@ -92,7 +101,7 @@ async function route(request: Request, env: Env, ctx: ExecutionContext): Promise
 export default {
   async fetch(request, env, ctx) {
     // Only Deploy to Cloudflare installs lack these secrets (one D1 read per isolate).
-    env = await withGeneratedSecrets(env);
+    env = await withGeneratedSecrets(env, needsSecrets(new URL(request.url).pathname) ? undefined : ctx);
     let res: Response;
     try {
       res = await route(request, env, ctx);
@@ -130,6 +139,8 @@ export default {
       // Early mornings copy the weekly backup to R2, when a bucket is bound (BACKUPS) and one is due or unfinished.
       // Once it is complete, the remaining slots check destinations as on any other day.
       else if (isBackupRun(now) && (env as { BACKUPS?: unknown }).BACKUPS && (await backupPending(env, now))) run("backup run", scheduledBackup(env, now, planLimits(env).backupCalls));
+      // Once, in the place of one run of checks: after an update or a restore that brought amounts in the old units.
+      else if (await amountUnitsPending(env.DB)) run("amount units run", repairAmountUnits(env.DB, planLimits(env).fxDays, planLimits(env).fxPending));
       else run("link checks run", scheduledLinkChecks(env));
     } else if (controller.cron === ROLLUP_CRON) {
       if (now.getUTCHours() === 1) run("daily run", scheduledDaily(env, now));

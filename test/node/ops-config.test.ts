@@ -11,6 +11,7 @@ import { after, describe, it } from "node:test";
 import { DatabaseSync } from "node:sqlite";
 import { parse as parseToml } from "smol-toml";
 import { summarize, type Plan } from "../../scripts/setup/update-copy";
+import { hasOldUnits } from "../../src/shared/backup-restore";
 import { buildBranchProblem, configFromText, EXAMPLE_CONFIG, keepOwnSettings, mergeButtonConfig, outdatedProblems, parseJsonc, renderButtonConfig, renderConfig, type SetupConfig } from "../../scripts/setup/template";
 
 const WORKFLOW = readFileSync(new URL("../../.github/workflows/update-shorthop.yml", import.meta.url), "utf8").replace(/\r\n/g, "\n");
@@ -420,6 +421,8 @@ describe("restoring a backup with the script", () => {
     api_keys: [{ id: "k1", owner: "a@example.com", name: "K", created_at: 1 }],
     webhooks: [{ id: 1, url: "https://h.example.com", events: "[]", active: 1, created_at: 1, updated_at: 1 }],
     stat_shares: [{ id: "s1", domain: "sh.example", slug: "open", created_by: "o", created_at: 1 }],
+    // From before amounts said which units they are in.
+    payments: [{ id: "stripe:charge:p1", site_id: "st", provider: "stripe", kind: "charge", occurred_at: 1, amount_minor: 500000, currency: "ISK", created_at: 1 }],
     web_sessions: [{ id: "v1", site_id: "st", started_at: 1, last_seen_at: 1, source: "direct" }],
     web_visitors: [],
   };
@@ -455,6 +458,13 @@ describe("restoring a backup with the script", () => {
       assert.equal(one("SELECT COUNT(*) AS n FROM settings WHERE key = 'backup_job'").n, 0);
       assert.equal(one("SELECT value FROM settings WHERE key = 'last_rolled'").value, "2026-11-01");
       assert.ok(one("SELECT value FROM settings WHERE key = 'session_epoch'").value);
+      // The file with the old amount, and no other, asks the Worker to correct it: files can be loaded days apart.
+      assert.equal(one("SELECT value FROM settings WHERE key = 'amount_units_pending'").value, "1");
+      const asking = files.map((f) => readFileSync(join(dir, "sql", f), "utf8")).filter((sql) => sql.includes("amount_units_pending"));
+      assert.equal(asking.length, 1);
+      assert.match(asking[0]!, /stripe:charge:p1/);
+      // A copy made during the update has the column, and a 0 in it.
+      assert.deepEqual([undefined, 0, 1, 2].map((amount_units) => hasOldUnits("payments", { id: "p", ...(amount_units === undefined ? {} : { amount_units }) })), [true, true, false, false]);
       assert.equal(one("SELECT active FROM webhooks").active, 0);
       assert.ok(one("SELECT revoked_at FROM stat_shares").revoked_at);
       assert.match(String(one("SELECT visitor_id FROM web_sessions").visitor_id), /^erased_[0-9a-f]{18}$/);

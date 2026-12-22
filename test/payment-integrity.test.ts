@@ -3,25 +3,29 @@
 // of subscription events, refund limits, click tokens, the collector's budget,
 // CSV cells and searches that keep emails out of URLs.
 
-import { env } from "cloudflare:test";
+import { createExecutionContext, env, waitOnExecutionContext } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import checksMigration from "../migrations/0040_payment_checks.sql?raw";
 import subscriptionMigration from "../migrations/0041_subscription_order.sql?raw";
-import unitsMigration from "../migrations/0054_lighter_indexes.sql?raw";
+import unitsMigration from "../migrations/0055_amount_units.sql?raw";
+import setupGuide from "../docs/SETUP.md?raw";
 import { csv, csvCell } from "../src/shared/csv";
 import { buildLocation } from "../src/shared/target";
 import type { ConnectionDTO, SiteDTO, SiteOverviewDTO, SitePaymentDTO } from "../src/shared/sites";
 import type { SystemHealthDTO } from "../src/shared/types";
+import worker from "../src/worker/index";
 import { FREE } from "../src/worker/plan";
 import { bytesToBase64, bytesToHex, sign } from "../src/worker/revenue/crypto";
-import { fetchRates, reconvertStmts } from "../src/worker/revenue/fx";
+import { fetchRates, reconvertStmts, refreshFx } from "../src/worker/revenue/fx";
 import { storePayment, storeSubscription } from "../src/worker/revenue/ingest";
 import { claimRefs } from "../src/worker/revenue/match";
 import { announcePayments } from "../src/worker/revenue/notify";
 import { ADAPTERS } from "../src/worker/revenue/providers";
+import { amountUnitsPending, repairAmountUnits, resetAmountUnits } from "../src/worker/revenue/units";
 import type { NormalizedPayment } from "../src/worker/revenue/types";
 import { budgetKey, chargeCollectBudget, collectBudgetAllows, DEFAULT_EVENT_ROWS, FLUSH_ROWS, MAX_EVENT_ROWS, resetCollectBudget } from "../src/worker/web/budget";
 import { resolvePerson } from "../src/worker/web/privacy";
+import { subscriptionStats } from "../src/worker/web/queries";
 import { resetSiteCaches } from "../src/worker/web/sites";
 import { signClickToken, verifyClickToken } from "../src/worker/web/token";
 import { API, call, json, ORIGIN, putLink, resetData } from "./helpers";
@@ -1501,21 +1505,22 @@ describe("upgrading a database with payments in it", () => {
       pay("b-refund", site.id, "stripe", "UGX", -200_000, null),
       pay("c-held", site.id, "stripe", "ISK", 500_000, 0),
       pay("d-own", iceland.id, "stripe", "ISK", 500_000, 500_000),
-      pay("e-new", iceland.id, "stripe", "ISK", 4_999, 4_999), // Stored by the new version already.
+      pay("e-new", iceland.id, "stripe", "ISK", 5_000, 5_000), // Stored by the new version already.
+      env.DB.prepare("UPDATE payments SET amount_units = 1 WHERE id = 'e-new'"),
       pay("f-api", iceland.id, "api", "ISK", 5_000, 5_000),
       pay("g-usd", site.id, "stripe", "USD", 5_000, 5_000),
       sub("a-isk", "stripe", "ISK", 90_000, 640),
       sub("b-unknown", "stripe", "ISK", null, null),
       sub("c-usd", "stripe", "USD", 900, 900),
     ]);
-    for (const sql of updates(unitsMigration)) await env.DB.exec(sql.replace(/\s+/g, " "));
+    await repairAmountUnits(env.DB, 10, 500);
     const { results } = await env.DB.prepare("SELECT id, amount_minor AS amount, amount_site_minor AS inSite FROM payments ORDER BY id").all();
     expect(results).toEqual([
       { id: "a-converted", amount: 5_000, inSite: null },
       { id: "b-refund", amount: -2_000, inSite: null },
       { id: "c-held", amount: 5_000, inSite: 0 },
       { id: "d-own", amount: 5_000, inSite: 5_000 },
-      { id: "e-new", amount: 4_999, inSite: 4_999 },
+      { id: "e-new", amount: 5_000, inSite: 5_000 },
       { id: "f-api", amount: 5_000, inSite: 5_000 },
       { id: "g-usd", amount: 5_000, inSite: 5_000 },
     ]);
@@ -1525,6 +1530,214 @@ describe("upgrading a database with payments in it", () => {
       { id: "b-unknown", amount: null, mrr: null },
       { id: "c-usd", amount: 900, mrr: 900 },
     ]);
+  });
+
+  describe("HUF and IDR, once counted without decimals", () => {
+    /** `units`: 0 as the version before stored it, 1 as this one does. */
+    const pay = (id: string, siteId: string, provider: string, currency: string, amount: number, inSite: number | null, units = 0) =>
+      env.DB.prepare("INSERT INTO payments (id, site_id, provider, kind, occurred_at, amount_minor, currency, amount_site_minor, created_at, amount_units) VALUES (?1, ?2, ?3, 'charge', ?7, ?4, ?5, ?6, 1, ?8)").bind(id, siteId, provider, amount, currency, inSite, PAID, units);
+    const sub = (id: string, siteId: string, provider: string, currency: string, amount: number | null, mrr: number | null, units = 0) =>
+      env.DB.prepare("INSERT INTO subscriptions (id, site_id, provider, status, interval_unit, interval_count, amount_minor, currency, mrr_site_minor, started_at, updated_at, amount_units) VALUES (?1, ?2, ?3, 'active', 'month', 1, ?4, ?5, ?6, 0, 1, ?7)").bind(id, siteId, provider, amount, currency, mrr, units);
+    const payments = async () => Object.fromEntries((await env.DB.prepare("SELECT id, amount_minor AS amount, amount_site_minor AS inSite FROM payments").all<{ id: string; amount: number; inSite: number | null }>()).results.map((p) => [p.id, [p.amount, p.inSite]]));
+    const mrr = async () => Object.fromEntries((await env.DB.prepare("SELECT id, amount_minor AS amount, mrr_site_minor AS mrr FROM subscriptions").all<{ id: string; amount: number | null; mrr: number | null }>()).results.map((s) => [s.id, [s.amount, s.mrr]]));
+    /** Noon today: subscriptions are converted at today's rate, so one day's rates do for both. */
+    const PAID = Math.floor(Date.now() / 86400_000) * DAY + DAY / 2;
+    /** €1 is $1.25 and 400 forint. */
+    const rates = () =>
+      env.DB.batch(Object.entries({ USD: 1.25, HUF: 400 }).map(([c, r]) => env.DB.prepare("INSERT OR REPLACE INTO fx_rates (date, currency, rate) VALUES (date(?1, 'unixepoch'), ?2, ?3)").bind(PAID, c, r)));
+    const inCurrency = async (domain: string, currency: string) => {
+      const site = await createSite(domain);
+      await env.DB.prepare("UPDATE sites SET currency = ? WHERE id = ?").bind(currency, site.id).run();
+      return { ...site, currency };
+    };
+
+    it("converts again what was converted wrongly, and nothing else", async () => {
+      const dollars = await inCurrency("us.example.com", "USD");
+      const forint = await inCurrency("hu.example.com", "HUF");
+      await rates();
+      await env.DB.batch([
+        pay("huf-to-usd", dollars.id, "stripe", "HUF", 400_000, 125_000), // 4,000 forint are $12.50, not $1,250.
+        pay("usd-to-huf", forint.id, "stripe", "USD", 1_250, 4_000), // $12.50 is 4,000.00 forint, not 40.00.
+        pay("api-usd-to-huf", forint.id, "api", "USD", 1_250, 4_000),
+        pay("api-huf", dollars.id, "api", "HUF", 4_000, 1_250), // Its own amount is the wrong one.
+        pay("api-cop", forint.id, "api", "COP", 100_000, null), // The same, on a website in forint.
+        pay("stripe-cop", forint.id, "stripe", "COP", 100_000, null),
+        pay("own", forint.id, "stripe", "HUF", 400_000, 400_000),
+        pay("other", dollars.id, "stripe", "EUR", 1_000, 1_250),
+        pay("held", dollars.id, "stripe", "HUF", 400_000, 0),
+        sub("s-huf", dollars.id, "stripe", "HUF", 400_000, 125_000),
+        sub("s-usd", forint.id, "paypal", "USD", 1_250, 4_000),
+        sub("s-paypal-huf", dollars.id, "paypal", "HUF", 4_000, 1_250),
+        sub("s-own", forint.id, "stripe", "HUF", 400_000, 400_000),
+      ]);
+      await repairAmountUnits(env.DB, 10, 500);
+      const untouched = { "api-huf": [4_000, 1_250], "api-cop": [100_000, null], "stripe-cop": [100_000, null], own: [400_000, 400_000], other: [1_000, 1_250], held: [400_000, 0] };
+      expect(await payments()).toEqual({ "huf-to-usd": [400_000, 1_250], "usd-to-huf": [1_250, 400_000], "api-usd-to-huf": [1_250, 400_000], ...untouched });
+      expect(await mrr()).toEqual({ "s-huf": [400_000, 1_250], "s-usd": [1_250, 400_000], "s-paypal-huf": [4_000, 1_250], "s-own": [400_000, 400_000] });
+      // Only those whose own amount may be wrong stay unmarked, for the command in docs/SETUP.md.
+      const { results } = await env.DB.prepare("SELECT id FROM payments WHERE amount_units = 0 AND provider = 'api' ORDER BY id").all<{ id: string }>();
+      expect(results.map((r) => r.id)).toEqual(["api-cop", "api-huf"]);
+    });
+
+    it("has a command in the setup guide for amounts sent in whole units", async () => {
+      const section = setupGuide.split('<a id="old-amounts"></a>')[1]!.split('<a id="secrets"></a>')[0]!;
+      const [look, fix] = [...section.matchAll(/--command "([^"]+)"/g)].map((m) => m[1]!) as [string, string];
+      const dollars = await inCurrency("us.example.com", "USD");
+      const forint = await inCurrency("hu.example.com", "HUF");
+      await rates();
+      await env.DB.batch([
+        pay("own", forint.id, "api", "HUF", 4_000, 4_000),
+        pay("converted", dollars.id, "paypal", "HUF", 4_000, 1_250),
+        pay("no-rate", dollars.id, "fastspring", "COP", 9_000, null),
+        pay("held", dollars.id, "api", "HUF", 4_000, 0),
+        pay("since-the-update", forint.id, "api", "HUF", 400_000, 400_000, 1),
+        pay("stripe", forint.id, "stripe", "HUF", 400_000, 400_000),
+        pay("dollars", dollars.id, "api", "USD", 1_250, 1_250),
+        sub("s-paypal", dollars.id, "paypal", "HUF", 4_000, 1_250),
+        sub("s-since", dollars.id, "paypal", "HUF", 400_000, 1_250, 1),
+        sub("s-stripe", dollars.id, "stripe", "HUF", 400_000, 1_250),
+      ]);
+      const { results } = await env.DB.prepare(look).all<{ currency: string; shown: number }>();
+      expect(results.map((r) => [r.currency, r.shown]).sort()).toEqual([["COP", 90], ["HUF", 40], ["HUF", 40], ["HUF", 40]]);
+
+      // Twice: what is corrected is marked, and stays as it is.
+      for (let i = 0; i < 2; i++) await env.DB.batch(fix.split(";").map((sql) => env.DB.prepare(sql)));
+      expect((await env.DB.prepare(look).all()).results).toEqual([]);
+      const untouched = { "since-the-update": [400_000, 400_000], stripe: [400_000, 400_000], dollars: [1_250, 1_250] };
+      expect(await payments()).toEqual({ own: [400_000, 400_000], converted: [400_000, null], "no-rate": [900_000, null], held: [400_000, 0], ...untouched });
+      expect(await mrr()).toEqual({ "s-paypal": [400_000, null], "s-since": [400_000, 1_250], "s-stripe": [400_000, 1_250] });
+
+      await refreshFx(env.DB);
+      expect(await payments()).toMatchObject({ converted: [400_000, 1_250], "no-rate": [900_000, null] });
+      expect(await mrr()).toMatchObject({ "s-paypal": [400_000, 1_250] });
+    });
+
+    it("corrects them in the new version's first half-hourly run, once, also what the old one wrote after the migration", async () => {
+      const cron = async () => {
+        const ctx = createExecutionContext();
+        await worker.scheduled({ cron: "*/30 * * * *", scheduledTime: Date.UTC(2026, 11, 22, 10, 30), noRetry() {} } as ScheduledController, env, ctx);
+        await waitOnExecutionContext(ctx);
+      };
+      const dollars = await inCurrency("us.example.com", "USD");
+      const iceland = await inCurrency("is.example.com", "ISK");
+      await rates();
+      // A new install has nothing to correct: its migration finds no website.
+      expect(await amountUnitsPending(env.DB)).toBe(false);
+      const mark = unitsMigration.split(";").map((s) => s.replace(/--.*$/gm, "").trim()).find((s) => s.startsWith("INSERT INTO settings"))!;
+      await env.DB.prepare(mark).run();
+      expect(await amountUnitsPending(env.DB)).toBe(true);
+      await env.DB.batch([
+        pay("huf", dollars.id, "stripe", "HUF", 400_000, 125_000),
+        pay("isk", iceland.id, "stripe", "ISK", 500_000, 500_000),
+        pay("isk-new", iceland.id, "stripe", "ISK", 500_000, 500_000, 1),
+        sub("isk-sub", iceland.id, "stripe", "ISK", 90_000, 90_000),
+        // The old version knows no units, and writes over what is there.
+        env.DB.prepare("UPDATE subscriptions SET amount_minor = 100000, mrr_site_minor = 100000 WHERE id = 'isk-sub'"),
+      ]);
+      await cron();
+      const right = { huf: [400_000, 1_250], isk: [5_000, 5_000], "isk-new": [500_000, 500_000] };
+      expect(await payments()).toEqual(right);
+      expect(await mrr()).toEqual({ "isk-sub": [1_000, 1_000] });
+      expect(await amountUnitsPending(env.DB)).toBe(false);
+      await cron();
+      expect(await payments()).toEqual(right);
+    });
+
+    it("corrects them before the next payment is stored, so new amounts never meet old ones", async () => {
+      const iceland = await inCurrency("is.example.com", "ISK");
+      const row = (id: string, kind: string, amount: number, parent: string | null) =>
+        env.DB.prepare("INSERT INTO payments (id, site_id, provider, kind, occurred_at, amount_minor, currency, amount_site_minor, created_at, parent_id, total_at) VALUES (?1, ?2, 'stripe', ?3, ?4, ?5, 'ISK', ?5, 1, ?6, ?7)").bind(id, iceland.id, kind, PAID, amount, parent, kind === "refund" ? PAID : null);
+      await env.DB.batch([
+        row("stripe:charge:ch_1", "charge", 1_000_000, null),
+        row("stripe:refund:ch_1", "refund", -500_000, "stripe:charge:ch_1"),
+        env.DB.prepare("INSERT INTO settings (key, value) VALUES ('amount_units_pending', '1')"),
+      ]);
+      resetAmountUnits();
+      // Stripe's new total: all 10,000 króna are returned now, 5,000 were before.
+      await storePayment(env.DB, iceland, "stripe", null, { kind: "refund", providerId: "ch_1", occurredAt: PAID + 60, amountMinor: 10_000, currency: "ISK", billing: null, refs: [], parentRef: "ch_1", ofParent: true, cumulative: true, productIds: [], testMode: false });
+      expect(await payments()).toEqual({ "stripe:charge:ch_1": [10_000, 10_000], "stripe:refund:ch_1": [-10_000, -10_000] });
+      // The half-hourly run still looks for what the old version stored last.
+      expect(await amountUnitsPending(env.DB)).toBe(true);
+      await repairAmountUnits(env.DB, 10, 500);
+      expect(await payments()).toEqual({ "stripe:charge:ch_1": [10_000, 10_000], "stripe:refund:ch_1": [-10_000, -10_000] });
+    });
+
+    it("corrects an old charge when more is refunded than it seems to have been", async () => {
+      const dollars = await inCurrency("us.example.com", "USD");
+      await rates();
+      const refund = (id: string, parent: string, amount: number): NormalizedPayment => ({ kind: "refund", providerId: id, occurredAt: PAID, amountMinor: amount, currency: "HUF", billing: null, refs: [], parentRef: parent, productIds: [], testMode: false });
+      await env.DB.batch([
+        pay("paypal:charge:FULL", dollars.id, "paypal", "HUF", 4_000, 1_250),
+        pay("paypal:charge:PART", dollars.id, "paypal", "HUF", 4_000, 1_250),
+        pay("paypal:charge:NEW", dollars.id, "paypal", "HUF", 4_000, 13, 1), // 40 forint, stored by this version.
+        pay("paypal:charge:TOO_MUCH", dollars.id, "paypal", "HUF", 4_000, 1_250),
+        pay("paypal:charge:FEE", dollars.id, "paypal", "RSD", 500_000, null), // Right all along: 5,000.00.
+        pay("paypal:charge:TWICE", dollars.id, "paypal", "HUF", 4_000, 1_250),
+        env.DB.prepare("INSERT INTO payments (id, site_id, provider, kind, occurred_at, amount_minor, currency, amount_site_minor, created_at, parent_id) VALUES ('paypal:refund:OLD', ?1, 'paypal', 'refund', ?2, -1000, 'HUF', -313, 1, 'paypal:charge:PART')").bind(dollars.id, PAID),
+        env.DB.prepare("INSERT INTO payments (id, site_id, provider, kind, occurred_at, amount_minor, currency, created_at, parent_id) VALUES ('paypal:refund:OLD_FEE', ?1, 'paypal', 'refund', ?2, -100000, 'RSD', 1, 'paypal:charge:FEE')").bind(dollars.id, PAID),
+      ]);
+      await storePayment(env.DB, dollars, "paypal", null, refund("R1", "FULL", 400_000));
+      await storePayment(env.DB, dollars, "paypal", null, refund("R2", "PART", 200_000));
+      await storePayment(env.DB, dollars, "paypal", null, refund("R3", "NEW", 400_000));
+      await storePayment(env.DB, dollars, "paypal", null, refund("R4", "TOO_MUCH", 900_000));
+      await storePayment(env.DB, dollars, "paypal", null, { ...refund("R5", "FEE", 510_000), currency: "RSD" });
+      // Two that only together are more than it says.
+      await storePayment(env.DB, dollars, "paypal", null, refund("R6", "TWICE", 3_900));
+      await storePayment(env.DB, dollars, "paypal", null, refund("R7", "TWICE", 4_400));
+      expect(await payments()).toEqual({
+        "paypal:charge:FULL": [400_000, 1_250],
+        "paypal:refund:R1": [-400_000, -1_250],
+        "paypal:charge:PART": [400_000, 1_250],
+        "paypal:refund:OLD": [-100_000, -312],
+        "paypal:refund:R2": [-200_000, -625],
+        // Neither can be explained by whole units: cut to what was paid, as ever.
+        "paypal:charge:NEW": [4_000, 13],
+        "paypal:refund:R3": [-4_000, -12],
+        "paypal:charge:TOO_MUCH": [4_000, 1_250],
+        "paypal:refund:R4": [-4_000, -12],
+        "paypal:charge:FEE": [500_000, null],
+        "paypal:refund:OLD_FEE": [-100_000, null],
+        "paypal:refund:R5": [-400_000, null],
+        "paypal:charge:TWICE": [400_000, 1_250],
+        "paypal:refund:R6": [-3_900, -12],
+        "paypal:refund:R7": [-4_400, -14],
+      });
+    });
+
+    it("doesn't take an old metered price, corrected or not, for a price the subscription had before", async () => {
+      const window = { start: now() - DAY, end: now() + 60 } as Parameters<typeof subscriptionStats>[2];
+      for (const currency of ["HUF", "USD"]) {
+        const site = await inCurrency(`${currency.toLowerCase()}.example.com`, currency);
+        await rates();
+        const id = `metered_${currency}`;
+        await env.DB.batch([
+          sub(`stripe:${id}`, site.id, "stripe", "USD", 2, 2), // The price of one unit.
+          env.DB.prepare("INSERT INTO payments (id, site_id, provider, kind, occurred_at, amount_minor, currency, amount_site_minor, created_at, subscription_id) VALUES (?1, ?2, 'stripe', 'charge', ?3, 9000, ?4, 9000, 1, ?5)").bind(`c_${id}`, site.id, PAID - 20 * DAY, currency, id),
+          env.DB.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('amount_units_pending', '1')"),
+        ]);
+        resetAmountUnits();
+        await storeSubscription(env.DB, site, "stripe", { providerId: id, status: "active", amountMinor: null, priceUnknown: true, intervalUnit: "month", intervalCount: 1, currency: "USD", eventAt: now() });
+        expect((await subscriptionStats(env.DB, site, window)).mrr, currency).toBe(9000);
+      }
+    });
+
+    it("no longer counts a tiered Stripe price as 0, where the subscription pays", async () => {
+      const site = await inCurrency("us.example.com", "USD");
+      const charge = (id: string, subscription: string, daysAgo: number) =>
+        env.DB.prepare("INSERT INTO payments (id, site_id, provider, kind, occurred_at, amount_minor, currency, amount_site_minor, created_at, subscription_id) VALUES (?1, ?2, 'stripe', 'charge', ?3, 9000, 'USD', 9000, 1, ?4)").bind(id, site.id, now() - daysAgo * DAY, subscription);
+      await env.DB.batch([
+        sub("stripe:tiered", site.id, "stripe", "USD", 0, 0),
+        sub("stripe:free-now", site.id, "stripe", "USD", 0, 0),
+        sub("stripe:flat", site.id, "stripe", "USD", 500, 500),
+        charge("c1", "tiered", 10),
+        charge("c2", "free-now", 10),
+        charge("c3", "flat", 10),
+        // Renewed, and paid right after. The other one moved to a free price since.
+        env.DB.prepare("UPDATE subscriptions SET last_event_at = ?1 - CASE id WHEN 'stripe:free-now' THEN 5 ELSE 11 END * 86400").bind(now()),
+      ]);
+      await repairAmountUnits(env.DB, 10, 500);
+      expect(await mrr()).toEqual({ "stripe:tiered": [null, null], "stripe:free-now": [0, 0], "stripe:flat": [500, 500] });
+    });
   });
 
   it("labels Gumroad payments received without an access token, and nothing else", async () => {

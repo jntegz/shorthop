@@ -26,7 +26,7 @@ import { getLink, nowSec, publishLatest, toDTO, type LinkRow } from "../db";
 import { planLimits } from "../plan";
 import { shortOrigin } from "../domains";
 import { csv, validate, type AppEnv } from "../hono";
-import { hasNetworkLists, refreshNetworkLists, saveTrackingPolicy, trackingPolicy } from "../tracking";
+import { hasNetworkLists, readTrackingPolicy, refreshNetworkLists, saveTrackingPolicy } from "../tracking";
 import { clickDTO, deleteLinkClicksStmts, ipLookupKey, notifiedKey, type StoredClick } from "../tracking";
 
 const CSV_MAX = 20_000;
@@ -134,7 +134,7 @@ export const trackingApi = new Hono<AppEnv>()
     const before = parseTracking(row.tracking);
     let next: TrackingConfig | null = null;
     if (input) {
-      const resolved = resolveTracking(c, input, before, await trackingPolicy(c.env));
+      const resolved = resolveTracking(c, input, before, await readTrackingPolicy(c.env));
       if (!resolved.ok) return c.json({ error: resolved.error, code: resolved.code }, resolved.status);
       next = resolved.config;
     }
@@ -251,7 +251,7 @@ export const trackingApi = new Hono<AppEnv>()
   })
 
   /** The workspace's rules for Advanced tracking: everyone who can switch it on sees them. */
-  .get("/tracking/policy", async (c) => c.json({ policy: await trackingPolicy(c.env) }))
+  .get("/tracking/policy", async (c) => c.json({ policy: await readTrackingPolicy(c.env) }))
 
   /**
    * Changes the rules (admins, from a signed-in session). Links that break the

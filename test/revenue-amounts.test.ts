@@ -6,7 +6,7 @@ import { env } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { minorFactor, type ConnectionDTO, type SiteDTO, type SiteOverviewDTO } from "../src/shared/sites";
 import { convertNow } from "../src/worker/revenue/fx";
-import { storePayment } from "../src/worker/revenue/ingest";
+import { storePayment, storeSubscription } from "../src/worker/revenue/ingest";
 import { ADAPTERS } from "../src/worker/revenue/providers";
 import { recurringTotal } from "../src/worker/revenue/recurring";
 import type { NormalizedEvent, NormalizedPayment } from "../src/worker/revenue/types";
@@ -82,6 +82,7 @@ describe("currency units", () => {
     expect(["USD", "EUR", "HUF", "IDR", "COP", "PKR", "RSD", "TWD"].map(minorFactor)).toEqual(Array(8).fill(100));
     expect(["JPY", "KRW", "CLP", "ISK", "UGX", "VND", "XOF"].map(minorFactor)).toEqual(Array(7).fill(1));
     expect(["BHD", "KWD", "OMR", "TND"].map(minorFactor)).toEqual(Array(4).fill(1000));
+    expect(["CLF", "UYW"].map(minorFactor)).toEqual(Array(2).fill(10_000));
   });
 
   it("Stripe counts króna and Uganda shillings in hundredths, though they have none", async () => {
@@ -300,7 +301,36 @@ describe("what a subscription is worth", () => {
     expect(await stripeSub(items([12000, 1, "year"], [1000]))).toMatchObject({ amountMinor: 2000, intervalUnit: "month" });
     // Metered usage isn't known ahead; a tiered price isn't given.
     expect(await stripeSub(items([4900], [2, undefined, "month", { usage_type: "metered" }]))).toMatchObject({ amountMinor: 4900 });
-    expect(await stripeSub(items([null, 1, "year"]))).toMatchObject({ amountMinor: null, intervalUnit: "year" });
+    expect(await stripeSub(items([null, 1, "year"]))).toMatchObject({ amountMinor: null, priceUnknown: true, intervalUnit: "year" });
+    expect(await stripeSub(items([2, undefined, "year", { usage_type: "metered" }]))).toMatchObject({ amountMinor: null, priceUnknown: true, intervalUnit: "year" });
+  });
+
+  it("forgets a price once it isn't known any more, and keeps one an event doesn't mention", async () => {
+    const site = await createSite();
+    const stored = () => env.DB.prepare("SELECT amount_minor AS amount, mrr_site_minor AS mrr, interval_unit AS unit FROM subscriptions WHERE id = 'stripe:sub_1'").first();
+    const store = async (list: object, at: number) => storeSubscription(env.DB, site, "stripe", { ...(await stripeSub(list)), eventAt: at });
+    await store(items([10_000]), now() - 30);
+    expect(await stored()).toEqual({ amount: 10_000, mrr: 10_000, unit: "month" });
+    await store({ data: [] }, now() - 20);
+    expect(await stored()).toEqual({ amount: 10_000, mrr: 10_000, unit: "month" });
+    await store(items([null]), now() - 10);
+    expect(await stored()).toEqual({ amount: null, mrr: null, unit: "month" });
+    // The latest payment stands in for it, unless it was made for the price before.
+    const pay = (id: string, at: number, amount: number) =>
+      storePayment(env.DB, site, "stripe", null, { kind: "charge", providerId: id, occurredAt: at, amountMinor: amount, currency: "USD", billing: "sub_renewal", subscriptionId: "sub_1", refs: [], productIds: [], testMode: false });
+    const monthly = async () => (await subscriptionStats(env.DB, site, { start: now() - 86400, end: now() + 60 } as Parameters<typeof subscriptionStats>[2])).mrr;
+    await pay("in_year", now() - 9 * 86400, 120_000);
+    expect(await monthly()).toBe(0);
+    await pay("in_1", now(), 7_300);
+    expect(await monthly()).toBe(7_300);
+    // Another event about the same price changes nothing, one about a yearly price starts again.
+    await store(items([null]), now() + 100);
+    expect(await monthly()).toBe(7_300);
+    await store(items([null, 1, "year"]), now() + 200);
+    expect(await monthly()).toBe(0);
+    // And a price that is known again counts by itself.
+    await store(items([2_000]), now() + 250);
+    expect(await monthly()).toBe(2_000);
   });
 
   it("adds up a Paddle subscription's recurring items", async () => {

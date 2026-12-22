@@ -159,6 +159,15 @@ function sqlValue(v: unknown): string {
   throw new Error(`A backup holds only text and numbers, not ${JSON.stringify(v)?.slice(0, 80)}.`);
 }
 
+/** Settings key: amounts stored before the fixed list of currency units wait to be corrected (src/worker/revenue/units.ts). */
+export const UNITS_PENDING_KEY = "amount_units_pending";
+export const UNITS_PENDING_SQL = `INSERT OR REPLACE INTO settings (key, value) VALUES ('${UNITS_PENDING_KEY}', '1');`;
+
+/** A payment or subscription that may still have to be corrected (one from an old backup doesn't say). Load UNITS_PENDING_SQL with it: asking once too often does no harm. */
+export function hasOldUnits(table: string, row: BackupRow): boolean {
+  return (table === "payments" || table === "subscriptions") && !row.amount_units;
+}
+
 /** One row as SQL. It replaces a row with the same key, so a restore can be run again. */
 export function insertSql(table: string, row: BackupRow): string {
   const cols = Object.keys(row);

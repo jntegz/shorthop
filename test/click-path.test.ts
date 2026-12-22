@@ -1,6 +1,7 @@
 import { env } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import worker from "../src/worker/index";
+import { accessCookie } from "../src/worker/link-password";
 import { resetGeneratedSecretsCache, withGeneratedSecrets } from "../src/worker/secrets";
 import { resetSiteCaches } from "../src/worker/web/sites";
 import { API, call, captureClicks, json, ORIGIN, putLink, resetData } from "./helpers";
@@ -252,14 +253,71 @@ describe("a click doesn't wait for the database", () => {
 
     resetGeneratedSecretsCache();
     const { DB, release } = hanging();
-    expect((await withGeneratedSecrets({ ...bare, DB })).SESSION_SECRET).toBe("");
+    const brief = { waitUntil: () => undefined };
+    expect((await withGeneratedSecrets({ ...bare, DB }, brief)).SESSION_SECRET).toBe("");
     const started = performance.now();
-    expect((await withGeneratedSecrets({ ...bare, DB })).SESSION_SECRET).toBe("");
+    expect((await withGeneratedSecrets({ ...bare, DB }, brief)).SESSION_SECRET).toBe("");
     expect(performance.now() - started).toBeLessThan(400);
+    // Only clicks go on without them: the rest reads them at once.
+    expect((await withGeneratedSecrets(bare)).SESSION_SECRET).toBe(first.SESSION_SECRET);
+    resetGeneratedSecretsCache();
     release();
     // Read again a little later.
     const real = Date.now();
     vi.spyOn(Date, "now").mockImplementation(() => real + 10_000);
     expect((await withGeneratedSecrets(bare)).SESSION_SECRET).toBe(first.SESSION_SECRET);
+  });
+
+  /** An install from the Deploy to Cloudflare button whose first answer from D1 takes `ms`. */
+  function lateSecrets(ms: number) {
+    resetGeneratedSecretsCache();
+    let first = true;
+    const prepare = (sql: string) => {
+      const stmt = env.DB.prepare(sql);
+      if (!first) return stmt;
+      first = false;
+      return { bind: (...v: unknown[]) => ({ all: async () => (await new Promise((r) => setTimeout(r, ms)), stmt.bind(...v).all()) }) };
+    };
+    const behind: Promise<unknown>[] = [];
+    const ctx = { waitUntil: (p: Promise<unknown>) => void behind.push(p.catch(() => undefined)), passThroughOnException() {} } as unknown as ExecutionContext;
+    const bare = { ...env, SESSION_SECRET: "", VISITOR_SALT: "", DB: { prepare, batch: (s: D1PreparedStatement[]) => env.DB.batch(s) } as unknown as D1Database, CLICKS: captureClicks().CLICKS } as Env;
+    const open = (path: string, headers?: Record<string, string>) => worker.fetch(get(path, headers) as Parameters<typeof worker.fetch>[0], bare, ctx);
+    return { open, behind };
+  }
+
+  it("lets a click go on without late secrets, and has them for the next one", async () => {
+    await withGeneratedSecrets({ ...env, SESSION_SECRET: "", VISITOR_SALT: "" } as Env);
+    const { open, behind } = lateSecrets(1300);
+    const started = performance.now();
+    const res = await open("/promo");
+    expect(performance.now() - started).toBeLessThan(1250);
+    expect(res.headers.get("Location")).toBe("https://example.com/offer");
+    while (behind.length) await behind.pop();
+    expect(tagged(await open("/promo"))).toBe(true);
+  });
+
+  it("shows public images without waiting for late secrets", async () => {
+    for (const path of ["/_p/promo.gif", "/_404"]) {
+      const started = performance.now();
+      const res = await lateSecrets(1600).open(path);
+      await res.arrayBuffer();
+      expect(performance.now() - started, path).toBeLessThan(1500);
+    }
+  });
+
+  it("waits for late secrets where nothing works without them", async () => {
+    await putLink("locked", { u: "https://example.com/secret", pw: "pbkdf2$1$x$y" });
+    // A protected link asks for its password instead of saying it is unavailable.
+    expect((await lateSecrets(1100).open("/locked")).status).toBe(200);
+    // Unlocked, it still brings the visit's reference to a tracked website.
+    await putLink("doc", { u: "https://example.com/doc", pw: "pbkdf2$1$x$y" });
+    const secret = (await withGeneratedSecrets({ ...env, SESSION_SECRET: "", VISITOR_SALT: "" } as Env)).SESSION_SECRET;
+    const cookie = (await accessCookie({ ...env, SESSION_SECRET: secret } as Env, new URL(ORIGIN).hostname, "doc", "pbkdf2$1$x$y")).split(";")[0]!;
+    resetSiteCaches();
+    const unlocked = await lateSecrets(1100).open("/doc", { Cookie: cookie });
+    expect(unlocked.status).toBe(302);
+    expect(tagged(unlocked)).toBe(true);
+    // The admin's sign-in page too.
+    expect((await lateSecrets(1100).open("/_admin/login")).status).not.toBe(503);
   });
 });

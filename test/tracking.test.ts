@@ -5,6 +5,7 @@ import {
   browserVersion,
   cleanDetails,
   deviceModel,
+  browserDetailsAllowed,
   hostDomain,
   NETWORK_LIST_URLS,
   osVersion,
@@ -18,6 +19,7 @@ import {
   reverseDns,
   signBeacon,
   tzMismatch,
+  trackingPolicy,
   verifyBeacon,
 } from "../src/worker/tracking";
 import { getLink, publishLatest } from "../src/worker/db";
@@ -577,6 +579,29 @@ describe("advanced tracking: workspace rules", () => {
     const ok = await setTracking("c1", { mode: "details" });
     expect(ok.status).toBe(200);
     expect((await ok.json<{ tracking: { purpose: string; retentionDays: number } }>()).tracking).toMatchObject({ purpose: "Follow-up with one candidate", retentionDays: 30 });
+  });
+
+  it("tracks nothing while the rules can't be read, and reads them again for the next click", async () => {
+    await saveTrackingPolicy(env, { ...OPEN_POLICY, enabled: true });
+    resetTrackingPolicy();
+    const down = { ...env, DB: { prepare: () => ({ bind: () => ({ first: () => Promise.reject(new Error("D1 is down")) }) }) } as unknown as D1Database } as Env;
+    expect(await trackingPolicy(down)).toMatchObject({ enabled: false, allowIp: false, allowBrowser: false, allowPixel: false });
+    // Not kept: the next one asks again.
+    expect(await trackingPolicy(env)).toMatchObject({ enabled: true, allowBrowser: true });
+
+    resetTrackingPolicy();
+    const slow = { ...env, DB: { prepare: () => ({ bind: () => ({ first: () => new Promise((r) => setTimeout(r, 900, { value: JSON.stringify({ ...OPEN_POLICY, enabled: false }) })) }) }) } as unknown as D1Database } as Env;
+    const started = performance.now();
+    expect(await browserDetailsAllowed(slow)).toBe(false);
+    expect(performance.now() - started).toBeLessThan(800);
+    // What runs behind the answer waits for the real rules.
+    expect(await trackingPolicy(slow)).toMatchObject({ enabled: false, allowIp: OPEN_POLICY.allowIp });
+    // An answer that was on its way when the rules were saved doesn't put the old ones back.
+    resetTrackingPolicy();
+    const reading = trackingPolicy(slow);
+    await saveTrackingPolicy(env, { ...OPEN_POLICY, enabled: true });
+    await reading;
+    expect((await trackingPolicy(env)).enabled).toBe(true);
   });
 
   it("lets only admins change the rules, from a signed-in session", async () => {
