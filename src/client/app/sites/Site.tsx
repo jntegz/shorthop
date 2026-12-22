@@ -10,7 +10,6 @@ import { useId, useMemo, useState, type ReactNode } from "react";
 import { Link, useNavigate } from "react-router";
 import { GRANULARITIES, type Granularity, type SiteListItem } from "../../../shared/sites";
 import { api, ApiError, call, keys } from "../../api";
-import { whileActive } from "../hits/freshness";
 import { day, num } from "../../lib/format";
 import { DIM_LABELS, duration, GRANULARITY_LABELS, percent, sitePath } from "../../lib/sites";
 import { NoneValue, PeriodBar, rangeLabel } from "../parts";
@@ -23,7 +22,7 @@ import { AcquisitionPanel, AiPanel, ContentPanel, DevicesPanel, GoalsPanel, Link
 
 export function SitePage() {
   const d = useSiteDashboard();
-  const sites = useQuery({ queryKey: keys.sites, queryFn: () => call(api.sites.$get()), refetchInterval: whileActive(60_000) });
+  const sites = useQuery({ queryKey: keys.sites, queryFn: () => call(api.sites.$get()), refetchInterval: 60_000 });
   const listed = sites.data?.sites.find((s) => s.id === d.id);
   const o = d.o;
   const notFound = d.overview.error instanceof ApiError && d.overview.error.status === 404;

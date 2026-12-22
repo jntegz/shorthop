@@ -6,11 +6,13 @@
     "declaration": true,
     "emitDeclarationOnly": true,
     "outDir": "./node_modules/.tmp/node-dts",
+    // Vite asks for the extension in its config's imports.
+    "allowImportingTsExtensions": true,
     "lib": ["ES2023"],
     "types": ["node"]
   },
   "references": [{ "path": "./tsconfig.shared.json" }],
   "include": ["vite.config.ts", "vitest.config.ts", "scripts", "test/node"],
-  // Read the Worker's API catalog, which belongs to the worker project; tsx runs them untyped.
-  "exclude": ["scripts/skill-reference.ts", "test/node/skill-reference.test.ts"]
+  // Read code of the worker project (its API catalog) and of the app; tsx runs them untyped.
+  "exclude": ["scripts/skill-reference.ts", "test/node/skill-reference.test.ts", "test/node/idle.test.ts"]
 }

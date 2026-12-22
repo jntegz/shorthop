@@ -19,6 +19,7 @@ import "./app/settings/settings.css";
 import "./app/sitepages/sitepages.css";
 import "./app/docs/docs.css";
 import { applyAccent, savedAccent } from "./lib/accent";
+import { pauseWhenIdle } from "./lib/idle";
 import { applyTheme, savedTheme, useTheme } from "./lib/theme";
 import { MutationCache, QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { StrictMode, useEffect } from "react";
@@ -31,6 +32,7 @@ import { Button } from "./app/ui";
 
 applyAccent(savedAccent());
 applyTheme(savedTheme());
+pauseWhenIdle();
 
 // A tab opened before a deploy still asks for the old content-hashed chunks,
 // which the new deploy no longer has. Reload once to pick up the new build; the

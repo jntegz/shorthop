@@ -23,7 +23,6 @@ import {
 } from "../../../shared/tracking";
 import type { LinkDTO } from "../../../shared/types";
 import { api, call, downloadFile, keys } from "../../api";
-import { whileActive } from "../hits/freshness";
 import { countryName, date, num, sourceLabel, when, whenFull } from "../../lib/format";
 import { useCan } from "../../lib/me";
 import { copy } from "../../lib/utils";
@@ -47,7 +46,7 @@ function useClicks(link: LinkDTO, event: EventFilter, limit: number, enabled: bo
     queryFn: () => call(api.links[":domain"][":slug"].clicks.$get({ param: { domain, slug }, query: { event, limit: String(limit) } })),
     enabled,
     // A tracked link is usually watched for one person's click: refresh while the page is open.
-    refetchInterval: whileActive(30_000),
+    refetchInterval: 30_000,
     placeholderData: (prev) => prev,
   });
 }

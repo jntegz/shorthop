@@ -11,7 +11,6 @@ import { toast } from "sonner";
 import { APP_NAME, REPO_URL } from "../../../shared/brand";
 import type { HealthCheck } from "../../../shared/types";
 import { api, call, keys } from "../../api";
-import { whileActive } from "./freshness";
 import { ago, when } from "../../lib/format";
 import { useCan } from "../../lib/me";
 import { copy } from "../../lib/utils";
@@ -20,7 +19,7 @@ import { Badge, Button, ErrorState, Notice, Section, Skeleton, TextButton } from
 /** Rechecked every 5 minutes while the admin is in use, for people who manage the workspace (shares the sidebar's cache). */
 export function useSystemHealth() {
   const enabled = useCan()("settings.manage");
-  return useQuery({ queryKey: keys.health, queryFn: () => call(api.settings.health.$get()), refetchInterval: whileActive(5 * 60_000), staleTime: 60_000, enabled });
+  return useQuery({ queryKey: keys.health, queryFn: () => call(api.settings.health.$get()), refetchInterval: 5 * 60_000, staleTime: 60_000, enabled });
 }
 
 /** Checks whose failure means short links or the admin itself are broken right now (the sidebar's rule). */

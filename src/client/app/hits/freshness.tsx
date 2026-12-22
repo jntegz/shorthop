@@ -1,7 +1,6 @@
 // How fresh live statistics are, and how often they refresh: "Updated 20
 // seconds ago · New clicks take a minute or two to appear (?) · Refresh".
 
-import { focusManager } from "@tanstack/react-query";
 import { useEffect, useState, type ReactNode } from "react";
 import { utcDate } from "../../../shared/dates";
 import type { Period } from "../../../shared/types";
@@ -11,33 +10,15 @@ import { cn } from "../../lib/utils";
 import { HelpTip } from "./HelpTip";
 
 const LIVE_INTERVAL_MS = 60_000;
-/** Polling stops after this long without anyone using the page: Analytics Engine queries and D1 rows are rationed (10,000 and 5 million a day on Free). */
-const IDLE_AFTER_MS = 10 * 60_000;
-
-let lastActive = Date.now();
-const touch = () => {
-  if (document.visibilityState !== "visible") return;
-  const idle = Date.now() - lastActive >= IDLE_AFTER_MS;
-  lastActive = Date.now();
-  // Back after a pause: refresh what's on the page, which also starts the polling again.
-  if (idle) focusManager.onFocus();
-};
-for (const ev of ["pointerdown", "keydown", "focus"] as const) window.addEventListener(ev, touch, { passive: true });
-document.addEventListener("visibilitychange", touch);
 
 /** Whether the period reaches today, so new clicks can still appear in it. */
 export function includesToday(p: Period): boolean {
   return p.range !== "custom" || !p.to || p.to >= utcDate();
 }
 
-/** For useQuery's refetchInterval: every `ms` while the page is in use (hidden tabs never poll). */
-export function whileActive(ms: number): () => number | false {
-  return () => (Date.now() - lastActive < IDLE_AFTER_MS ? ms : false);
-}
-
-/** For useQuery's refetchInterval: every minute while the period includes today and the page is in use. */
-export function liveInterval(p: Period): (() => number | false) | false {
-  return includesToday(p) ? whileActive(LIVE_INTERVAL_MS) : false;
+/** For useQuery's refetchInterval: every minute while the period includes today (and the page is in use, src/client/lib/idle.ts). */
+export function liveInterval(p: Period): number | false {
+  return includesToday(p) ? LIVE_INTERVAL_MS : false;
 }
 
 /**

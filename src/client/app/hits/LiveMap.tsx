@@ -12,7 +12,7 @@ import { linkPath, useDomains, useLinkLabel } from "../../lib/links";
 import { cn } from "../../lib/utils";
 import { NoneValue, RowsSkeleton } from "../parts";
 import { BreakdownList, Button, ErrorState, Notice, Section, Segmented, Select, StatStrip, StatStripSkeleton, TextButton, type BreakdownItem } from "../ui";
-import { StatsFreshness, whileActive } from "./freshness";
+import { StatsFreshness } from "./freshness";
 import { NeedsLiveData } from "./NeedsLiveData";
 
 /** Dot sizes at 100%, as a share of the globe's radius: one click, and the busiest place. */
@@ -152,7 +152,7 @@ export function LiveMap() {
     queryFn: () => call(api.stats.live.$get({ query: { minutes, ...(domain ? { domain } : {}) } })),
     // Switching window or domain keeps the dots until the new ones arrive.
     placeholderData: (prev) => prev,
-    refetchInterval: whileActive(30_000),
+    refetchInterval: 30_000,
   });
   const clicks: Click[] = useMemo(() => (live.data?.clicks ?? []) as Click[], [live.data]);
   const failed = live.data && "error" in live.data && typeof live.data.error === "string" ? live.data.error : null;

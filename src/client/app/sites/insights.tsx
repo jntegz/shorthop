@@ -7,7 +7,6 @@ import { useEffect, useState, type FormEvent } from "react";
 import { toast } from "sonner";
 import { FUNNEL_WINDOWS, VITALS_THRESHOLDS, type FunnelStep, type PeakMetric, type SiteDTO } from "../../../shared/sites";
 import { api, call, keys } from "../../api";
-import { whileActive } from "../hits/freshness";
 import { ago, countryName, num } from "../../lib/format";
 import { duration, percent } from "../../lib/sites";
 import { cn } from "../../lib/utils";
@@ -498,7 +497,7 @@ export function PageSpeed({ d }: { d: Dash }) {
 // ---- Latest visits ----
 
 export function LatestVisits({ d }: { d: Dash }) {
-  const live = useQuery({ queryKey: keys.siteData(d.id, "live", {}), queryFn: () => call(api.sites[":id"].live.$get({ param: { id: d.id } })), refetchInterval: whileActive(15_000) });
+  const live = useQuery({ queryKey: keys.siteData(d.id, "live", {}), queryFn: () => call(api.sites[":id"].live.$get({ param: { id: d.id } })), refetchInterval: 15_000 });
   const list = live.data?.sessions.slice(0, 12) ?? [];
   const [all, setAll] = useState(false);
   const shown = all ? list : list.slice(0, 5);

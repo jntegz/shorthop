@@ -14,7 +14,6 @@ import { Link, useNavigate } from "react-router";
 import { toast } from "sonner";
 import { ATTRIBUTION_INFO, ATTRIBUTION_MODELS, CUSTOMER_RETENTION_MONTHS, LOOKBACK_DAYS, type AttributionModel, type IdMode, type PrivacyCountsDTO, type PrivacyLinkKind, type PrivacyReapplyDTO, type SiteDTO } from "../../../shared/sites";
 import { api, ApiError, call, downloadFile, keys } from "../../api";
-import { whileActive } from "../hits/freshness";
 import { ago } from "../../lib/format";
 import { useDomains } from "../../lib/links";
 import { useCan } from "../../lib/me";
@@ -120,7 +119,7 @@ function InstallCheck({ site }: { site: SiteDTO }) {
   const status = useQuery({
     queryKey: keys.siteData(site.id, "install-status", {}),
     queryFn: () => call(api.sites[":id"]["install-status"].$get({ param: { id: site.id } })),
-    refetchInterval: (q) => whileActive(q.state.data?.lastSeenAt ? 60_000 : 5_000)(),
+    refetchInterval: (q) => (q.state.data?.lastSeenAt ? 60_000 : 5_000),
   });
   const s = status.data;
   const url = `https://${site.domains[0]}/?sh_debug=1`;
