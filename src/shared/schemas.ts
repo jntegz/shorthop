@@ -304,6 +304,8 @@ export const listQuerySchema = z.object({
   status: z.enum(["all", "active", "disabled", "expired", "broken", "failing", "shared", "bio", "file"]).default("all"),
   sort: z.enum(["created", "updated", "slug", "clicks"]).default("created"),
   period: z.enum(LIST_PERIODS).default("7d"),
+  /** "1": the links alone, for choosing one. Clicks and shares are 0 and checks null, and none of them is looked up. */
+  light: z.literal("1").optional(),
 });
 
 /** :domain/:slug route params. Format only: links on a retired domain stay manageable. */

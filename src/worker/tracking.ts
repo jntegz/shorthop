@@ -109,7 +109,8 @@ export async function trackingPolicy(env: Env): Promise<TrackingPolicy> {
   if (policyCache && Date.now() - policyCache.at < POLICY_TTL_MS) return policyCache.value;
   let value: TrackingPolicy;
   try {
-    value = parseTrackingPolicy(await getSetting(env.DB, POLICY_KEY));
+    // A click on a link with browser details waits for this one: an old copy could allow what was just forbidden.
+    value = parseTrackingPolicy(await withTimeout(getSetting(env.DB, POLICY_KEY), 500, "tracking policy read"));
   } catch (err) {
     console.error(JSON.stringify({ message: "tracking policy read failed", error: String(err) }));
     value = parseTrackingPolicy(null);

@@ -336,9 +336,9 @@ describe("unsafe destinations in an import", () => {
 
   it("doesn't trust a lookup made for rules the link no longer has", async () => {
     await call(`${API}/links`, json({ slug: "race", target: "https://fine.imp-race.example/", routing: routed("https://fine2.imp-race.example/") }), ON);
-    // The rules change between the import reading the link and writing it.
+    // The rules change between the import reading the link and writing it: its first batch, after the one that checks the API key.
     const real = env.DB.batch.bind(env.DB);
-    let done = false;
+    let batches = 0;
     const DB = new Proxy(env.DB, {
       get(t, p) {
         if (p !== "batch") {
@@ -346,8 +346,7 @@ describe("unsafe destinations in an import", () => {
           return typeof v === "function" ? v.bind(t) : v;
         }
         return async (stmts: D1PreparedStatement[]) => {
-          if (!done) {
-            done = true;
+          if (++batches === 2) {
             await env.DB.prepare("UPDATE links SET routing = ?1 WHERE slug = 'race'").bind(JSON.stringify({ ...routed("https://phish.imp-race.example/"), changedAt: 1 })).run();
           }
           return real(stmts);

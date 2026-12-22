@@ -124,7 +124,7 @@ export function actorLabel(actor: Actor): string {
   return actor.key ? `${actor.email} · API key ${actor.key.name}` : actor.email;
 }
 
-interface KeyLookup {
+export interface KeyLookup {
   id: string;
   owner: string;
   name: string;
@@ -144,6 +144,22 @@ interface KeyLookup {
   has_factor: number;
 }
 
+/** Looks a personal key up, with what keyActor needs of its owner. Null when it can't be a key. */
+export async function apiKeyStmt(db: D1Database, presented: string): Promise<D1PreparedStatement | null> {
+  if (!KEY_RE.test(presented)) return null;
+  return db
+    .prepare(
+      `SELECT k.id, k.owner, k.name, k.permissions, k.expires_at, k.last_used_at,
+            u.email AS user_email, u.name AS user_name, u.role AS user_role, u.permissions AS user_permissions,
+            u.paused_at AS user_paused_at, u.paused_until AS user_paused_until,
+            u.password_hash AS user_password_hash, u.invite_hash AS user_invite_hash,
+            (SELECT value FROM settings WHERE key = 'require_2fa') AS require_2fa,
+            EXISTS (SELECT 1 FROM auth_factors f WHERE f.email = k.owner) AS has_factor
+       FROM api_keys k LEFT JOIN users u ON u.email = k.owner WHERE k.hash = ?`,
+    )
+    .bind(await sha256Hex(presented));
+}
+
 /**
  * The Actor for a personal key, or null when it's unknown, expired, or its
  * owner's standing has ended: gone, paused, waiting on an invite link (a reset
@@ -151,19 +167,7 @@ interface KeyLookup {
  * sign in because Access is off, or no longer allowed to use the API. The key's
  * permissions are limited to what its owner can do right now.
  */
-export async function findApiKey(env: Env, presented: string, now: number): Promise<{ actor: Actor; lastUsedAt: number | null } | null> {
-  if (!KEY_RE.test(presented)) return null;
-  const row = await env.DB.prepare(
-    `SELECT k.id, k.owner, k.name, k.permissions, k.expires_at, k.last_used_at,
-            u.email AS user_email, u.name AS user_name, u.role AS user_role, u.permissions AS user_permissions,
-            u.paused_at AS user_paused_at, u.paused_until AS user_paused_until,
-            u.password_hash AS user_password_hash, u.invite_hash AS user_invite_hash,
-            (SELECT value FROM settings WHERE key = 'require_2fa') AS require_2fa,
-            EXISTS (SELECT 1 FROM auth_factors f WHERE f.email = k.owner) AS has_factor
-     FROM api_keys k LEFT JOIN users u ON u.email = k.owner WHERE k.hash = ?`,
-  )
-    .bind(await sha256Hex(presented))
-    .first<KeyLookup>();
+export function keyActor(env: Env, row: KeyLookup | undefined, now: number): { actor: Actor; lastUsedAt: number | null } | null {
   if (!row || (row.expires_at !== null && row.expires_at <= now)) return null;
   // "Require two-factor sign-in" (REQUIRE_2FA_KEY in two-factor.ts) ends the sessions of people
   // without a method; their keys wait too, until they set one up, so a key made with a stolen

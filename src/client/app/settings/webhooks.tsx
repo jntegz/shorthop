@@ -7,6 +7,7 @@ import { toast } from "sonner";
 import type { WebhookDeliveryDTO, WebhookDTO } from "../../../shared/types";
 import { WEBHOOK_EVENTS, webhookUrlProblem, type WebhookFieldSet } from "../../../shared/webhooks";
 import { api, call, keys } from "../../api";
+import { whileActive } from "../hits/freshness";
 import { ago, hostOf, num, when } from "../../lib/format";
 import { SETTINGS_HELP } from "../../lib/help";
 import { Badge, Button, Checkbox, Dialog, Empty, ErrorState, IconButton, Input, Notice, Section, Segmented, Switch } from "../ui";
@@ -287,7 +288,7 @@ function DeliveriesDialog({ hook, onClose }: { hook: WebhookDTO; onClose: () => 
   const q = useQuery({
     queryKey: [...keys.webhooks, "deliveries", hook.id],
     queryFn: () => call(api.webhooks[":id"].deliveries.$get({ param: { id: String(hook.id) } })),
-    refetchInterval: 15_000,
+    refetchInterval: whileActive(15_000),
   });
   const list = q.data?.deliveries ?? [];
   const hidden = q.data?.hidden ?? 0;

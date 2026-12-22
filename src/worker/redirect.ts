@@ -24,7 +24,7 @@ import { previewResponse } from "./preview";
 import { limitPage, passwordPage, unavailablePage, unlockedPage, unsafePage } from "./protection-pages";
 import { renderBio, type BioPage } from "../shared/bio";
 import { limiterKey } from "./session";
-import { connectedCheckoutProviders, trackedSiteFor } from "./web/sites";
+import { checkoutProviders, trackedSiteFor, trackedSites, type TrackedHost } from "./web/sites";
 import { sendClickWebhooks } from "./webhooks";
 import { CLICK_PARAM, signClickToken } from "./web/token";
 import { browserDetailsAllowed, browserDetailsPage, isAutomated, newClickId, recordTrackedClick, signBeacon } from "./tracking";
@@ -239,6 +239,8 @@ export async function handleRedirect(request: Request, env: Env, ctx: ExecutionC
     return notFoundResponse(env, domain, null);
   }
 
+  // Started together with the link, so an isolate that has no list yet waits for the slower of the two, not for both.
+  const sites = env.SESSION_SECRET ? trackedSites.get(env.DB, ctx) : Promise.resolve([]);
   let link: KvLink | null;
   try {
     link = await readLink(env, kvKey(domain, slug));
@@ -434,7 +436,7 @@ export async function handleRedirect(request: Request, env: Env, ctx: ExecutionC
   // The route as Analytics Engine records it, carried to the visit and any payment so results can be split by variant.
   const route = link.ro?.length ? (routed?.key ?? "-") : undefined;
   try {
-    location = await tagForTrackedSite(request, env, url, location, domain, slug, own.sourceTag, own.qr, route);
+    location = await tagForTrackedSite(request, env, url, location, domain, slug, own.sourceTag, own.qr, await sites, route);
   } catch (err) {
     console.error(JSON.stringify({ message: "click token failed", domain, slug, error: String(err) }));
   }
@@ -478,15 +480,15 @@ function visitorParams(target: string, passthrough: string[]): string[] {
  * naming that site, so the visit, and any payment it leads to, is credited to
  * this link (src/worker/web/token.ts). Bots and previews don't get one.
  */
-async function tagForTrackedSite(request: Request, env: Env, url: URL, location: string, domain: string, slug: string, sourceTag: string | null, qr: boolean, route?: string): Promise<string> {
-  if (!env.SESSION_SECRET) return location;
+async function tagForTrackedSite(request: Request, env: Env, url: URL, location: string, domain: string, slug: string, sourceTag: string | null, qr: boolean, sites: readonly TrackedHost[], route?: string): Promise<string> {
+  if (!env.SESSION_SECRET || !sites.length) return location;
   let host: string;
   try {
     host = new URL(location).hostname;
   } catch {
     return location;
   }
-  const site = await trackedSiteFor(env.DB, host);
+  const site = trackedSiteFor(sites, host);
   if (!site) return location;
   const ua = request.headers.get("User-Agent") ?? "";
   if (detectBot(request, ua, Number((request.cf as { asn?: number } | undefined)?.asn ?? 0))) return location;
@@ -527,7 +529,7 @@ async function tagForCheckout(
   const ua = request.headers.get("User-Agent") ?? "";
   const cf = request.cf as { asn?: number; country?: string; region?: string; city?: string } | undefined;
   if (detectBot(request, ua, Number(cf?.asn ?? 0))) return location;
-  if (!(await connectedCheckoutProviders(env.DB)).has(provider)) return location;
+  if (!(await checkoutProviders.get(env.DB, ctx)).has(provider)) return location;
   const ref = newSessionId();
   const tagged = withCheckoutRef(location, ref);
   if (tagged === location) return location; // The owner set their own reference.

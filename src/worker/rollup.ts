@@ -5,6 +5,7 @@
 import { addDays, dateFromDaySec, dayStartSec, daysBetween, utcDate } from "../shared/dates";
 import { AE_DIMS, AeRowLimitError, aeAvailable, queryCombos, queryDayTotals, queryDim, queryMisses, queryUniques, ROW_LIMIT, type AeDim, type LinkFilter, type MissCutoffs } from "./ae";
 import { getSetting, jsonChunks, setSettingStmt } from "./db";
+import { statsChangedStmt } from "./stored-stats";
 import { purgedDomains } from "./domain-purge";
 import { isNoise, missesCleared, pruneMisses, savedMissPolicy } from "./misses";
 import { planLimits } from "./plan";
@@ -204,7 +205,7 @@ async function writeDays(db: D1Database, start: string, end: string, stats: Stat
     days.push(d);
     stmts.push(...dayStmts(db, d, stats.filter((r) => r.date === d), dims.filter((r) => r.date === d)));
   }
-  stmts.push(setSettingStmt(db, "last_rolled", end));
+  stmts.push(setSettingStmt(db, "last_rolled", end), statsChangedStmt(db));
   await db.batch(stmts);
   return days;
 }

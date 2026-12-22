@@ -79,13 +79,16 @@ describe("update and delete", () => {
 
   it("doesn't publish a link deleted while it was being edited", async () => {
     await create({ slug: "racy", target: "https://example.com/a" });
-    // The DELETE lands between the PATCH's read and its UPDATE (sent in a batch with its version).
+    // The DELETE lands between the PATCH's read and its UPDATE (sent in a batch with its version, the first after the one that checks the API key).
+    let batches = 0;
     const DB = new Proxy(env.DB, {
       get(target, prop) {
         if (prop === "batch") {
           return async (stmts: D1PreparedStatement[]) => {
-            await env.LINKS.delete("sh.example/racy");
-            await env.DB.prepare("DELETE FROM links WHERE domain = 'sh.example' AND slug = 'racy'").run();
+            if (++batches === 2) {
+              await env.LINKS.delete("sh.example/racy");
+              await env.DB.prepare("DELETE FROM links WHERE domain = 'sh.example' AND slug = 'racy'").run();
+            }
             return target.batch(stmts);
           };
         }
@@ -95,6 +98,7 @@ describe("update and delete", () => {
     });
     const res = await call(`${API}/links/sh.example/racy`, { ...json({ target: "https://example.com/b" }), method: "PATCH" }, { DB });
     expect(res.status).toBe(404);
+    expect(batches).toBe(2);
     expect(await kv("racy")).toBeNull();
     // The lost edit leaves no version: one after a delete would hide it from "Recently deleted".
     const { results } = await env.DB.prepare("SELECT action FROM link_versions WHERE slug = 'racy' ORDER BY id").all<{ action: string }>();

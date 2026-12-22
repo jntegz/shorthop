@@ -3,7 +3,8 @@
 
 import { toBase64Url } from "../../shared/password";
 import { hostBelongs, ID_MODES, type AttributionModel, type CreateSiteInput, type IdMode, type SiteDTO, type UpdateSiteInput } from "../../shared/sites";
-import { nowSec, withTimeout } from "../db";
+import { ClickCache } from "../click-cache";
+import { nowSec } from "../db";
 import { resetErasureCache } from "./erasure";
 
 export interface SiteRow {
@@ -187,30 +188,26 @@ export async function cachedSite(db: D1Database, id: string): Promise<SiteDTO | 
   return site;
 }
 
-interface TrackedHost {
+export interface TrackedHost {
   siteId: string;
   domains: string[];
 }
-let tracked: { list: TrackedHost[]; at: number } | null = null;
 
-/**
- * The site a short link's destination belongs to, if that site tags short-link
- * clicks. Read on the redirect path: cached a minute per isolate, and a slow or
- * failing D1 just means no tag.
- */
-export async function trackedSiteFor(db: D1Database, host: string): Promise<string | null> {
-  if (!tracked || Date.now() - tracked.at >= SITE_TTL_MS) {
-    try {
-      const { results } = await withTimeout(db.prepare("SELECT id, domains FROM sites WHERE tag_links = 1 AND tracking = 1").all<{ id: string; domains: string }>(), 500, "tracked sites read");
-      tracked = { list: results.map((r) => ({ siteId: r.id, domains: parseList(r.domains) })), at: Date.now() };
-    } catch (err) {
-      console.error(JSON.stringify({ message: "tracked sites read failed", error: String(err) }));
-      tracked = { list: tracked?.list ?? [], at: Date.now() };
-    }
-  }
+/** The websites that tag short-link clicks. A click is sent on without its tag when D1 can't name them in time. */
+export const trackedSites = new ClickCache<readonly TrackedHost[]>(
+  "tracked sites",
+  async (db) => {
+    const { results } = await db.prepare("SELECT id, domains FROM sites WHERE tag_links = 1 AND tracking = 1").all<{ id: string; domains: string }>();
+    return results.map((r) => ({ siteId: r.id, domains: parseList(r.domains) }));
+  },
+  [],
+);
+
+/** The one of these websites a short link's destination belongs to. */
+export function trackedSiteFor(sites: readonly TrackedHost[], host: string): string | null {
   // The closest match, so a subdomain tracked as its own site gets its own click tokens.
   let best: { siteId: string; length: number } | null = null;
-  for (const t of tracked.list) {
+  for (const t of sites) {
     for (const d of t.domains) {
       if (hostBelongs(host, [d]) && (!best || d.length > best.length)) best = { siteId: t.siteId, length: d.length };
     }
@@ -218,31 +215,21 @@ export async function trackedSiteFor(db: D1Database, host: string): Promise<stri
   return best?.siteId ?? null;
 }
 
-let checkoutProviders: { set: ReadonlySet<string>; at: number } | null = null;
-
-/**
- * Payment providers with an enabled connection on any site: a short link to
- * their hosted checkout gets a reference. Cached like the tracked sites; a slow
- * or failing D1 means no reference this time.
- */
-export async function connectedCheckoutProviders(db: D1Database): Promise<ReadonlySet<string>> {
-  if (!checkoutProviders || Date.now() - checkoutProviders.at >= SITE_TTL_MS) {
-    try {
-      const { results } = await withTimeout(db.prepare("SELECT DISTINCT provider FROM payment_connections WHERE enabled = 1").all<{ provider: string }>(), 500, "payment providers read");
-      checkoutProviders = { set: new Set(results.map((r) => r.provider)), at: Date.now() };
-    } catch (err) {
-      console.error(JSON.stringify({ message: "payment providers read failed", error: String(err) }));
-      checkoutProviders = { set: checkoutProviders?.set ?? new Set(), at: Date.now() };
-    }
-  }
-  return checkoutProviders.set;
-}
+/** Payment providers with an enabled connection on any site: a short link to their hosted checkout gets a reference. */
+export const checkoutProviders = new ClickCache<ReadonlySet<string>>(
+  "payment providers",
+  async (db) => {
+    const { results } = await db.prepare("SELECT DISTINCT provider FROM payment_connections WHERE enabled = 1").all<{ provider: string }>();
+    return new Set(results.map((r) => r.provider));
+  },
+  new Set(),
+);
 
 export function resetSiteCaches(): void {
   resetErasureCache();
   siteCache.clear();
-  checkoutProviders = null;
-  tracked = null;
+  checkoutProviders.reset();
+  trackedSites.reset();
 }
 
 export function isIdMode(v: string): v is IdMode {

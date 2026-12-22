@@ -26,6 +26,7 @@ import {
 } from "../../../shared/link-check";
 import type { CheckSettings, TargetCheckDTO } from "../../../shared/types";
 import { api, call, keys } from "../../api";
+import { whileActive } from "../hits/freshness";
 import { ago, fullNum, hostOf, num } from "../../lib/format";
 import { CHECKS_HELP } from "../../lib/help";
 import { linkKey, linkPath, useLinkLabel } from "../../lib/links";
@@ -491,7 +492,7 @@ export function HealthPage() {
   const manage = can("settings.manage");
   const edits = can("links.edit");
 
-  const checks = useQuery({ queryKey: keys.checks, queryFn: () => call(api.checks.$get()), refetchInterval: 60_000 });
+  const checks = useQuery({ queryKey: keys.checks, queryFn: () => call(api.checks.$get()), refetchInterval: whileActive(60_000) });
   const data = checks.data;
 
   const refresh = () => {

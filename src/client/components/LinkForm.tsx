@@ -245,7 +245,7 @@ export function LinkForm({ open, onOpenChange, link, initialSlug, initialDomain,
   // Replacement choices: links that work right now (plus the current choice, so it stays visible).
   const candidates = useQuery({
     queryKey: keys.links({ picker: true }),
-    queryFn: () => call(api.links.$get({ query: { sort: "slug", period: "7d" } })),
+    queryFn: () => call(api.links.$get({ query: { sort: "slug", light: "1" } })),
     enabled: open && editing && f.broken && f.deadEnd === "link",
   });
   const replacementOptions = (candidates.data?.links ?? []).filter(

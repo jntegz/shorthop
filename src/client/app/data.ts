@@ -8,7 +8,7 @@ import type { SiteBreakdownRow, SiteListItem, SiteOverviewDTO } from "../../shar
 import { RANGES, type Period, type Range, type SeriesPoint } from "../../shared/types";
 import { api, call, keys } from "../api";
 import { periodQuery } from "../lib/period";
-import { liveInterval } from "./hits/freshness";
+import { liveInterval, whileActive } from "./hits/freshness";
 import { day } from "../lib/format";
 import { useCan } from "../lib/me";
 import { viewQuery } from "../lib/sites";
@@ -180,14 +180,14 @@ function dateIn(t: number, timeZone: string): string {
 export function useRevenue(period: Period): RevenueState {
   const can = useCan();
   const allowed = can("revenue.view") && can("stats.view");
-  const sites = useQuery({ queryKey: keys.sites, queryFn: () => call(api.sites.$get()), refetchInterval: 60_000, enabled: allowed });
+  const sites = useQuery({ queryKey: keys.sites, queryFn: () => call(api.sites.$get()), refetchInterval: whileActive(60_000), enabled: allowed });
   const list: SiteListItem[] = sites.data?.sites ?? [];
   const query = viewQuery({ period, granularity: undefined, filters: {} });
   const overviews = useQueries({
     queries: list.map((s) => ({
       queryKey: keys.siteData(s.id, "overview", query),
       queryFn: () => call(api.sites[":id"].overview.$get({ param: { id: s.id }, query })),
-      refetchInterval: 60_000,
+      refetchInterval: liveInterval(period),
       enabled: allowed,
     })),
   });

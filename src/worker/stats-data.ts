@@ -25,9 +25,10 @@ import {
 import { aeAvailable, queryHourly, queryTotalsByLink, type LinkFilter } from "./ae";
 import { localSlot } from "./web/insights";
 import type { PeakHoursDTO } from "../shared/sites";
-import { getSetting, jsonChunks, nowSec } from "./db";
+import { jsonChunks, nowSec } from "./db";
 import { getMissPolicy, ignoredMisses, isCleared, isProbeCleared, keptByPolicy, missesCleared, missKind } from "./misses";
 import { collectFromAE } from "./rollup";
+import { STATS_REV_KEY, storedStats } from "./stored-stats";
 
 const TOP_N = 50;
 
@@ -39,11 +40,23 @@ interface Windows {
   /** AE window in unix seconds, or null. */
   ae: { fromSec: number; toSec: number } | null;
   aeAvailable: boolean;
+  /** Which version of the stored days these are (stored-stats.ts). */
+  rev: string | null;
+}
+
+/** How far the rollup got, and the version of the stored days. */
+async function rolledUp(db: D1Database): Promise<{ last: string | null; rev: string | null }> {
+  const { results } = await db.prepare("SELECT key, value FROM settings WHERE key IN ('last_rolled', ?1)").bind(STATS_REV_KEY).all<{ key: string; value: string }>();
+  const value = (key: string) => results.find((r) => r.key === key)?.value ?? null;
+  return { last: value("last_rolled"), rev: value(STATS_REV_KEY) };
 }
 
 export async function windows(env: Env, period: Period | Range, now: Date = new Date()): Promise<Windows> {
+  return windowsFor(env, period, now, await rolledUp(env.DB));
+}
+
+function windowsFor(env: Env, period: Period | Range, now: Date, { last: lastRolled, rev }: { last: string | null; rev: string | null }): Windows {
   const { from, to } = periodBounds(period, now);
-  const lastRolled = await getSetting(env.DB, "last_rolled");
   const d1To = lastRolled && lastRolled < to ? lastRolled : lastRolled ? to : null;
   const d1 = d1To && d1To >= from ? { from, to: d1To } : null;
 
@@ -57,7 +70,7 @@ export async function windows(env: Env, period: Period | Range, now: Date = new 
     // A custom period can end before today.
     if (start <= to) ae = { fromSec: dayStartSec(start), toSec: Math.min(Math.floor(now.getTime() / 1000) + 60, dayStartSec(addDays(to, 1))) };
   }
-  return { from, to, d1, ae, aeAvailable: available };
+  return { from, to, d1, ae, aeAvailable: available, rev };
 }
 
 class Aggregate {
@@ -144,7 +157,7 @@ async function addD1(env: Env, agg: Aggregate, w: Windows, link: Scope, withDims
   const scoped = scopeSql(link);
   const slugSql = scoped.sql;
   const bind = (s: D1PreparedStatement) => s.bind(w.d1!.from, w.d1!.to, ...scoped.binds);
-  const [combos, dims] = await env.DB.batch<Record<string, string | number>>([
+  const read = async () => (await env.DB.batch<Record<string, string | number>>([
     bind(
       env.DB.prepare(
         `SELECT country, device, source, SUM(clicks) AS clicks, SUM(bots) AS bots FROM daily_stats
@@ -158,11 +171,13 @@ async function addD1(env: Env, agg: Aggregate, w: Windows, link: Scope, withDims
          WHERE ${withDims ? "dim != 'miss'" : scoped.total} AND date BETWEEN ?1 AND ?2${slugSql} GROUP BY 1, 2`,
       ),
     ),
-  ]);
-  for (const r of combos?.results ?? []) {
+  ])).map((r) => r.results);
+  // For every link together the rows are many and the question is asked often.
+  const [combos, dims] = link === undefined ? await storedStats(w.rev, `all/${withDims ? "dims" : "totals"}/${w.d1.from}/${w.d1.to}`, read) : await read();
+  for (const r of combos ?? []) {
     for (const d of COMBO_DIMS) agg.addDim(d, String(r[d] ?? ""), Number(r.clicks), Number(r.bots));
   }
-  for (const r of dims?.results ?? []) {
+  for (const r of dims ?? []) {
     if (r.dim === "total") agg.addSeries(String(r.value), Number(r.clicks), Number(r.uniques), Number(r.bots));
     else agg.addDim(r.dim as Dim, String(r.value ?? ""), Number(r.clicks), Number(r.bots));
   }
@@ -194,7 +209,7 @@ async function safeAE(fn: () => Promise<void>): Promise<boolean> {
  * so a period that includes today isn't measured against full days; the
  * previous one ends the day before the selected period starts.
  */
-async function comparison(env: Env, period: Period, from: string, series: SeriesPoint[], now: Date, link?: Scope): Promise<ComparisonDTO | null> {
+async function comparison(env: Env, period: Period, { from, rev }: Pick<Windows, "from" | "rev">, series: SeriesPoint[], now: Date, link?: Scope): Promise<ComparisonDTO | null> {
   if (period.range === "all" || period.range === "today") return null;
   const today = utcDate(now);
   const done = series.filter((p) => p.date < today);
@@ -204,12 +219,16 @@ async function comparison(env: Env, period: Period, from: string, series: Series
   const prevTo = addDays(from, -1);
   const prevFrom = addDays(prevTo, -(days - 1));
   const scoped = scopeSql(link);
-  const { results } = await env.DB.prepare(
-    `SELECT date, SUM(clicks) AS clicks, SUM(uniques) AS uniques, SUM(bots) AS bots FROM daily_dims
-     WHERE ${scoped.total} AND date BETWEEN ?1 AND ?2${scoped.sql} GROUP BY date`,
-  )
-    .bind(prevFrom, prevTo, ...scoped.binds)
-    .all<SeriesPoint>();
+  const read = async () =>
+    (
+      await env.DB.prepare(
+        `SELECT date, SUM(clicks) AS clicks, SUM(uniques) AS uniques, SUM(bots) AS bots FROM daily_dims
+         WHERE ${scoped.total} AND date BETWEEN ?1 AND ?2${scoped.sql} GROUP BY date`,
+      )
+        .bind(prevFrom, prevTo, ...scoped.binds)
+        .all<SeriesPoint>()
+    ).results;
+  const results = link === undefined ? await storedStats(rev, `all/previous/${prevFrom}/${prevTo}`, read) : await read();
   const byDate = new Map(results.map((r) => [r.date, r]));
   const prevSeries: SeriesPoint[] = [];
   for (let d = prevFrom; d <= prevTo; d = addDays(d, 1)) {
@@ -237,7 +256,7 @@ export async function linkStats(env: Env, domain: string, slug: string, period: 
     totals: agg.totals(),
     series,
     dims,
-    comparison: await comparison(env, period, w.from, series, now, link),
+    comparison: await comparison(env, period, w, series, now, link),
   };
 }
 
@@ -291,7 +310,7 @@ export async function multiLinkStats(env: Env, links: readonly Link[], period: P
     totals: agg.totals(),
     series,
     dims: Object.fromEntries(DIMS.map((d) => [d, agg.breakdown(d)])) as Record<Dim, BreakdownRow[]>,
-    comparison: links.length ? await comparison(env, period, w.from, series, now, links) : null,
+    comparison: links.length ? await comparison(env, period, w, series, now, links) : null,
     links: [...perLink.values()].sort((a, b) => b.clicks - a.clicks || a.slug.localeCompare(b.slug)),
   };
 }
@@ -315,13 +334,17 @@ export async function overview(env: Env, period: Period, now = new Date(), opts:
 
   const d1Links = async () => {
     if (!w.d1) return;
-    const { results } = await env.DB.prepare(
-      `SELECT domain, slug, SUM(clicks) AS clicks, SUM(uniques) AS uniques, SUM(bots) AS bots FROM daily_dims
-       WHERE dim = 'total' AND date BETWEEN ?1 AND ?2 GROUP BY domain, slug ORDER BY clicks DESC LIMIT 500`,
-    )
-      .bind(w.d1.from, w.d1.to)
-      .all<{ domain: string; slug: string; clicks: number; uniques: number; bots: number }>();
-    for (const r of results) addLink(r.domain, r.slug, r.clicks, r.uniques, r.bots);
+    const { from, to } = w.d1;
+    const rows = await storedStats(w.rev, `all/links/${from}/${to}`, async () => {
+      const { results } = await env.DB.prepare(
+        `SELECT domain, slug, SUM(clicks) AS clicks, SUM(uniques) AS uniques, SUM(bots) AS bots FROM daily_dims
+         WHERE dim = 'total' AND date BETWEEN ?1 AND ?2 GROUP BY domain, slug ORDER BY clicks DESC LIMIT 500`,
+      )
+        .bind(from, to)
+        .all<{ domain: string; slug: string; clicks: number; uniques: number; bots: number }>();
+      return results;
+    });
+    for (const r of rows) addLink(r.domain, r.slug, r.clicks, r.uniques, r.bots);
   };
 
   const ae = async () => {
@@ -350,7 +373,7 @@ export async function overview(env: Env, period: Period, now = new Date(), opts:
     aeAvailable: w.aeAvailable && aeOk,
     totals: agg.totals(),
     series,
-    comparison: await comparison(env, period, w.from, series, now),
+    comparison: await comparison(env, period, w, series, now),
     topLinks,
     countries: agg.breakdown("country", 15),
     sources: agg.breakdown("source", 15),
@@ -462,43 +485,42 @@ export async function missReport(
   return { aeAvailable: w.aeAvailable && aeOk, policy, rows: shown, ignored: Object.keys(ignored).length };
 }
 
-/** How long this isolate reuses the all-time rollup sums (they change only when a rollup runs). */
-const ALL_TIME_MEMO_MS = 60_000;
-let allTimeMemo: { to: string; at: number; clicks: Map<string, number> } | null = null;
-
-/** Drops the memoized all-time sums (for tests). */
-export function forgetAllTimeClicks(): void {
-  allTimeMemo = null;
-}
-
-/** Human clicks per link (keyed by linkKey) over a range: rollups plus today's live data. */
-export async function clicksByLink(env: Env, range: Range, now = new Date()): Promise<Map<string, number>> {
-  const w = await windows(env, range, now);
-  const out = new Map<string, number>();
-  if (w.d1) {
-    // "all" sums every day ever rolled up, on every links list: reuse it briefly. Keyed by the
-    // last rolled day, so a new rollup is picked up at once; today's live clicks are never memoized.
-    const memo = range === "all" && allTimeMemo?.to === w.d1.to && Date.now() - allTimeMemo.at < ALL_TIME_MEMO_MS ? allTimeMemo : null;
-    if (memo) {
-      for (const [k, v] of memo.clicks) out.set(k, v);
-    } else {
-      const { results } = await env.DB.prepare(
-        `SELECT domain, slug, SUM(clicks) AS clicks FROM daily_dims WHERE dim = 'total' AND date BETWEEN ?1 AND ?2 GROUP BY domain, slug`,
-      )
-        .bind(w.d1.from, w.d1.to)
-        .all<{ domain: string; slug: string; clicks: number }>();
-      for (const r of results) out.set(linkKey(r.domain, r.slug), r.clicks);
-      if (range === "all") allTimeMemo = { to: w.d1.to, at: Date.now(), clicks: new Map(out) };
+/**
+ * Human clicks per link (keyed by linkKey) over each range: the stored days,
+ * kept until the next rollup, plus today's live data. Ranges that end today
+ * share its one Analytics Engine query.
+ */
+export async function clicksByLink<R extends Range>(env: Env, ranges: readonly R[], now = new Date()): Promise<Record<R, Map<string, number>>> {
+  const rolled = await rolledUp(env.DB);
+  const live = new Map<string, ReturnType<typeof queryTotalsByLink>>();
+  const one = async (range: R): Promise<[R, Map<string, number>]> => {
+    const w = windowsFor(env, range, now, rolled);
+    const { d1, ae } = w;
+    const out = new Map<string, number>();
+    if (d1) {
+      const rows = await storedStats(w.rev, `all/clicks/${d1.from}/${d1.to}`, async () => {
+        const { results } = await env.DB.prepare(
+          `SELECT domain, slug, SUM(clicks) AS clicks FROM daily_dims WHERE dim = 'total' AND date BETWEEN ?1 AND ?2 GROUP BY domain, slug`,
+        )
+          .bind(d1.from, d1.to)
+          .all<{ domain: string; slug: string; clicks: number }>();
+        return results.map((r) => [linkKey(r.domain, r.slug), r.clicks] as const);
+      });
+      for (const [key, clicks] of rows) out.set(key, clicks);
     }
-  }
-  await safeAE(async () => {
-    if (!w.ae) return;
-    for (const r of await queryTotalsByLink(env, w.ae.fromSec, w.ae.toSec)) {
-      const key = linkKey(r.domain, r.slug);
-      out.set(key, (out.get(key) ?? 0) + r.clicks);
-    }
-  });
-  return out;
+    await safeAE(async () => {
+      if (!ae) return;
+      const span = `${ae.fromSec}-${ae.toSec}`;
+      const query = live.get(span) ?? queryTotalsByLink(env, ae.fromSec, ae.toSec);
+      live.set(span, query);
+      for (const r of await query) {
+        const key = linkKey(r.domain, r.slug);
+        out.set(key, (out.get(key) ?? 0) + r.clicks);
+      }
+    });
+    return [range, out];
+  };
+  return Object.fromEntries(await Promise.all([...new Set(ranges)].map(one))) as Record<R, Map<string, number>>;
 }
 
 /**

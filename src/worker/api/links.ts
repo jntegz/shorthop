@@ -459,22 +459,20 @@ function sweepDeleted(c: Context<AppEnv>, deleted: LinkRow[]): void {
 
 export const linksApi = new Hono<AppEnv>()
   .get("/links", validate("query", listQuerySchema), async (c) => {
-    const { domain, q, tag, status, sort, period } = c.req.valid("query");
+    const { domain, q, tag, status, sort, period, light } = c.req.valid("query");
     const { scope } = await getCheckSettings(c.env.DB);
     const { where, params } = listFilter({ domain, q, tag, status }, scope, !seesProtected(c));
     // Click counts are statistics: only for people who may see those.
-    const seesClicks = can(c.get("actor"), "stats.view");
-    const counts = seesClicks
-      ? Promise.all([clicksByLink(c.env, "all"), period === "all" ? null : clicksByLink(c.env, period)])
-      : Promise.resolve<[Map<string, number>, Map<string, number> | null]>([new Map(), null]);
+    const seesClicks = can(c.get("actor"), "stats.view") && !light;
+    const none = new Map<string, number>();
+    const counts = seesClicks ? clicksByLink(c.env, ["all", period]).then((r) => ({ totals: r.all, byPeriod: r[period] })) : Promise.resolve({ totals: none, byPeriod: none });
     let order = sort === "slug" ? "slug COLLATE NOCASE ASC, domain" : sort === "updated" ? "updated_at DESC" : "created_at DESC";
     let ranking = "";
     let join = "";
     if (sort === "clicks") {
       // Rank in SQL too, so the cap keeps the most clicked links rather than the newest.
       // The unranked rest (fewer clicks than any ranked link) follows newest first.
-      const [totals, inPeriod] = await counts;
-      const byPeriod = inPeriod ?? totals;
+      const { totals, byPeriod } = await counts;
       const ranked = [...new Set([...byPeriod.keys(), ...totals.keys()])]
         .map((key) => ({ key, p: byPeriod.get(key) ?? 0, t: totals.get(key) ?? 0 }))
         .filter((r) => r.p > 0 || r.t > 0)
@@ -487,23 +485,24 @@ export const linksApi = new Hono<AppEnv>()
       order = "r.place IS NULL, r.place, created_at DESC";
     }
     const sql = `${ranking}SELECT links.* FROM links${join} ${where.length ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY ${order} LIMIT ${LIST_LIMIT}`;
-    const [{ results }, [totals, inPeriod], checks, shared] = await Promise.all([
+    const [{ results }, { totals, byPeriod: clicks }, checks, shared] = await Promise.all([
       c.env.DB.prepare(sql)
         .bind(...params)
         .all<LinkRow>(),
       counts,
       // A refused destination a person confirmed counts as working, as on Link health (src/worker/link-check.ts).
-      c.env.DB.prepare("SELECT target, CASE WHEN status = 'blocked' AND confirmed_at IS NOT NULL THEN 'ok' ELSE status END AS status, problem, http_status, checked_at FROM target_checks").all<{
-        target: string;
-        status: CheckStatus;
-        problem: string | null;
-        http_status: number | null;
-        checked_at: number;
-      }>(),
-      c.env.DB.prepare(`SELECT domain, slug, COUNT(*) AS n FROM stat_shares WHERE ${ACTIVE_SHARE} GROUP BY domain, slug`).all<{ domain: string; slug: string; n: number }>(),
+      light
+        ? { results: [] }
+        : c.env.DB.prepare("SELECT target, CASE WHEN status = 'blocked' AND confirmed_at IS NOT NULL THEN 'ok' ELSE status END AS status, problem, http_status, checked_at FROM target_checks").all<{
+            target: string;
+            status: CheckStatus;
+            problem: string | null;
+            http_status: number | null;
+            checked_at: number;
+          }>(),
+      light ? { results: [] } : c.env.DB.prepare(`SELECT domain, slug, COUNT(*) AS n FROM stat_shares WHERE ${ACTIVE_SHARE} GROUP BY domain, slug`).all<{ domain: string; slug: string; n: number }>(),
     ]);
     const shareCount = new Map(shared.results.map((r) => [linkKey(r.domain, r.slug), r.n]));
-    const clicks = inPeriod ?? totals;
     const checkOf = new Map(checks.results.map((r) => [r.target, r]));
     let links: LinkListItem[] = results.map((r) => {
       const key = linkKey(r.domain, r.slug);
@@ -1569,7 +1568,7 @@ export const linksApi = new Hono<AppEnv>()
     const stats = seesStats(c);
     const [{ results }, counted] = await Promise.all([
       c.env.DB.prepare(`SELECT * FROM links${seesProtected(c) ? "" : " WHERE password_hash IS NULL"} ORDER BY created_at`).all<LinkRow>(),
-      stats ? clicksByLink(c.env, "all") : Promise.resolve(new Map<string, number>()),
+      stats ? clicksByLink(c.env, ["all"]).then((r) => r.all) : Promise.resolve(new Map<string, number>()),
     ]);
     const links = results.map((r) => {
       // Without stats.view the export carries no counts at all, imported ones included.

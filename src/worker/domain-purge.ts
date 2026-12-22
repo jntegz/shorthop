@@ -9,6 +9,7 @@
 import { addDays, utcDate } from "../shared/dates";
 import { linkKey } from "../shared/domains";
 import { getSetting, jsonChunks, setSettingStmt } from "./db";
+import { statsChangedStmt } from "./stored-stats";
 import { forgetDomainClears } from "./misses";
 import { planLimits } from "./plan";
 
@@ -59,6 +60,7 @@ export async function purgeDomain(env: Env, domain: string, now = new Date()): P
   await env.DB.batch([
     env.DB.prepare("DELETE FROM daily_stats WHERE domain = ?").bind(domain),
     env.DB.prepare("DELETE FROM daily_dims WHERE domain = ?").bind(domain),
+    statsChangedStmt(env.DB),
     // Their history too: nothing can restore these links, and it would keep their files (src/worker/files.ts).
     env.DB.prepare("DELETE FROM link_versions WHERE domain = ?").bind(domain),
     // As on a single or bulk delete, their shared statistics pages end for good: a new link on the same slug would show up there.

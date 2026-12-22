@@ -1,5 +1,7 @@
 // GET /_t/script.js: the tracker (src/tracker/tracker.js), from any short
 // domain or the admin host. Public, cached for an hour, readable cross-origin.
+// A deployed installation serves it minified as a static file, before the
+// Worker runs (vite.config.ts, public/_headers); this answers in development.
 
 import tracker from "../../tracker/tracker.js?raw";
 

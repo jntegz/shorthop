@@ -12,7 +12,7 @@ import { nowSec } from "./db";
 import { isLocalHost } from "./domains";
 import { planLimits } from "./plan";
 import { chargeAttempt, ipBucket, lock, loginConfig, parseSessionCookie, sessionState } from "./session";
-import { actorLabel, findApiKey, isPaused, ownerActor, ownerEmails, PASSWORD_IDENTITY, pausedReason, sha256Hex, touchApiKeyStmt, userActor } from "./users";
+import { actorLabel, apiKeyStmt, isPaused, keyActor, ownerActor, ownerEmails, PASSWORD_IDENTITY, pausedReason, sha256Hex, type KeyLookup, touchApiKeyStmt, userActor } from "./users";
 
 type AuthFailure = { ok: false; status: 401 | 403 | 429 | 500; reason: string; code?: "login_required" | "not_allowed" | "paused" };
 
@@ -211,11 +211,15 @@ export async function verifyBearer(request: Request, env: Env, ctx?: WaitUntil):
   const ip = ipBucket(request.headers.get("CF-Connecting-IP") ?? "unknown");
   const key = await apiFailureKey(env, ip);
   const now = nowSec();
-  const locked = await env.DB.prepare("SELECT locked_until FROM auth_failures WHERE key = ?").bind(key).first<{ locked_until: number }>();
+  const personal = presented.startsWith("shp_");
+  // The lock and the key in one trip to D1. While the network is locked, what the key is makes no difference to the answer.
+  const lookup = personal ? await apiKeyStmt(env.DB, presented) : null;
+  const [locks, keys] = await env.DB.batch<{ locked_until: number } | KeyLookup>([env.DB.prepare("SELECT locked_until FROM auth_failures WHERE key = ?").bind(key), ...(lookup ? [lookup] : [])]);
+  const locked = locks?.results[0] as { locked_until: number } | undefined;
   if (locked && locked.locked_until > now) return { ok: false, status: 429, reason: TOO_MANY };
 
-  if (presented.startsWith("shp_")) {
-    const found = await findApiKey(env, presented, now);
+  if (personal) {
+    const found = keyActor(env, keys?.results[0] as KeyLookup | undefined, now);
     if (found) {
       const { actor, lastUsedAt } = found;
       if (actor.key && (lastUsedAt === null || lastUsedAt < now - 3600)) {

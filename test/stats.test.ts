@@ -7,7 +7,9 @@ import { digestData, renderDigest, runDigest } from "../src/worker/digest";
 import { jsonChunks, setSettingStmt } from "../src/worker/db";
 import { getMissPolicy, isProbeCleared, missesCleared, resetMissPolicyCache } from "../src/worker/misses";
 import { capDims, runRollup } from "../src/worker/rollup";
-import { forgetAllTimeClicks } from "../src/worker/stats-data";
+import { purgeDomain } from "../src/worker/domain-purge";
+import { clicksByLink, overview } from "../src/worker/stats-data";
+import { forgetStoredStats } from "../src/worker/stored-stats";
 import { aePoint, mockAeSql, type StoredPoint } from "./ae-mock";
 import { API, bearer, call, captureClicks, json, ORIGIN, putLink, resetData } from "./helpers";
 
@@ -47,7 +49,7 @@ let store: StoredPoint[];
 
 beforeEach(async () => {
   await resetData();
-  forgetAllTimeClicks();
+  forgetStoredStats();
   store = [];
   await putLink("guide", { u: "https://example.com/guide" });
   await putLink("cv", { u: "https://example.com/cv" });
@@ -775,6 +777,74 @@ describe("miss tracking policy", () => {
     expect(all).toContain(".git/config");
     expect(all).toContain("scanner probe");
     expect(all).toContain("'=cmd|calc"); // spreadsheet formulas are defused
+  });
+});
+
+describe("totals of the stored days", () => {
+  const REV = "SELECT value FROM settings WHERE key = 'stats_rev'";
+  const withAe = { ...env, ...AE_ENV } as Env;
+
+  /** Which statements that read stored days `work` sends. */
+  async function storedReads(work: () => Promise<unknown>): Promise<number> {
+    let n = 0;
+    const real = env.DB.prepare.bind(env.DB);
+    const spy = vi.spyOn(env.DB, "prepare").mockImplementation((sql: string) => {
+      if (/FROM daily_(dims|stats)/.test(sql)) n++;
+      return real(sql);
+    });
+    await work();
+    spy.mockRestore();
+    return n;
+  }
+
+  it("are read once per rollup, while today's clicks stay live", async () => {
+    mockAeSql(store);
+    await runRollup(withAe, NOW);
+    let shown = await overview(withAe, { range: "30d" }, NOW);
+    expect(shown.totals.clicks).toBeGreaterThan(0);
+    const before = shown.totals.clicks;
+    await hits(store, dayStartSec(TODAY) + 60, [{ path: "/guide", ip: "9.9.9.9" }]);
+    expect(await storedReads(async () => (shown = await overview(withAe, { range: "30d" }, NOW)))).toBe(0);
+    expect(shown.totals.clicks).toBe(before + 1);
+    // Another isolate in the same data center has them too.
+    forgetStoredStats();
+    let again = shown;
+    expect(await storedReads(async () => (again = await overview(withAe, { range: "30d" }, NOW)))).toBe(0);
+    expect(again).toEqual(shown);
+    // Another period is another question.
+    expect(await storedReads(() => overview(withAe, { range: "7d" }, NOW))).toBeGreaterThan(0);
+  });
+
+  it("are read again after a rollup and after a domain is removed", async () => {
+    mockAeSql(store);
+    await runRollup(withAe, NOW);
+    const clicks = async () => (await clicksByLink(withAe, ["all"], NOW)).all.get("sh.example/guide") ?? 0;
+    const first = await clicks();
+    const rev = await rows(REV);
+    await env.DB.prepare("UPDATE daily_dims SET clicks = clicks + 5 WHERE dim = 'total' AND slug = 'guide'").run();
+    expect(await clicks()).toBe(first);
+    await runRollup(withAe, new Date(NOW.getTime() + 86400_000));
+    expect(await rows(REV)).not.toEqual(rev);
+    const changed = await clicks();
+    expect(changed).toBeGreaterThan(first);
+    expect(await purgeDomain(env, "sh.example", NOW)).toMatchObject({ done: true });
+    expect((await clicksByLink({ ...env } as Env, ["all"], NOW)).all.get("sh.example/guide")).toBeUndefined();
+  });
+
+  it("cost the links list one Analytics Engine query, and a light list none", async () => {
+    mockAeSql(store);
+    await runRollup(withAe, NOW);
+    const asked = vi.spyOn(globalThis, "fetch");
+    asked.mockClear();
+    const list = async (q: string) => (await (await call(`${API}/links?${q}`, { headers: bearer }, AE_ENV)).json<{ links: { slug: string; clicksTotal: number }[] }>()).links;
+    expect((await list("sort=clicks&period=30d")).find((l) => l.slug === "guide")!.clicksTotal).toBeGreaterThan(0);
+    expect(asked).toHaveBeenCalledTimes(1);
+    asked.mockClear();
+    let light: { slug: string; clicksTotal: number }[] = [];
+    expect(await storedReads(async () => (light = await list("sort=slug&light=1")))).toBe(0);
+    expect(asked).not.toHaveBeenCalled();
+    expect(light.map((l) => l.slug)).toEqual(expect.arrayContaining(["cv", "guide"]));
+    expect(light.every((l) => l.clicksTotal === 0)).toBe(true);
   });
 });
 

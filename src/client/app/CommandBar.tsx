@@ -1,12 +1,13 @@
 // Search or jump: pages, actions and links in one keyboard-first list.
-// Link search reuses the Links page query with its defaults.
+// Link search is the Links page's, without the statistics.
 
 import { useQuery } from "@tanstack/react-query";
 import { Activity, BarChart3, CornerDownLeft, Globe2, LayoutList, Link2, Plus, Settings, SunMoon, Unlink, Upload } from "lucide-react";
 import { Dialog as D } from "radix-ui";
-import { useDeferredValue, useEffect, useMemo, useState, type ComponentType } from "react";
+import { useEffect, useMemo, useState, type ComponentType } from "react";
 import { useNavigate } from "react-router";
 import { api, call, keys } from "../api";
+import { useDebounced } from "../lib/debounce";
 import { hostOf } from "../lib/format";
 import { linkPath, useLinkLabel } from "../lib/links";
 import { useCan } from "../lib/me";
@@ -27,10 +28,10 @@ export function CommandBar({ open, onOpenChange, onCreate }: { open: boolean; on
   const label = useLinkLabel();
   const can = useCan();
   const [text, setText] = useState("");
-  const q = useDeferredValue(text.trim());
+  const q = useDebounced(text.trim());
   const [active, setActive] = useState(0);
-  const query = { q: q || undefined, tag: undefined, domain: undefined, status: "all" as const, period: "7d" as const };
-  const links = useQuery({ queryKey: keys.links(query), queryFn: () => call(api.links.$get({ query })), enabled: open && q.length > 0, placeholderData: (prev) => prev });
+  const query = { q: q || undefined, tag: undefined, domain: undefined, status: "all" as const, light: "1" as const };
+  const links = useQuery({ queryKey: keys.links(query), queryFn: ({ signal }) => call(api.links.$get({ query }, { init: { signal } })), enabled: open && q.length > 0, placeholderData: (prev) => prev });
 
   useEffect(() => {
     if (open) {

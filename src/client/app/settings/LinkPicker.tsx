@@ -32,7 +32,7 @@ export function LinkPicker({
   const linkLabel = useLinkLabel();
   const candidates = useQuery({
     queryKey: keys.links({ picker: true }),
-    queryFn: () => call(api.links.$get({ query: { sort: "slug", period: "7d" } })),
+    queryFn: () => call(api.links.$get({ query: { sort: "slug", light: "1" } })),
   });
   // The current choice stays listed even when it no longer works (disabled,
   // replaced, expired), so the picker doesn't look empty.

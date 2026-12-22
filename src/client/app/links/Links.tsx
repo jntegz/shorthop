@@ -9,7 +9,7 @@
 
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArchiveRestore, Download, Ellipsis, Plus, QrCode, Search, Share2, SlidersHorizontal, Tags, X } from "lucide-react";
-import { lazy, Suspense, useDeferredValue, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import { lazy, Suspense, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { useNavigate, useSearchParams } from "react-router";
 import { toast } from "sonner";
 import type { LinkListItem, ListPeriod } from "../../../shared/types";
@@ -18,6 +18,7 @@ import { CampaignShare, SharedReports, type ReportSubject } from "../../componen
 import { DeletedLinks } from "./Deleted";
 import { LinkForm } from "../../components/LinkForm";
 import { TagManager } from "../../components/TagManager";
+import { useDebounced } from "../../lib/debounce";
 import { fullNum, hostOf } from "../../lib/format";
 import { STOP_DELAY_NOTE } from "../../lib/help";
 import { linkKey, linkPath, linkState, useDomains, useLinkLabel } from "../../lib/links";
@@ -98,7 +99,7 @@ function writeColumn(id: string, on: boolean) {
 export function LinksPage() {
   const [params, setParams] = useSearchParams();
   const [search, setSearch] = useState(params.get("q") ?? "");
-  const q = useDeferredValue(search.trim());
+  const q = useDebounced(search.trim());
   const tag = params.get("tag") ?? "";
   const domain = params.get("domain") ?? "";
   const { domains, multiple } = useDomains();
@@ -181,7 +182,8 @@ export function LinksPage() {
   const query = { q: q || undefined, tag: tag || undefined, domain: domain || undefined, status, period: period.value };
   const links = useQuery({
     queryKey: keys.links(query),
-    queryFn: () => call(api.links.$get({ query })),
+    // The signal ends a request whose search has changed since.
+    queryFn: ({ signal }) => call(api.links.$get({ query }, { init: { signal } })),
     placeholderData: (prev) => prev,
   });
   const tags = useQuery({ queryKey: keys.tags, queryFn: () => call(api.tags.$get()) });

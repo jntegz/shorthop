@@ -1,5 +1,8 @@
 import { env } from "cloudflare:test";
-import { beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import worker from "../src/worker/index";
+import { resetGeneratedSecretsCache, withGeneratedSecrets } from "../src/worker/secrets";
+import { resetSiteCaches } from "../src/worker/web/sites";
 import { API, call, captureClicks, json, ORIGIN, putLink, resetData } from "./helpers";
 
 beforeEach(resetData);
@@ -164,5 +167,99 @@ describe("destinations without a scheme", () => {
     const bad = await create({ slug: "bad", target: "mailto:me@example.com" });
     expect(bad.status).toBe(400);
     expect(JSON.stringify(await bad.json())).toContain("Destination must start with https://.");
+  });
+});
+
+describe("a click doesn't wait for the database", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    resetSiteCaches();
+    resetGeneratedSecretsCache();
+  });
+
+  /** D1 that answers nothing until `release`, then fails. */
+  function hanging() {
+    let release = () => {};
+    const never = new Promise<never>((_, reject) => (release = () => reject(new Error("D1 is down"))));
+    never.catch(() => undefined);
+    const stmt: Record<string, unknown> = { all: () => never, first: () => never, run: () => never };
+    stmt.bind = () => stmt;
+    return { DB: { prepare: () => stmt, batch: () => never } as unknown as D1Database, release: () => release() };
+  }
+
+  /** The answer to a click while D1 hangs, and how long it took. */
+  async function clickWhileHanging() {
+    const { DB, release } = hanging();
+    const started = performance.now();
+    // What runs after the answer needs D1 to end, one way or the other.
+    const timer = setTimeout(release, 1500);
+    const res = await worker.fetch(get("/promo") as Parameters<typeof worker.fetch>[0], { ...env, DB, CLICKS: captureClicks().CLICKS } as Env, { waitUntil: (p: Promise<unknown>) => void p.catch(() => undefined), passThroughOnException() {} } as unknown as ExecutionContext);
+    const ms = performance.now() - started;
+    clearTimeout(timer);
+    release();
+    return { res, ms };
+  }
+
+  const tagged = (res: Response) => new URL(res.headers.get("Location")!).searchParams.has("sh_c");
+
+  beforeEach(async () => {
+    expect((await call(`${API}/sites`, json({ name: "Shop", domains: ["example.com"] }))).status).toBe(201);
+    await putLink("promo", { u: "https://example.com/offer" });
+    resetSiteCaches();
+  });
+
+  it("uses the websites it knows, however old, and reads them again afterwards", async () => {
+    expect(tagged(await call(get("/promo")))).toBe(true);
+    const real = Date.now();
+    vi.spyOn(Date, "now").mockImplementation(() => real + 3600_000);
+    const { res, ms } = await clickWhileHanging();
+    expect(res.status).toBe(302);
+    expect(tagged(res)).toBe(true);
+    expect(ms).toBeLessThan(400);
+  });
+
+  it("goes on without them when it knows none, and has them again once D1 answers", async () => {
+    const { res, ms } = await clickWhileHanging();
+    expect(res.status).toBe(302);
+    expect(res.headers.get("Location")).toBe("https://example.com/offer");
+    expect(ms).toBeLessThan(1400);
+    // The next click doesn't wait at all: D1 is tried again in the background.
+    const next = await clickWhileHanging();
+    expect(next.res.status).toBe(302);
+    expect(next.ms).toBeLessThan(400);
+    const real = Date.now();
+    vi.spyOn(Date, "now").mockImplementation(() => real + 10_000);
+    await call(get("/promo"));
+    expect(tagged(await call(get("/promo")))).toBe(true);
+  });
+
+  it("sees a website added or changed here at once", async () => {
+    expect(tagged(await call(get("/promo")))).toBe(true);
+    const { results } = await env.DB.prepare("SELECT id FROM sites").all<{ id: string }>();
+    expect((await call(`${API}/sites/${results[0]!.id}`, { ...json({ tagLinks: false }), method: "PATCH" })).status).toBe(200);
+    expect(tagged(await call(get("/promo")))).toBe(false);
+  });
+
+  it("reads generated secrets without writing, and goes on without them while D1 is down", async () => {
+    const bare = { ...env, SESSION_SECRET: "", VISITOR_SALT: "" } as Env;
+    resetGeneratedSecretsCache();
+    const first = await withGeneratedSecrets(bare);
+    expect(first.SESSION_SECRET).toMatch(/^[\w-]{40,}$/);
+    resetGeneratedSecretsCache();
+    const batch = vi.spyOn(env.DB, "batch");
+    expect((await withGeneratedSecrets(bare)).SESSION_SECRET).toBe(first.SESSION_SECRET);
+    expect(batch).not.toHaveBeenCalled();
+
+    resetGeneratedSecretsCache();
+    const { DB, release } = hanging();
+    expect((await withGeneratedSecrets({ ...bare, DB })).SESSION_SECRET).toBe("");
+    const started = performance.now();
+    expect((await withGeneratedSecrets({ ...bare, DB })).SESSION_SECRET).toBe("");
+    expect(performance.now() - started).toBeLessThan(400);
+    release();
+    // Read again a little later.
+    const real = Date.now();
+    vi.spyOn(Date, "now").mockImplementation(() => real + 10_000);
+    expect((await withGeneratedSecrets(bare)).SESSION_SECRET).toBe(first.SESSION_SECRET);
   });
 });

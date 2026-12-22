@@ -10,6 +10,7 @@ import { useState } from "react";
 import { Link, Navigate, useNavigate, useSearchParams } from "react-router";
 import type { SiteListItem } from "../../../shared/sites";
 import { api, call, keys } from "../../api";
+import { whileActive } from "../hits/freshness";
 import { ago, num } from "../../lib/format";
 import { useCan } from "../../lib/me";
 import { percent, sitePath } from "../../lib/sites";
@@ -185,7 +186,7 @@ function Head({ money }: { money: boolean }) {
 export function SitesPage() {
   const can = useCan();
   const [params] = useSearchParams();
-  const sites = useQuery({ queryKey: keys.sites, queryFn: () => call(api.sites.$get()), refetchInterval: 60_000 });
+  const sites = useQuery({ queryKey: keys.sites, queryFn: () => call(api.sites.$get()), refetchInterval: whileActive(60_000) });
   const list = [...(sites.data?.sites ?? [])].sort(bySiteActivity);
   const money = can("revenue.view");
   const manage = can("sites.manage");

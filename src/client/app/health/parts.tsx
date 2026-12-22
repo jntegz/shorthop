@@ -11,6 +11,7 @@ import { Link, useLocation, useSearchParams } from "react-router";
 import { STATE_LABEL, type CheckState } from "../../../shared/link-check";
 import { RANGES, type LinkDTO, type Period, type Range } from "../../../shared/types";
 import { api, call, keys } from "../../api";
+import { whileActive } from "../hits/freshness";
 import type { Help } from "../../lib/help";
 import { ago } from "../../lib/format";
 import { linkKey, linkState, useLinkLabel } from "../../lib/links";
@@ -129,7 +130,7 @@ export function Freshness({ updatedAt, fetching, onRefresh, note, className }: {
 /** The workspace's system checks (people who manage settings): here only for where alerts are sent. */
 export function useSystemHealth() {
   const enabled = useCan()("settings.manage");
-  return useQuery({ queryKey: keys.health, queryFn: () => call(api.settings.health.$get()), refetchInterval: 5 * 60_000, staleTime: 60_000, enabled });
+  return useQuery({ queryKey: keys.health, queryFn: () => call(api.settings.health.$get()), refetchInterval: whileActive(5 * 60_000), staleTime: 60_000, enabled });
 }
 
 // ---- Link picker ----
@@ -164,7 +165,7 @@ export function LinkPicker({
   const linkLabel = useLinkLabel();
   const candidates = useQuery({
     queryKey: keys.links({ picker: true }),
-    queryFn: () => call(api.links.$get({ query: { sort: "slug", period: "7d" } })),
+    queryFn: () => call(api.links.$get({ query: { sort: "slug", light: "1" } })),
   });
   const options = (candidates.data?.links ?? []).filter(
     (l) => linkKey(l.domain, l.slug) === value || (linkState(l) === "active" && !exclude.includes(linkKey(l.domain, l.slug)) && (!withTarget || (l.target !== "" && !l.file && !l.bio))),

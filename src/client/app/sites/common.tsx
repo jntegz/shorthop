@@ -12,6 +12,7 @@ import { useState, type ReactNode } from "react";
 import { Link, useParams } from "react-router";
 import type { SiteDim } from "../../../shared/sites";
 import { api, call, keys } from "../../api";
+import { liveInterval } from "../hits/freshness";
 import { change, countryName, num, pct } from "../../lib/format";
 import { useCan } from "../../lib/me";
 import { duration, percent, sourceHint, useSiteView, viewQuery, type SiteView } from "../../lib/sites";
@@ -42,7 +43,7 @@ export function useSiteDashboard() {
   const overview = useQuery({
     queryKey: keys.siteData(id, "overview", query),
     queryFn: () => call(api.sites[":id"].overview.$get({ param: { id }, query })),
-    refetchInterval: 60_000,
+    refetchInterval: liveInterval(view.period),
   });
   const filters = Object.entries(view.filters) as [SiteDim, string][];
   const addFilter = (dim: SiteDim, value: string) => setView({ filters: { ...view.filters, [dim]: value } });

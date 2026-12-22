@@ -3,7 +3,8 @@ import { fileURLToPath } from "node:url";
 import { cloudflare } from "@cloudflare/vite-plugin";
 import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
-import { defineConfig } from "vite";
+import { defineConfig, type Plugin } from "vite";
+import { minifiedTracker } from "./scripts/tracker";
 
 const r = (p: string) => fileURLToPath(new URL(p, import.meta.url));
 const { version } = JSON.parse(readFileSync(r("./package.json"), "utf8")) as { version: string };
@@ -22,8 +23,20 @@ function wranglerConfig(command: "build" | "serve"): string {
   throw new Error("wrangler.jsonc is missing. Run `npm run setup` first (or set SHORTHOP_ALLOW_EXAMPLE_CONFIG=1 for a test build).");
 }
 
+/** The website script as a static file at the address websites load it from. Without a build, src/worker/web/script.ts answers there. */
+function trackerScript(): Plugin {
+  return {
+    name: "shorthop:tracker",
+    apply: "build",
+    applyToEnvironment: (environment) => environment.name === "client",
+    async generateBundle() {
+      this.emitFile({ type: "asset", fileName: "_t/script.js", source: await minifiedTracker() });
+    },
+  };
+}
+
 export default defineConfig(({ command }) => ({
-  plugins: [react(), tailwindcss(), cloudflare({ configPath: wranglerConfig(command) })],
+  plugins: [react(), tailwindcss(), trackerScript(), cloudflare({ configPath: wranglerConfig(command) })],
   // The running version (src/shared/brand.ts), in the admin and the Worker.
   define: { __APP_VERSION__: JSON.stringify(version) },
   environments: {
