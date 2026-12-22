@@ -34,11 +34,14 @@ export function bytesToBase64(bytes: Uint8Array): string {
   return btoa(String.fromCharCode(...bytes));
 }
 
-/** True when any of the candidate signatures is the HMAC of the message. */
+/** A provider sends one, or two while its secret is being changed. A header can hold thousands, and each costs a check of the whole message. */
+const MAX_SIGNATURES = 5;
+
+/** True when any of the first few candidate signatures is the HMAC of the message. */
 export async function verifyAny(key: CryptoKey, message: string, candidates: (Uint8Array<ArrayBuffer> | null)[]): Promise<boolean> {
   const data = enc.encode(message);
-  for (const sig of candidates) {
-    if (sig && sig.length === 32 && (await crypto.subtle.verify("HMAC", key, sig, data))) return true;
+  for (const sig of candidates.filter((s) => s?.length === 32).slice(0, MAX_SIGNATURES)) {
+    if (await crypto.subtle.verify("HMAC", key, sig!, data)) return true;
   }
   return false;
 }

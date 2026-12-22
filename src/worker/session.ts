@@ -15,6 +15,7 @@ import {
   LOGIN_EVENT_RETENTION_SEC,
   MFA_COOKIE,
   MFA_TTL_SEC,
+  PASSKEY_COOKIE,
   SESSION_COOKIE,
   SESSION_TTL_SEC,
   WINDOW_SEC,
@@ -266,6 +267,45 @@ export async function parseMfaCookie(request: Request, cfg: LoginConfig, email: 
   const epochs = { global, user };
   const valid = await crypto.subtle.verify("HMAC", await hmacKey(cfg.secret), mac, encoder.encode(mfaPayload(cfg, exp, epochs, email)));
   return valid ? { exp, ...epochs } : null;
+}
+
+// --- Passkey challenges ---------------------------------------------------------
+// Anyone can ask for a passkey sign-in, before any password (in password-only
+// mode everyone is the owner). Kept in D1, a stranger's challenge would replace
+// the one the owner's passkey is answering, and each would cost writes. Signed
+// into a cookie it stays with the browser that asked. verifyLogin records it
+// once it is used, so it works once.
+
+/** How long someone has to unlock their passkey. */
+export const CHALLENGE_TTL_SEC = 5 * 60;
+const PASSKEY_VERSION = "p1";
+const passkeyPayload = (cfg: LoginConfig, exp: number, challenge: string, email: string) => `${PASSKEY_VERSION}|${exp}|${challenge}|${cfg.fingerprint}|${email}`;
+
+export interface PasskeyChallenge {
+  value: string;
+  exp: number;
+}
+
+export async function issuePasskeyCookie(cfg: LoginConfig, email: string, challenge: string, now: number): Promise<string> {
+  const exp = now + CHALLENGE_TTL_SEC;
+  const mac = toBase64Url(await sign(cfg.secret, passkeyPayload(cfg, exp, challenge, email)));
+  return `${PASSKEY_COOKIE}=${PASSKEY_VERSION}.${exp}.${challenge}.${mac}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=${CHALLENGE_TTL_SEC}`;
+}
+
+export function clearPasskeyCookie(): string {
+  return `${PASSKEY_COOKIE}=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0`;
+}
+
+/** The challenge this browser was given for this person, while it is still good. */
+export async function parsePasskeyCookie(request: Request, cfg: LoginConfig, email: string, now: number): Promise<PasskeyChallenge | null> {
+  const [version, expRaw, value, macRaw, ...rest] = (cookieValue(request.headers.get("Cookie"), PASSKEY_COOKIE) ?? "").split(".");
+  if (version !== PASSKEY_VERSION || !expRaw || !value || !macRaw || rest.length) return null;
+  const exp = Number(expRaw);
+  if (!Number.isInteger(exp) || exp <= now || exp > now + CHALLENGE_TTL_SEC) return null;
+  const mac = fromBase64Url(macRaw);
+  if (!mac || toBase64Url(mac) !== macRaw) return null;
+  const valid = await crypto.subtle.verify("HMAC", await hmacKey(cfg.secret), mac, encoder.encode(passkeyPayload(cfg, exp, value, email)));
+  return valid ? { value, exp } : null;
 }
 
 // --- Client networks ----------------------------------------------------------

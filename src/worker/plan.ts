@@ -45,6 +45,10 @@ export interface PlanLimits {
   rollupCollects: number;
   /** Days of website page and goal totals one 02:30 run copies to D1 (three Analytics Engine queries and a D1 batch each). */
   webRollupDays: number;
+  /** Names kept per website, day and list (pages, goals, outbound or checkout links), the most used first. Visitors' browsers send them, so anyone can invent any number. */
+  webRollupNames: number;
+  /** The same for one day of all websites together, shared evenly between the lists: two D1 rows written each. */
+  webRollupRows: number;
   /** Unused uploads removed per cleanup run: one KV delete and one D1 delete each. */
   prunedUploads: number;
   /** KV operations the purge's final sweep of leftover keys may spend. */
@@ -99,6 +103,8 @@ export const PAID: PlanLimits = {
   cronDeliveries: 6,
   rollupCollects: Number.POSITIVE_INFINITY,
   webRollupDays: 30,
+  webRollupNames: 5_000,
+  webRollupRows: Number.POSITIVE_INFINITY,
   prunedUploads: 200,
   purgeSweep: 900,
   fxDays: 10,
@@ -139,6 +145,9 @@ export const FREE: PlanLimits = {
   rollupCollects: 2,
   // The run has its invocation to itself: a week of days, so it catches up after a missed run.
   webRollupDays: 7,
+  // The lists show 200. Even a week caught up in one run stays under half of the day's rows.
+  webRollupNames: 500,
+  webRollupRows: 3_000,
   prunedUploads: 15,
   purgeSweep: 40,
   fxDays: 1,

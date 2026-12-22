@@ -133,6 +133,11 @@ export const meApi = new Hono<AppEnv>()
     const key = `pw:${user.email}`;
     const state = await chargeAttempt(c.env.DB, key, now);
     if (state.lockedUntil > now) return c.json({ error: "Too many wrong passwords. Try again later." }, 429);
+    // Only reachable by parallel requests that were all counted before a lock was written.
+    if (state.fails > MAX_FAILS) {
+      await lock(c.env.DB, key, now, state.lockouts);
+      return c.json({ error: "Too many wrong passwords. Try again later." }, 429);
+    }
     const stored = user.password_hash ? parsePasswordHash(user.password_hash) : null;
     if (!stored || !(await verifyPasswordHash(current, stored))) {
       if (state.fails >= MAX_FAILS) await lock(c.env.DB, key, now, state.lockouts);

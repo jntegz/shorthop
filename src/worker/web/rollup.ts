@@ -19,7 +19,7 @@ SELECT json_extract(value, '$[0]'), ?1, json_extract(value, '$[1]'), json_extrac
        json_extract(value, '$[4]'), json_extract(value, '$[5]')
 FROM json_each(?2)`;
 
-type Row = [site: string, kind: string, name: string, events: number, visitors: number, engagedMs: number];
+export type Row = [site: string, kind: string, name: string, events: number, visitors: number, engagedMs: number];
 
 /** One day's rows: pageviews by path (with engaged time), then goals, outbound and checkout links by name. */
 async function readDay(env: Env, day: string): Promise<Row[]> {
@@ -49,6 +49,19 @@ async function readDay(env: Env, day: string): Promise<Row[]> {
   return rows;
 }
 
+/** The first `perList` rows of each website's list, or fewer when all lists together would pass `total`. The rows come most used first. */
+export function topNames(rows: Row[], perList: number, total: number): Row[] {
+  const listOf = (r: Row) => `${r[0]}\n${r[1]}`;
+  const lists = new Set(rows.map(listOf)).size;
+  const each = Math.max(1, Math.min(perList, Math.floor(total / Math.max(1, lists))));
+  const kept = new Map<string, number>();
+  return rows.filter((r) => {
+    const n = (kept.get(listOf(r)) ?? 0) + 1;
+    kept.set(listOf(r), n);
+    return n <= each;
+  });
+}
+
 /** Rolls up the completed days not done yet, as many as the plan allows in one run. Returns the days written. */
 export async function rollupWebEvents(env: Env, now = new Date()): Promise<string[]> {
   if (!aeAvailable(env)) return [];
@@ -56,13 +69,13 @@ export async function rollupWebEvents(env: Env, now = new Date()): Promise<strin
   const yesterday = addDays(today, -1);
   const oldest = addDays(today, -AE_RETENTION_DAYS);
   const last = await getSetting(env.DB, LAST_KEY);
-  // Paid goes back as far as Analytics Engine still has; Free starts from yesterday (planLimits).
-  const limit = planLimits(env).webRollupDays;
-  let day = last ? addDays(last, 1) : limit > 1 ? oldest : yesterday;
+  // The first runs go back as far as Analytics Engine still has, some days at a time (planLimits).
+  const { webRollupDays: limit, webRollupNames, webRollupRows } = planLimits(env);
+  let day = last ? addDays(last, 1) : oldest;
   if (day < oldest) day = oldest;
   const done: string[] = [];
   for (let n = 0; day <= yesterday && n < limit; n++, day = addDays(day, 1)) {
-    const rows = await readDay(env, day);
+    const rows = topNames(await readDay(env, day), webRollupNames, webRollupRows);
     await env.DB.batch([
       env.DB.prepare("DELETE FROM web_daily_events WHERE day = ?").bind(day),
       ...jsonChunks(rows).map((chunk) => env.DB.prepare(INSERT).bind(day, chunk)),

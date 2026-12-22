@@ -99,6 +99,25 @@ describe("campaign reports", () => {
     expect(refused.status).toBe(403);
   });
 
+  it("hides revenue as soon as it is turned off", async () => {
+    await link("a", "launch");
+    const { share } = await report({ scope: "tag", tag: "launch", title: "Money", showRevenue: true });
+    expect(await (await open(share!.url!)).text()).toContain("Revenue");
+    await env.DB.prepare("UPDATE stat_shares SET show_revenue = 0 WHERE id = ?").bind(share!.id).run();
+    expect(await (await open(share!.url!)).text()).not.toContain("Revenue");
+  });
+
+  it("shows the links the tag has now, not another set of as many", async () => {
+    await link("a", "launch");
+    await link("b");
+    await clicks("a", 5);
+    await clicks("b", 9);
+    const { share } = await report({ scope: "tag", tag: "launch", title: "Swap" });
+    expect(await (await open(share!.url!)).text()).toMatch(/Clicks<\/div><div class="v">5</);
+    for (const [slug, tags] of [["a", ""], ["b", "launch"]]) expect((await call(`${API}/links/sh.example/${slug}`, { ...json({ tags }), method: "PATCH" })).status).toBe(200);
+    expect(await (await open(share!.url!)).text()).toMatch(/Clicks<\/div><div class="v">9</);
+  });
+
   it("needs a tag or links, and a title", async () => {
     expect((await report({ scope: "tag", title: "x" })).res.status).toBe(400);
     expect((await report({ scope: "set", title: "x", links: [] })).res.status).toBe(400);

@@ -5,7 +5,7 @@
 
 import { env } from "cloudflare:test";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { MFA_COOKIE, SESSION_COOKIE } from "../src/shared/login-policy";
+import { MFA_COOKIE, PASSKEY_COOKIE, SESSION_COOKIE } from "../src/shared/login-policy";
 import { hashPassword } from "../src/shared/password";
 import { nowSec } from "../src/worker/db";
 import { registrationOptions, relyingParty, verifyRegistration } from "../src/worker/passkeys";
@@ -77,12 +77,14 @@ describe("without Cloudflare Access (ADMIN_AUTH = password)", () => {
 
   it("signs the admin in with a passkey alone", async () => {
     const key = await addPasskey(PASSWORD_IDENTITY);
-    const json = (path: string, body: unknown) =>
-      call(new Request(`${ORIGIN}${path}`, { method: "POST", headers: { Origin: ORIGIN, "Content-Type": "application/json", "CF-Connecting-IP": "203.0.113.60" }, body: JSON.stringify(body) }), undefined, PW_ENV);
+    const json = (path: string, body: unknown, cookie = "") =>
+      call(new Request(`${ORIGIN}${path}`, { method: "POST", headers: { Origin: ORIGIN, "Content-Type": "application/json", "CF-Connecting-IP": "203.0.113.60", Cookie: cookie }, body: JSON.stringify(body) }), undefined, PW_ENV);
     const start = await json("/_admin/login/passkey/options", {});
     expect(start.status).toBe(200);
     const { options } = (await start.json()) as { options: { challenge: string; rpId: string } };
-    const res = await json("/_admin/login/passkey", { response: await key.signIn(options, ORIGIN) });
+    // A stranger asking meanwhile, without any password: here everyone is "admin".
+    await json("/_admin/login/passkey/options", {});
+    const res = await json("/_admin/login/passkey", { response: await key.signIn(options, ORIGIN) }, cookies(start)[PASSKEY_COOKIE]!);
     expect(res.status).toBe(200);
     expect((await me(cookies(res)[SESSION_COOKIE]!)).status).toBe(200);
   });

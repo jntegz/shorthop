@@ -2,7 +2,9 @@
 // passkey is already two factors (the device, unlocked with a fingerprint,
 // face or PIN, which userVerification "required" insists on). They also count
 // as two-factor sign-in for the workspace rule. Stored in auth_factors next to
-// the authenticator app; challenges in auth_challenges, used once.
+// the authenticator app. Each challenge works once: one for adding a passkey
+// waits in auth_challenges, one for signing in in a signed cookie (session.ts)
+// and is noted in auth_challenges when it has been used.
 
 import type {
   AuthenticationResponseJSON,
@@ -12,6 +14,7 @@ import type {
 } from "@simplewebauthn/server";
 import { fromBase64Url, toBase64Url } from "../shared/password";
 import { getSetting, setSettingStmt } from "./db";
+import { CHALLENGE_TTL_SEC, type PasskeyChallenge } from "./session";
 import type { FactorRow } from "./two-factor";
 import { randomToken } from "./users";
 
@@ -34,8 +37,8 @@ export function relyingParty(requestUrl: string): RelyingParty {
 }
 
 const REGISTER = "passkey-register";
-const LOGIN = "passkey-login";
-const CHALLENGE_TTL_SEC = 5 * 60;
+/** Not "passkey-…": those are deleted with the passkeys, and a used challenge must stay used. */
+const USED = "used-passkey-login";
 const TIMEOUT_MS = 120_000;
 /** No one needs more; it also caps the allowCredentials list. */
 export const MAX_PASSKEYS = 10;
@@ -167,31 +170,29 @@ export async function verifyRegistration(db: D1Database, email: string, response
 
 // --- Signing in with a passkey -------------------------------------------------
 
-/** Request options for this person's passkeys, or null when they have none. */
-export async function loginOptions(db: D1Database, email: string, rp: RelyingParty, now: number): Promise<PublicKeyCredentialRequestOptionsJSON | null> {
+/** Request options for this person's passkeys, or null when they have none. Their challenge goes in the browser's cookie (issuePasskeyCookie). */
+export async function loginOptions(db: D1Database, email: string, rp: RelyingParty): Promise<PublicKeyCredentialRequestOptionsJSON | null> {
   const existing = await passkeysOf(db, email);
   if (!existing.length) return null;
   const { generateAuthenticationOptions } = await webauthn();
-  const options = await generateAuthenticationOptions({
+  return generateAuthenticationOptions({
     rpID: rp.rpID,
     timeout: TIMEOUT_MS,
     userVerification: "required",
     allowCredentials: existing.map((f) => ({ id: f.credential_id!, transports: transportsOf(f) })),
   });
-  await db.batch(saveChallengeStmts(db, email, LOGIN, options.challenge, now));
-  return options;
 }
 
 export type LoginResult = { ok: true; factor: FactorRow } | { ok: false; reason: "expired" | "unknown" | "invalid" };
 
 /**
  * Whether the answer is from one of this person's own passkeys, for the
- * waiting challenge, with the user verified. A signature counter that doesn't
- * move forward (when the device keeps one) is refused: a cloned key.
+ * challenge their browser holds (parsePasskeyCookie), with the user verified. A
+ * signature counter that doesn't move forward (when the device keeps one) is
+ * refused: a cloned key.
  */
-export async function verifyLogin(db: D1Database, email: string, response: AuthenticationResponseJSON, rp: RelyingParty, now: number): Promise<LoginResult> {
-  const challenge = await takeChallenge(db, email, LOGIN, now);
-  if (!challenge) return { ok: false, reason: "expired" };
+export async function verifyLogin(db: D1Database, email: string, challenge: PasskeyChallenge | null, response: AuthenticationResponseJSON, rp: RelyingParty, now: number): Promise<LoginResult> {
+  if (!challenge || challenge.exp <= now) return { ok: false, reason: "expired" };
   const factor = await db
     .prepare("SELECT * FROM auth_factors WHERE email = ? AND kind = 'passkey' AND credential_id = ?")
     .bind(email, response.id)
@@ -202,13 +203,19 @@ export async function verifyLogin(db: D1Database, email: string, response: Authe
     const { verifyAuthenticationResponse } = await webauthn();
     const { verified, authenticationInfo } = await verifyAuthenticationResponse({
       response,
-      expectedChallenge: challenge,
+      expectedChallenge: challenge.value,
       expectedOrigin: rp.origin,
       expectedRPID: rp.rpID,
       requireUserVerification: true,
       credential: { id: factor.credential_id!, publicKey: new Uint8Array(publicKey), counter: factor.sign_count, transports: transportsOf(factor) },
     });
     if (!verified) return { ok: false, reason: "invalid" };
+    // Used from here on, also when the same answer arrives twice at once: many devices keep no counter that would tell.
+    const first = await db
+      .prepare("INSERT INTO auth_challenges (id, email, purpose, value, expires_at) VALUES (?1, ?2, ?3, '', ?4) ON CONFLICT (id) DO NOTHING")
+      .bind(`used:${challenge.value}`, email, USED, challenge.exp)
+      .run();
+    if (!first.meta.changes) return { ok: false, reason: "expired" };
     // Only if no other sign-in moved the counter meanwhile.
     const res = await db
       .prepare("UPDATE auth_factors SET sign_count = ?1, last_used_at = ?2 WHERE id = ?3 AND sign_count = ?4")

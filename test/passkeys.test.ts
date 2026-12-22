@@ -1,6 +1,6 @@
 import { env } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
-import { MFA_COOKIE, SESSION_COOKIE } from "../src/shared/login-policy";
+import { MFA_COOKIE, PASSKEY_COOKIE, SESSION_COOKIE } from "../src/shared/login-policy";
 import { hashPassword } from "../src/shared/password";
 import { nowSec } from "../src/worker/db";
 import { loginOptions, registrationOptions, relyingParty, verifyLogin, verifyRegistration } from "../src/worker/passkeys";
@@ -32,13 +32,19 @@ async function addPasskey(email: string): Promise<SoftPasskey> {
   return key;
 }
 
-/** Signs in with the passkey over HTTP, as the login page's script does. */
-async function passkeyLogin(jwt: string, key: SoftPasskey, opts: { counter?: number; userVerified?: boolean; next?: string } = {}) {
-  const start = await run(loginJson("/_admin/login/passkey/options", jwt, {}));
+/** Asks for a passkey sign-in: the options, and the cookie the browser keeps with them. */
+async function passkeyStart(jwt: string, as: (r: Request) => Request = (r) => r) {
+  const start = await run(as(loginJson("/_admin/login/passkey/options", jwt, {})));
   expect(start.status).toBe(200);
   const { options } = (await start.json()) as { options: { challenge: string; rpId: string } };
+  return { options, cookie: cookies(start)[PASSKEY_COOKIE]! };
+}
+
+/** Signs in with the passkey over HTTP, as the login page's script does. */
+async function passkeyLogin(jwt: string, key: SoftPasskey, opts: { counter?: number; userVerified?: boolean; next?: string } = {}) {
+  const { options, cookie } = await passkeyStart(jwt);
   const response = await key.signIn(options, ORIGIN, opts);
-  return { response, res: await run(loginJson("/_admin/login/passkey", jwt, { response, next: opts.next ?? "/_admin/links" })) };
+  return { response, cookie, res: await run(loginJson("/_admin/login/passkey", jwt, { response, next: opts.next ?? "/_admin/links" }, cookie)) };
 }
 
 describe("adding a passkey in Settings", () => {
@@ -134,9 +140,51 @@ describe("signing in with a passkey", () => {
     expect((await passkeyLogin(jwt, key, { counter: 3 })).res.status).toBe(401);
     expect((await passkeyLogin(jwt, key, { counter: 9, userVerified: false })).res.status).toBe(401);
 
-    const { response, res } = await passkeyLogin(jwt, key, { counter: 10 });
+    const { response, cookie, res } = await passkeyLogin(jwt, key, { counter: 10 });
     expect(res.status).toBe(200);
+    expect((await run(loginJson("/_admin/login/passkey", jwt, { response }, cookie))).status).toBe(401);
+  });
+
+  it("takes an answer once, also from a passkey without a counter and twice at the same time", async () => {
+    const key = await addPasskey(OWNER);
+    const jwt = await jwtFor(OWNER);
+    const { options, cookie } = await passkeyStart(jwt);
+    const response = await key.signIn(options, ORIGIN, { counter: 0 });
+    const answer = () => run(loginJson("/_admin/login/passkey", jwt, { response }, cookie));
+    const both = await Promise.all([answer(), answer()]);
+    expect(both.map((r) => r.status).sort()).toEqual([200, 401]);
+    expect((await answer()).status).toBe(401);
+  });
+
+  it("isn't disturbed by anyone else asking, and asking writes nothing", async () => {
+    const key = await addPasskey(OWNER);
+    const jwt = await jwtFor(OWNER);
+    const mine = await passkeyStart(jwt);
+    const challenges = () => env.DB.prepare("SELECT COUNT(*) AS n FROM auth_challenges").first<{ n: number }>();
+    const before = await challenges();
+    const theirs = await passkeyStart(jwt);
+    expect(await challenges()).toEqual(before);
+    // The answer to one challenge doesn't fit another browser's cookie…
+    const response = await key.signIn(mine.options, ORIGIN);
+    expect((await run(loginJson("/_admin/login/passkey", jwt, { response }, theirs.cookie))).status).toBe(401);
     expect((await run(loginJson("/_admin/login/passkey", jwt, { response }))).status).toBe(401);
+    // …and still works with its own.
+    expect((await run(loginJson("/_admin/login/passkey", jwt, { response }, mine.cookie))).status).toBe(200);
+  });
+
+  it("refuses a challenge that was changed, or given to someone else", async () => {
+    const key = await addPasskey(OWNER);
+    const jwt = await jwtFor(OWNER);
+    const { options, cookie } = await passkeyStart(jwt);
+    const other = { ...options, challenge: "A".repeat(options.challenge.length) };
+    const forged = cookie.replace(options.challenge, other.challenge);
+    expect(forged).not.toBe(cookie);
+    expect((await run(loginJson("/_admin/login/passkey", jwt, { response: await key.signIn(other, ORIGIN) }, forged))).status).toBe(401);
+
+    await addUser(PERSON, "user", [], { password: PASSWORD });
+    const persons = await addPasskey(PERSON);
+    const response = await persons.signIn(options, ORIGIN);
+    expect((await run(loginJson("/_admin/login/passkey", await jwtFor(PERSON), { response }, cookie))).status).toBe(401);
   });
 
   it("locks the network after 5 failures, counting each try before it's checked", async () => {
@@ -148,12 +196,10 @@ describe("signing in with a passkey", () => {
     // Even a right answer waits for the lock to lift.
     const netKey = passkeyKey(await ipHash(loginConfig({ ...env, ...LOGIN_ENV } as Env)!, "203.0.113.50"));
     await env.DB.prepare("UPDATE auth_failures SET locked_until = 0 WHERE key = ?").bind(netKey).run();
-    const { response } = await (async () => {
-      const opts = (await (await run(loginJson("/_admin/login/passkey/options", jwt, {}))).json()) as { options: { challenge: string; rpId: string } };
-      return { response: await key.signIn(opts.options, ORIGIN) };
-    })();
+    const { options, cookie } = await passkeyStart(jwt);
+    const response = await key.signIn(options, ORIGIN);
     await env.DB.prepare("UPDATE auth_failures SET locked_until = ? WHERE key = ?").bind(nowSec() + 60, netKey).run();
-    expect((await run(loginJson("/_admin/login/passkey", jwt, { response }))).status).toBe(429);
+    expect((await run(loginJson("/_admin/login/passkey", jwt, { response }, cookie))).status).toBe(429);
   });
 
   it("never locks the person's second step: the passkey pages need no password, so anyone can post to them", async () => {
@@ -168,10 +214,8 @@ describe("signing in with a passkey", () => {
       h.set("CF-Connecting-IP", "198.51.100.7");
       return new Request(r, { headers: h });
     };
-    const start = await run(elsewhere(loginJson("/_admin/login/passkey/options", jwt, {})));
-    expect(start.status).toBe(200);
-    const { options } = (await start.json()) as { options: { challenge: string; rpId: string } };
-    const res = await run(elsewhere(loginJson("/_admin/login/passkey", jwt, { response: await key.signIn(options, ORIGIN), next: "/_admin/links" })));
+    const { options, cookie } = await passkeyStart(jwt, elsewhere);
+    const res = await run(elsewhere(loginJson("/_admin/login/passkey", jwt, { response: await key.signIn(options, ORIGIN), next: "/_admin/links" }, cookie)));
     expect(res.status).toBe(200);
   });
 
@@ -219,10 +263,11 @@ describe("the passkey module", () => {
     expect(options.excludeCredentials).toEqual([expect.objectContaining({ id: key.id })]);
     const dup = await verifyRegistration(env.DB, OWNER, (await key.register(options, ORIGIN)) as never, "Again", RP, nowSec());
     expect(dup).toEqual({ ok: false, reason: "exists" });
-    expect(await loginOptions(env.DB, PERSON, RP, nowSec())).toBeNull();
-    const get = (await loginOptions(env.DB, OWNER, RP, nowSec()))!;
+    expect(await loginOptions(env.DB, PERSON, RP)).toBeNull();
+    const get = (await loginOptions(env.DB, OWNER, RP))!;
     // An expired challenge doesn't work.
-    expect(await verifyLogin(env.DB, OWNER, (await key.signIn(get, ORIGIN)) as never, RP, nowSec() + 3600)).toEqual({ ok: false, reason: "expired" });
+    const challenge = { value: get.challenge, exp: nowSec() + 300 };
+    expect(await verifyLogin(env.DB, OWNER, challenge, (await key.signIn(get, ORIGIN)) as never, RP, nowSec() + 3600)).toEqual({ ok: false, reason: "expired" });
   });
 });
 

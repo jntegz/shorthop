@@ -7,6 +7,8 @@ export const SESSION_TTL_SEC = 12 * 60 * 60;
 
 /** The short cookie between the password and the second step (src/worker/session.ts). */
 export const MFA_COOKIE = "__Host-sh_mfa";
+/** The challenge a passkey sign-in is waiting to answer, in the browser that asked for it. */
+export const PASSKEY_COOKIE = "__Host-sh_passkey";
 /** How long the second step waits after the right password. */
 export const MFA_TTL_SEC = 5 * 60;
 /** Changing two-factor sign-in needs a sign-in at most this old. */

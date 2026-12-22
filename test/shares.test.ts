@@ -1,7 +1,7 @@
 import { env } from "cloudflare:test";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { LinkDTO, ShareDTO } from "../src/shared/types";
-import { allowedRanges, parseSharePath } from "../src/worker/share";
+import { allowedRanges, parseSharePath, viewCounting } from "../src/worker/share";
 import { API, bearer, call, json, ORIGIN, resetData } from "./helpers";
 
 const PERSON = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36";
@@ -45,6 +45,27 @@ describe("shared statistics", () => {
     expect(row!.secret_hash).toMatch(/^[0-9a-f]{64}$/);
     expect(row!.secret_enc).not.toContain(secret);
     expect(row!.views).toBe(1);
+  });
+
+  it("writes views that come close together at once, and counts them all", async () => {
+    await createLink("report");
+    const { share: s } = await share();
+    const before = viewCounting.gatherMs;
+    viewCounting.gatherMs = 300;
+    try {
+      const writes: string[] = [];
+      const prepare = env.DB.prepare.bind(env.DB);
+      const spy = vi.spyOn(env.DB, "prepare").mockImplementation((sql) => {
+        if (sql.startsWith("UPDATE stat_shares SET views")) writes.push(sql);
+        return prepare(sql);
+      });
+      await Promise.all(Array.from({ length: 6 }, () => open(s!.url!)));
+      spy.mockRestore();
+      expect(writes).toHaveLength(2);
+      expect(await env.DB.prepare("SELECT views FROM stat_shares WHERE id = ?").bind(s!.id).first()).toEqual({ views: 6 });
+    } finally {
+      viewCounting.gatherMs = before;
+    }
   });
 
   it("answers 404 for a wrong secret or id, the same way", async () => {

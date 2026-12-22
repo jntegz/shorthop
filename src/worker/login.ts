@@ -53,11 +53,13 @@ import {
   chargeAttempt,
   clearFailuresStmt,
   clearMfaCookie,
+  clearPasskeyCookie,
   clearSessionCookie,
   getEpoch,
   globalLockedUntil,
   ipHash,
   issueMfaCookie,
+  issuePasskeyCookie,
   knownNetwork,
   issueSessionCookie,
   lock,
@@ -66,6 +68,7 @@ import {
   ownerEpochs,
   ownerPasswordTag,
   parseMfaCookie,
+  parsePasskeyCookie,
   parseSessionCookie,
   recordGlobalFailure,
   revokeSession,
@@ -709,8 +712,10 @@ loginApp.post("/_admin/login/passkey/options", async (c) => {
   if (!(await burstAllowed(env, ipKey))) return c.json({ error: "Too many attempts. Wait a minute, then try again." }, 429);
   const until = await passkeyLockedUntil(env.DB, ipKey, now);
   if (until) return c.json({ error: `Too many failed attempts. Try again in ${waitText(until - now)}.` }, 429);
-  const options = await loginOptions(env.DB, who.email, relyingParty(c.req.url), now);
+  const options = await loginOptions(env.DB, who.email, relyingParty(c.req.url));
   if (!options) return c.json({ error: "This account has no passkey. Use your password." }, 404);
+  c.header("Set-Cookie", await issuePasskeyCookie(who.cfg, who.email, options.challenge, now));
+  c.header("Cache-Control", "no-store");
   return c.json({ options });
 });
 
@@ -737,7 +742,8 @@ loginApp.post("/_admin/login/passkey", async (c) => {
   }
 
   const next = safeNext(parsed.data.next, new URL(c.req.url).origin);
-  const result = await verifyLogin(env.DB, who.email, parsed.data.response as never, relyingParty(c.req.url), now);
+  const challenge = await parsePasskeyCookie(c.req.raw, who.cfg, who.email, now);
+  const result = await verifyLogin(env.DB, who.email, challenge, parsed.data.response as never, relyingParty(c.req.url), now);
   if (!result.ok) {
     if (state.fails >= MAX_FAILS) await lock(env.DB, passkeyKey(ipKey), now, state.lockouts);
     await loginEventStmt(env.DB, false, ipKey, country, now, who.email, "passkey").run();
@@ -758,6 +764,7 @@ loginApp.post("/_admin/login/passkey", async (c) => {
   console.log(JSON.stringify({ message: "admin login", email: who.email, method: "passkey", ipHash: ipKey, country }));
   c.header("Set-Cookie", cookie, { append: true });
   c.header("Set-Cookie", clearMfaCookie(), { append: true });
+  c.header("Set-Cookie", clearPasskeyCookie(), { append: true });
   c.header("Cache-Control", "no-store");
   return c.json({ next });
 });

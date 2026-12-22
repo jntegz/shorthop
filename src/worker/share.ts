@@ -220,25 +220,74 @@ export async function serveShare(request: Request, env: Env, ctx: ExecutionConte
     const links = await reportLinks(env, row);
     const [report, recent] = await Promise.all([
       cachedReport(env, ctx, row, range, links),
-      row.show_recent && links.length ? recentHits(env, row, links) : Promise.resolve(row.show_recent ? [] : null),
+      row.show_recent && links.length ? recentHits(env, ctx, row, links) : Promise.resolve(row.show_recent ? [] : null),
     ]);
     countView(env, ctx, row);
     return html(renderStats({ label: row.title ?? "Campaign report", title: row.scope === "tag" ? `Every link tagged “${row.tag}”` : `${links.length} ${links.length === 1 ? "link" : "links"}`, stats: report.stats, recent, range, allowed, expiresAt: row.expires_at, theme, report: { links, perLink: report.stats.links, revenue: report.revenue } }), 200);
   }
-  const [stats, recent] = await Promise.all([cachedStats(env, ctx, row, range), row.show_recent ? recentHits(env, row) : Promise.resolve(null)]);
+  const [stats, recent] = await Promise.all([cachedStats(env, ctx, row, range), row.show_recent ? recentHits(env, ctx, row) : Promise.resolve(null)]);
   countView(env, ctx, row);
   const label = `${row.domain}/${row.slug}`;
   return html(renderStats({ label, title: link!.title, stats, recent, range, allowed, expiresAt: row.expires_at, theme }), 200);
 }
 
+/** Views of one share within this time of the last write are written together. */
+export const viewCounting = { gatherMs: 10_000 };
+/** Per share: until when views are gathered, and those not written yet. */
+const gathered = new Map<string, { until: number; views: number; at: number }>();
+
+/** The first view is written at once, the ones soon after it together, so a page reloaded over and over isn't a write each time. */
 function countView(env: Env, ctx: ExecutionContext, row: ShareRow): void {
+  const now = Date.now();
+  const open = gathered.get(row.id);
+  // Views left well past their time: the request that was to write them ended early, so this one does.
+  if (!open || (now >= open.until && (!open.views || now >= open.until + viewCounting.gatherMs))) {
+    const left = open?.views ?? 0;
+    if (open) open.views = 0;
+    gathered.set(row.id, { until: now + viewCounting.gatherMs, views: 0, at: 0 });
+    ctx.waitUntil(writeViews(env, row.id, left + 1, nowSec()));
+    return;
+  }
+  open.views++;
+  open.at = nowSec();
+  if (open.views > 1) return;
   ctx.waitUntil(
-    env.DB.prepare("UPDATE stat_shares SET views = views + 1, last_viewed_at = ? WHERE id = ?")
-      .bind(nowSec(), row.id)
-      .run()
-      .catch((err: unknown) => console.error(JSON.stringify({ message: "share view count failed", error: String(err) }))),
+    (async () => {
+      await new Promise((resolve) => setTimeout(resolve, Math.max(0, open.until - now)));
+      const views = open.views;
+      open.views = 0;
+      if (views) await writeViews(env, row.id, views, open.at);
+    })(),
   );
 }
+
+async function writeViews(env: Env, id: string, views: number, at: number): Promise<void> {
+  await env.DB.prepare("UPDATE stat_shares SET views = views + ?, last_viewed_at = ? WHERE id = ?")
+    .bind(views, at, id)
+    .run()
+    .catch((err: unknown) => console.error(JSON.stringify({ message: "share view count failed", error: String(err) })));
+}
+
+/**
+ * What a share shows, reused for a few minutes: viewers can't make every
+ * refresh an Analytics Engine query. `name` holds everything the numbers
+ * depend on, so a changed setting or another set of links never shows the old ones.
+ */
+async function reused<T>(ctx: ExecutionContext, name: string, read: () => Promise<T>): Promise<T> {
+  const key = new Request(`https://share-cache.invalid/${name}`);
+  const cache = (globalThis as { caches?: { default?: Cache } }).caches?.default;
+  const hit = await cache?.match(key).catch(() => undefined);
+  if (hit) return (await hit.json()) as T;
+  const value = await read();
+  if (cache) {
+    const res = new Response(JSON.stringify(value), { headers: { "Content-Type": "application/json", "Cache-Control": `max-age=${CACHE_SEC}` } });
+    ctx.waitUntil(cache.put(key, res).catch(() => undefined));
+  }
+  return value;
+}
+
+/** Stands for exactly these links in a cache key. */
+const linksKey = (links: { domain: string; slug: string }[]) => sha256Hex(JSON.stringify(links.map((l) => [l.domain, l.slug])));
 
 interface ReportData {
   stats: CampaignStatsDTO;
@@ -246,24 +295,14 @@ interface ReportData {
   revenue: { domain: string; slug: string; currency: string; revenue: number; payments: number }[] | null;
 }
 
-/** A campaign report's numbers, reused for a few minutes like a link's. */
+/** A campaign report's numbers. */
 async function cachedReport(env: Env, ctx: ExecutionContext, row: ShareRow, range: ShareRange, links: { domain: string; slug: string }[]): Promise<ReportData> {
-  const key = new Request(`https://share-cache.invalid/${row.id}/${range}/${links.length}`);
-  const cache = (globalThis as { caches?: { default?: Cache } }).caches?.default;
-  if (cache) {
-    const hit = await cache.match(key).catch(() => undefined);
-    if (hit) return (await hit.json()) as ReportData;
-  }
-  const stats = await multiLinkStats(env, links, { range });
-  const since = dayStartSec(stats.from);
-  const until = dayStartSec(addDays(stats.to, 1));
-  const revenue = row.show_revenue ? await campaignRevenue(env.DB, links, since, until) : null;
-  const data: ReportData = { stats, revenue };
-  if (cache) {
-    const res = new Response(JSON.stringify(data), { headers: { "Content-Type": "application/json", "Cache-Control": `max-age=${CACHE_SEC}` } });
-    ctx.waitUntil(cache.put(key, res).catch(() => undefined));
-  }
-  return data;
+  return reused(ctx, `${row.id}/${range}/${row.show_revenue ? "revenue" : "clicks"}/${await linksKey(links)}`, async () => {
+    const stats = await multiLinkStats(env, links, { range });
+    const since = dayStartSec(stats.from);
+    const until = dayStartSec(addDays(stats.to, 1));
+    return { stats, revenue: row.show_revenue ? await campaignRevenue(env.DB, links, since, until) : null };
+  });
 }
 
 export function allowedRanges(limit: ShareRange | null): ShareRange[] {
@@ -271,29 +310,18 @@ export function allowedRanges(limit: ShareRange | null): ShareRange[] {
   return SHARE_RANGES.slice(0, SHARE_RANGES.indexOf(limit) + 1);
 }
 
-/** Viewers can't make every refresh an Analytics Engine query: the numbers are reused for a few minutes. */
-async function cachedStats(env: Env, ctx: ExecutionContext, row: ShareRow, range: ShareRange): Promise<LinkStatsDTO> {
-  const key = new Request(`https://share-cache.invalid/${row.id}/${range}`);
-  const cache = (globalThis as { caches?: { default?: Cache } }).caches?.default;
-  if (cache) {
-    const hit = await cache.match(key).catch(() => undefined);
-    if (hit) return (await hit.json()) as LinkStatsDTO;
-  }
-  const stats = await linkStats(env, row.domain, row.slug, { range });
-  if (cache) {
-    const res = new Response(JSON.stringify(stats), { headers: { "Content-Type": "application/json", "Cache-Control": `max-age=${CACHE_SEC}` } });
-    ctx.waitUntil(cache.put(key, res).catch(() => undefined));
-  }
-  return stats;
-}
+const cachedStats = (env: Env, ctx: ExecutionContext, row: ShareRow, range: ShareRange): Promise<LinkStatsDTO> =>
+  reused(ctx, `${row.id}/${range}`, () => linkStats(env, row.domain, row.slug, { range }));
 
-async function recentHits(env: Env, row: ShareRow, links?: { domain: string; slug: string }[]): Promise<RecentHit[]> {
+async function recentHits(env: Env, ctx: ExecutionContext, row: ShareRow, links?: { domain: string; slug: string }[]): Promise<RecentHit[]> {
   if (!aeAvailable(env)) return [];
   try {
     const filter = links ? { links, event: "click" as const } : { domain: row.domain, slug: row.slug, event: "click" as const };
-    const rows = await queryRecent(env, Date.now() / 1000 - 7 * 86400, filter, 20);
-    // No visitor ids, and no bots: people only.
-    return rows.map(({ visitor: _visitor, ...r }) => ({ ...r, scanner: false }) as RecentHit);
+    return await reused(ctx, `${row.id}/recent${links ? `/${await linksKey(links)}` : ""}`, async () => {
+      const rows = await queryRecent(env, Date.now() / 1000 - 7 * 86400, filter, 20);
+      // No visitor ids, and no bots: people only.
+      return rows.map(({ visitor: _visitor, ...r }) => ({ ...r, scanner: false }) as RecentHit);
+    });
   } catch (err) {
     console.error(JSON.stringify({ message: "share recent hits failed", error: String(err) }));
     return [];
