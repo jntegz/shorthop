@@ -254,7 +254,7 @@ interface DeliveryRow {
   created_at: number;
 }
 
-const subscribed = (h: HookRow, type: string) => {
+const subscribed = (h: Pick<HookRow, "events">, type: string) => {
   try {
     return (JSON.parse(h.events) as string[]).includes(type);
   } catch {
@@ -265,6 +265,12 @@ const subscribed = (h: HookRow, type: string) => {
 /** Anything that can keep background work alive (Workers' or Hono's execution context). */
 export interface Background {
   waitUntil(p: Promise<unknown>): void;
+}
+
+/** Whether any active endpoint wants this event: for events that cost something to put together. */
+export async function wanted(db: D1Database, type: WebhookEvent): Promise<boolean> {
+  const { results } = await db.prepare("SELECT events FROM webhooks WHERE active = 1").all<Pick<HookRow, "events">>();
+  return results.some((h) => subscribed(h, type));
 }
 
 /**

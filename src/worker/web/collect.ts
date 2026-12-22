@@ -433,7 +433,7 @@ export async function serverGoalVisit(db: D1Database, siteId: string, ref: strin
   if (ref) return db.prepare(`SELECT ${SERVER_GOAL_COLS} FROM web_sessions s WHERE id = ?1 AND site_id = ?2 AND ${liveSession("s")}`).bind(ref, siteId).first<ServerGoalVisit>();
   if (!visitorId) return null;
   return db
-    .prepare(`SELECT ${SERVER_GOAL_COLS} FROM web_sessions s WHERE site_id = ?1 AND visitor_id = ?2 AND started_at <= ?3 AND ${liveSession("s")} ORDER BY started_at DESC LIMIT 1`)
+    .prepare(`SELECT ${SERVER_GOAL_COLS} FROM web_sessions s WHERE site_id = ?1 AND visitor_id = ?2 AND +started_at <= ?3 AND ${liveSession("s")} ORDER BY +started_at DESC LIMIT 1`)
     .bind(siteId, visitorId, now + 60)
     .first<ServerGoalVisit>();
 }

@@ -9,7 +9,7 @@ import { shortText } from "../../shared/scrub";
 import { formatMoney, minorFactor, type SiteDTO } from "../../shared/sites";
 import { adminOrigin } from "../domains";
 import { mailerStatus, sendMail, withMailSettings } from "../mailer";
-import { emitAll, type Background } from "../webhooks";
+import { emitAll, wanted, type Background } from "../webhooks";
 
 interface Row {
   id: string;
@@ -87,20 +87,23 @@ function minimalPayload(site: SiteDTO, r: Row): Record<string, unknown> {
 export async function announcePayments(baseEnv: Env, site: SiteDTO, ids: string[], ctx?: Background): Promise<void> {
   if (!ids.length) return;
   try {
+    const hooked = await wanted(baseEnv.DB, "site.payment");
+    if (!hooked && !site.notifyPayments) return;
     const { results } = await baseEnv.DB.prepare(
       `SELECT p.id, p.provider, p.kind, p.billing, p.occurred_at, p.amount_minor, p.currency, p.amount_site_minor, p.email, p.test_mode, p.unverified,
          p.matched_by, p.confidence, p.proves_identity, s.channel, s.source, s.utm_campaign AS campaign,
          CASE WHEN s.link_slug = '' THEN NULL ELSE s.link_domain || '/' || s.link_slug END AS link, s.entry_path AS landing, s.country, s.device,
-         (SELECT COUNT(*) FROM web_sessions v WHERE v.site_id = p.site_id AND v.visitor_id = p.visitor_id AND v.started_at <= p.occurred_at) AS visits,
-         (SELECT MIN(v.started_at) FROM web_sessions v WHERE v.site_id = p.site_id AND v.visitor_id = p.visitor_id) AS first_seen,
-         (SELECT v.source FROM web_sessions v WHERE v.site_id = p.site_id AND v.visitor_id = p.visitor_id ORDER BY v.started_at LIMIT 1) AS first_source
+         -- The + keeps SQLite on this visitor's visits (web_sessions_site_visitor): it would rather read all of the site's in time order.
+         (SELECT COUNT(*) FROM web_sessions v WHERE v.site_id = p.site_id AND v.visitor_id = p.visitor_id AND +v.started_at <= p.occurred_at) AS visits,
+         (SELECT MIN(+v.started_at) FROM web_sessions v WHERE v.site_id = p.site_id AND v.visitor_id = p.visitor_id) AS first_seen,
+         (SELECT v.source FROM web_sessions v WHERE v.site_id = p.site_id AND v.visitor_id = p.visitor_id ORDER BY +v.started_at LIMIT 1) AS first_source
        FROM payments p LEFT JOIN web_sessions s ON s.id = p.credited_session_id
        WHERE p.site_id = ?1 AND p.id IN (${ids.map((_, i) => `?${i + 2}`).join(", ")})`,
     )
       // Only this site's own rows: payment ids are global, and another site's row must never go out under this one.
       .bind(site.id, ...ids)
       .all<Row>();
-    await emitAll(baseEnv, results.map((r) => ({ type: "site.payment" as const, data: paymentPayload(site, r), minimal: minimalPayload(site, r) })), { ctx });
+    if (hooked) await emitAll(baseEnv, results.map((r) => ({ type: "site.payment" as const, data: paymentPayload(site, r), minimal: minimalPayload(site, r) })), { ctx });
     if (site.notifyPayments) await emailPayments(baseEnv, site, results.filter((r) => r.kind === "charge" && r.test_mode === 0));
   } catch (err) {
     console.error(JSON.stringify({ message: "payment notification failed", site: site.id, error: String(err) }));

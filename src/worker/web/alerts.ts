@@ -48,10 +48,13 @@ export interface Spike {
 /** Sources over the threshold in the hour before `now`, not reported in the last few hours. */
 export async function findSpikes(db: D1Database, siteId: string, now: number): Promise<Spike[]> {
   const hourAgo = now - 3600;
-  const [recent, usual, reported] = await db.batch<Record<string, unknown>>([
-    db
-      .prepare(`SELECT source, MAX(channel) AS channel, COUNT(*) AS n FROM web_sessions s WHERE site_id = ?1 AND started_at >= ?2 AND started_at < ?3 AND ${ON_SITE} GROUP BY source HAVING n >= ?4`)
-      .bind(siteId, hourAgo, now, SPIKE_MIN_VISITS),
+  const { results: recent } = await db
+    .prepare(`SELECT source, MAX(channel) AS channel, COUNT(*) AS n FROM web_sessions s WHERE site_id = ?1 AND started_at >= ?2 AND started_at < ?3 AND ${ON_SITE} GROUP BY source HAVING n >= ?4`)
+    .bind(siteId, hourAgo, now, SPIKE_MIN_VISITS)
+    .all<{ source: string; channel: string; n: number }>();
+  // Most hours end here, without reading the week before.
+  if (!recent.length) return [];
+  const [usual, reported] = await db.batch<Record<string, unknown>>([
     db
       .prepare(`SELECT source, COUNT(*) AS n FROM web_sessions s WHERE site_id = ?1 AND started_at >= ?2 AND started_at < ?3 AND ${ON_SITE} GROUP BY source`)
       .bind(siteId, hourAgo - BASELINE_DAYS * 86400, hourAgo),
@@ -59,7 +62,7 @@ export async function findSpikes(db: D1Database, siteId: string, now: number): P
   ]);
   const baseline = new Map(((usual?.results ?? []) as { source: string; n: number }[]).map((r) => [r.source, r.n / (BASELINE_DAYS * 24)]));
   const quiet = new Set(((reported?.results ?? []) as { source: string }[]).map((r) => r.source));
-  return ((recent?.results ?? []) as { source: string; channel: string; n: number }[])
+  return recent
     .map((r) => ({ source: r.source, channel: r.channel, visits: r.n, baseline: Math.round((baseline.get(r.source) ?? 0) * 10) / 10 }))
     .filter((s) => !quiet.has(s.source) && s.visits >= SPIKE_FACTOR * s.baseline)
     .sort((a, b) => b.visits - a.visits);

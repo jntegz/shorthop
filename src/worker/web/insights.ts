@@ -187,30 +187,37 @@ export async function pageSpeed(env: Env, site: SiteDTO, w: Window): Promise<Pag
 
 const PATH_PAYMENTS = 2000;
 
-/** First purchases in the window: is there an earlier charge from the same customer? */
-const FIRST_PURCHASE = `${NEW_CHARGE} AND p.test_mode = 0 AND NOT EXISTS (
-  SELECT 1 FROM payments e WHERE e.site_id = p.site_id AND e.kind = 'charge' AND e.test_mode = 0 AND e.occurred_at < p.occurred_at
-    AND COALESCE(e.customer_id, e.email, e.visitor_id, e.id) = ${CUSTOMER})`;
+/**
+ * SQL: first purchases in the window (site ?1, from ?2 until ?3) by a known visitor. When each customer first paid is
+ * worked out once for all of them: looking for an earlier charge per payment reads the site's payments that many times.
+ */
+const FIRSTS = `WITH firsts AS MATERIALIZED (
+  SELECT ${CUSTOMER} AS cust, MIN(p.occurred_at) AS first_at FROM payments p
+  WHERE p.site_id = ?1 AND p.occurred_at < ?3 AND p.kind = 'charge' AND p.test_mode = 0 GROUP BY cust)`;
+const FIRST_PURCHASES = `payments p JOIN firsts f ON f.cust = ${CUSTOMER} AND f.first_at = p.occurred_at`;
+const FIRST_PURCHASE = `p.site_id = ?1 AND p.occurred_at >= ?2 AND p.occurred_at < ?3 AND p.visitor_id IS NOT NULL AND ${NEW_CHARGE} AND p.test_mode = 0`;
 
 export async function purchasePaths(db: D1Database, site: SiteDTO, w: Window): Promise<PurchasePathsDTO> {
   const [buys, pages] = await db.batch<Record<string, unknown>>([
     db
       .prepare(
-        `SELECT p.id, p.occurred_at AS paid_at, ${AMOUNT} AS amount,
-           (SELECT MIN(s.started_at) FROM web_sessions s WHERE s.site_id = p.site_id AND s.visitor_id = p.visitor_id) AS first_at,
-           (SELECT COUNT(*) FROM web_sessions s WHERE s.site_id = p.site_id AND s.visitor_id = p.visitor_id AND s.started_at <= p.occurred_at) AS visits,
-           (SELECT s.source FROM web_sessions s WHERE s.site_id = p.site_id AND s.visitor_id = p.visitor_id ORDER BY s.started_at LIMIT 1) AS found,
+        // The + keeps SQLite on the visitor's own visits (web_sessions_site_visitor), here and below.
+        `${FIRSTS}
+         SELECT p.id, p.occurred_at AS paid_at, ${AMOUNT} AS amount,
+           (SELECT MIN(+s.started_at) FROM web_sessions s WHERE s.site_id = p.site_id AND s.visitor_id = p.visitor_id) AS first_at,
+           (SELECT COUNT(*) FROM web_sessions s WHERE s.site_id = p.site_id AND s.visitor_id = p.visitor_id AND +s.started_at <= p.occurred_at) AS visits,
+           (SELECT s.source FROM web_sessions s WHERE s.site_id = p.site_id AND s.visitor_id = p.visitor_id ORDER BY +s.started_at LIMIT 1) AS found,
            (SELECT s.source FROM web_sessions s WHERE s.id = p.credited_session_id) AS credited
-         FROM payments p
-         WHERE p.site_id = ?1 AND p.occurred_at >= ?2 AND p.occurred_at < ?3 AND p.visitor_id IS NOT NULL AND ${FIRST_PURCHASE}
+         FROM ${FIRST_PURCHASES} WHERE ${FIRST_PURCHASE}
          ORDER BY p.occurred_at DESC LIMIT ${PATH_PAYMENTS}`,
       )
       .bind(site.id, w.start, w.end),
     db
       .prepare(
-        `SELECT s.entry_path AS path, COUNT(DISTINCT p.id) AS customers
-         FROM payments p JOIN web_sessions s ON s.site_id = p.site_id AND s.visitor_id = p.visitor_id AND s.started_at <= p.occurred_at
-         WHERE p.site_id = ?1 AND p.occurred_at >= ?2 AND p.occurred_at < ?3 AND p.visitor_id IS NOT NULL AND s.entry_path != '' AND ${FIRST_PURCHASE}
+        `${FIRSTS}
+         SELECT s.entry_path AS path, COUNT(DISTINCT p.id) AS customers
+         FROM ${FIRST_PURCHASES} CROSS JOIN web_sessions s ON s.site_id = p.site_id AND s.visitor_id = p.visitor_id AND +s.started_at <= p.occurred_at
+         WHERE ${FIRST_PURCHASE} AND s.entry_path != ''
          GROUP BY path ORDER BY customers DESC LIMIT 20`,
       )
       .bind(site.id, w.start, w.end),
@@ -252,8 +259,8 @@ export async function customerValue(db: D1Database, site: SiteDTO, w: Window): P
          GROUP BY cust HAVING first_at >= ?2 AND first_at < ?3
        )
        SELECT c.lifetime, c.charges,
-         (SELECT s.source FROM web_sessions s WHERE s.site_id = ?1 AND s.visitor_id = c.vid ORDER BY s.started_at LIMIT 1) AS source,
-         (SELECT s.channel FROM web_sessions s WHERE s.site_id = ?1 AND s.visitor_id = c.vid ORDER BY s.started_at LIMIT 1) AS channel
+         (SELECT s.source FROM web_sessions s WHERE s.site_id = ?1 AND s.visitor_id = c.vid ORDER BY +s.started_at LIMIT 1) AS source,
+         (SELECT s.channel FROM web_sessions s WHERE s.site_id = ?1 AND s.visitor_id = c.vid ORDER BY +s.started_at LIMIT 1) AS channel
        FROM c`,
     )
     .bind(site.id, w.start, w.end)

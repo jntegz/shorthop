@@ -69,12 +69,15 @@ interface Followable {
 async function creditSource(db: D1Database, p: Followable, matchedBy: string | null): Promise<{ id: string; credited_session_id: string } | null> {
   const byCustomer = matchedBy === "customer";
   if (!p.subscription_id && !(byCustomer && p.customer_id)) return null;
+  const earlier = "site_id = ?1 AND provider = ?2 AND kind = 'charge' AND credited_session_id IS NOT NULL AND (+occurred_at < ?4 OR (+occurred_at = ?4 AND id < ?3))";
   return db
     .prepare(
-      `SELECT id, credited_session_id FROM payments
-       WHERE site_id = ?1 AND provider = ?2 AND kind = 'charge' AND credited_session_id IS NOT NULL AND (occurred_at < ?4 OR (occurred_at = ?4 AND id < ?3))
-         AND ((?5 IS NOT NULL AND subscription_id = ?5) OR (?6 IS NOT NULL AND customer_id = ?6))
-       ORDER BY (subscription_id IS ?5) DESC, occurred_at ASC, id LIMIT 1`,
+      // One look per index (payments_subscription, payments_customer). With an OR, SQLite reads all the site's payments.
+      `SELECT id, credited_session_id FROM (
+         SELECT * FROM (SELECT id, credited_session_id FROM payments WHERE ${earlier} AND subscription_id = ?5 ORDER BY +occurred_at, id LIMIT 1)
+         UNION ALL
+         SELECT * FROM (SELECT id, credited_session_id FROM payments WHERE ${earlier} AND customer_id = ?6 ORDER BY (subscription_id IS ?5) DESC, +occurred_at, id LIMIT 1)
+       ) LIMIT 1`,
     )
     .bind(p.site_id, p.provider, p.id, p.occurred_at, p.subscription_id, byCustomer ? p.customer_id : null)
     .first<{ id: string; credited_session_id: string }>();

@@ -97,10 +97,11 @@ async function adoptSession(db: D1Database, c: SessionContext, earlier: string[]
   const found = await db
     .prepare(
       // Only for an id with no visits yet: a returning visitor never takes over someone else's session.
+      // The + keeps SQLite on these visitors' visits; for several ids it would rather read everyone's who is on the site now.
       `SELECT ${OPEN_COLS}, visitor_id FROM web_sessions
-       WHERE site_id = ?1 AND visitor_id IN (${marks}) AND last_seen_at > ?2
+       WHERE site_id = ?1 AND visitor_id IN (${marks}) AND +last_seen_at > ?2
          AND NOT EXISTS (SELECT 1 FROM web_sessions WHERE site_id = ?1 AND visitor_id = ?3)
-       ${OPEN_ORDER}`,
+       ORDER BY +last_seen_at DESC, started_at DESC LIMIT 1`,
     )
     .bind(c.siteId, c.now - SESSION_GAP_SEC, c.visitorId, ...earlier)
     .first<OpenRow & { visitor_id: string }>();

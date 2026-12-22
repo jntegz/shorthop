@@ -182,15 +182,20 @@ export async function pruneMisses(env: Env, policy: MissPolicy | null, now = new
   const cleared = await missesCleared(db, now);
   const oldest = policy ? addDays(utcDate(now), -policy.retentionDays) : null;
   const hiddenAll = cleared.all !== null && (oldest === null || cleared.all > oldest) ? cleared.all : oldest;
-  await db.batch([
+  const stmts = [
     ...(hiddenAll !== null ? [db.prepare("DELETE FROM daily_dims WHERE dim = 'miss' AND date <= ?").bind(hiddenAll)] : []),
-    db
-      .prepare(
-        `DELETE FROM daily_dims WHERE dim = 'miss'
-         AND date <= (SELECT value FROM json_each(?1) WHERE key = daily_dims.domain || '/' || daily_dims.slug)`,
-      )
-      .bind(JSON.stringify(cleared.links)),
-  ]);
+    ...(Object.keys(cleared.links).length
+      ? [
+          db
+            .prepare(
+              `DELETE FROM daily_dims WHERE dim = 'miss'
+               AND date <= (SELECT value FROM json_each(?1) WHERE key = daily_dims.domain || '/' || daily_dims.slug)`,
+            )
+            .bind(JSON.stringify(cleared.links)),
+        ]
+      : []),
+  ];
+  if (stmts.length) await db.batch(stmts);
   if (cleared.probes !== null) await deleteProbesThrough(db, cleared.probes);
   const ignored = Object.keys(await ignoredMisses(db)).map((key) => {
     const i = key.indexOf("/");

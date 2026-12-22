@@ -123,9 +123,22 @@ export async function servePreviewImage(env: Env, url: URL, ctx: ExecutionContex
 
 /** Daily: deletes uploads (preview images, QR logos) nothing uses, once they're a day old; a plan-sized batch per run (two calls each). */
 export async function prunePreviewImages(env: Env, now = nowSec()): Promise<number> {
+  const at = (col: string, path: string) => `json_extract(CASE WHEN json_valid(${col}) THEN ${col} END, '${path}')`;
   const { results } = await env.DB.prepare(
-    `SELECT key FROM preview_images p WHERE created_at < ?1
-     AND NOT EXISTS (SELECT 1 FROM links WHERE instr(preview, p.key) > 0 OR instr(qr, p.key) > 0 OR instr(bio, p.key) > 0)
+    // Uploads found where they belong are set aside in one pass over links and history. Only the few left are then
+    // looked for anywhere in them, which takes a pass each: an image in use must never be deleted.
+    `WITH styled AS MATERIALIZED (
+       SELECT preview, qr, bio FROM links WHERE COALESCE(preview, qr, bio) IS NOT NULL
+       UNION ALL
+       SELECT ${at("snapshot", "$.preview")}, ${at("snapshot", "$.qr")}, ${at("snapshot", "$.bio")} FROM link_versions
+     ), unused AS MATERIALIZED (
+       SELECT key FROM preview_images WHERE created_at < ?1 AND key NOT IN (
+         SELECT COALESCE(${at("preview", "$.image.key")}, '') FROM styled
+         UNION SELECT COALESCE(${at("qr", "$.logo.key")}, '') FROM styled
+         UNION SELECT COALESCE(${at("bio", "$.avatarKey")}, '') FROM styled)
+     )
+     SELECT key FROM unused p
+     WHERE NOT EXISTS (SELECT 1 FROM links WHERE instr(preview, p.key) > 0 OR instr(qr, p.key) > 0 OR instr(bio, p.key) > 0)
      AND NOT EXISTS (SELECT 1 FROM settings WHERE key = 'qr_default' AND instr(value, p.key) > 0)
      AND NOT EXISTS (SELECT 1 FROM link_versions WHERE instr(snapshot, p.key) > 0)
      LIMIT ?2`,

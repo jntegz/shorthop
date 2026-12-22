@@ -126,11 +126,12 @@ function toDeleted(rows: DeletedRow[], opts: { hideProtected?: boolean } = {}): 
   });
 }
 
+/** SQL: whether the link in row `v` has a version after it. */
+const newerThan = (v: string) => `EXISTS (SELECT 1 FROM link_versions n WHERE n.domain = ${v}.domain AND n.slug = ${v}.slug AND n.id > ${v}.id)`;
+/** SQL: a link's latest version is `v`, and no link has the slug now. */
+const GONE = `NOT ${newerThan("v")} AND NOT EXISTS (SELECT 1 FROM links l WHERE l.domain = v.domain AND l.slug = v.slug)`;
 /** Deleted links that can still be restored: the latest version of each is a delete, and no link has the slug now. */
-const DELETED_SQL = `SELECT v.id, v.domain, v.slug, v.at, v.actor, v.snapshot FROM link_versions v
-  JOIN (SELECT domain, slug, MAX(id) AS id FROM link_versions GROUP BY domain, slug) last ON last.id = v.id
-  LEFT JOIN links l ON l.domain = v.domain AND l.slug = v.slug
-  WHERE v.action = 'delete' AND l.slug IS NULL AND v.at > ?1`;
+const DELETED_SQL = `SELECT v.id, v.domain, v.slug, v.at, v.actor, v.snapshot FROM link_versions v WHERE ${GONE}`;
 
 /** Deleted links returned at once. */
 export const DELETED_PAGE = 200;
@@ -139,7 +140,7 @@ export const DELETED_PAGE = 200;
 export async function deletedLinks(db: D1Database, opts: { before?: number; hideProtected?: boolean; now?: number } = {}): Promise<DeletedLinksDTO> {
   const { deletedDays } = await historyPolicy(db);
   const { results } = await db
-    .prepare(`${DELETED_SQL} AND v.id < ?2 ORDER BY v.id DESC LIMIT ${DELETED_PAGE + 1}`)
+    .prepare(`${DELETED_SQL} AND v.action = 'delete' AND v.at > ?1 AND v.id < ?2 ORDER BY v.id DESC LIMIT ${DELETED_PAGE + 1}`)
     .bind(keptSince(deletedDays, opts.now ?? nowSec()), opts.before ?? Number.MAX_SAFE_INTEGER)
     .all<DeletedRow>();
   const page = results.slice(0, DELETED_PAGE);
@@ -150,7 +151,7 @@ export async function deletedLinks(db: D1Database, opts: { before?: number; hide
 export async function deletedLink(db: D1Database, domain: string, slug: string, now = nowSec()): Promise<DeletedLinkDTO | null> {
   const { deletedDays } = await historyPolicy(db);
   const { results } = await db
-    .prepare(`${DELETED_SQL} AND v.domain = ?2 AND v.slug = ?3`)
+    .prepare(`${DELETED_SQL} AND v.domain = ?2 AND v.slug = ?3 AND +v.action = 'delete' AND +v.at > ?1`)
     .bind(keptSince(deletedDays, now), domain, slug)
     .all<DeletedRow>();
   return toDeleted(results)[0] ?? null;
@@ -168,8 +169,7 @@ export async function pruneHistory(db: D1Database, now = nowSec()): Promise<void
     stmts.push(
       db
         .prepare(
-          `DELETE FROM link_versions WHERE at < ?1
-           AND id NOT IN (SELECT MAX(id) FROM link_versions GROUP BY domain, slug)`,
+          `DELETE FROM link_versions WHERE at < ?1 AND ${newerThan("link_versions")}`,
         )
         .bind(keptSince(versionDays, now)),
     );
@@ -179,10 +179,7 @@ export async function pruneHistory(db: D1Database, now = nowSec()): Promise<void
       db
         .prepare(
           `DELETE FROM link_versions WHERE (domain, slug) IN (
-             SELECT v.domain, v.slug FROM link_versions v
-             JOIN (SELECT domain, slug, MAX(id) AS id FROM link_versions GROUP BY domain, slug) last ON last.id = v.id
-             LEFT JOIN links l ON l.domain = v.domain AND l.slug = v.slug
-             WHERE v.action = 'delete' AND l.slug IS NULL AND v.at <= ?1)`,
+             SELECT v.domain, v.slug FROM link_versions v WHERE v.action = 'delete' AND v.at <= ?1 AND ${GONE})`,
         )
         .bind(keptSince(deletedDays, now)),
     );

@@ -4,7 +4,7 @@ import { BACKUP_OK_INTERVAL, DOWN_AFTER_FAILS, everyText, isFetchableUrl, MAX_HO
 import type { LinkChecksDTO, LinkListItem, TargetCheckDTO } from "../src/shared/types";
 import { isCleanupRun, isRevenueRun, isTrackingRun, isWebRollupRun, pruneSaltsAndBudget, systemHealth } from "../src/worker/health";
 import worker from "../src/worker/index";
-import { checkUrl, getCheckState, runLinkChecks, syncBackups } from "../src/worker/link-check";
+import { checkUrl, getCheckState, notifyChanges, pruneChecks, runLinkChecks, syncBackups } from "../src/worker/link-check";
 import type { KvLink } from "../src/worker/db";
 import { API, bearer, call, enableChecks, json, ORIGIN, resetData } from "./helpers";
 
@@ -356,7 +356,10 @@ describe("scheduled runs", () => {
     await runLinkChecks(env);
     expect(await row("https://a.example/")).not.toBeNull();
     await call(`${API}/links/sh.example/one`, { method: "DELETE", headers: bearer });
-    await runLinkChecks(env);
+    // Until the daily cleanup its result stays, but nobody is told that it stopped working.
+    await env.DB.prepare("UPDATE target_checks SET status = 'down', notified = 0").run();
+    expect(await notifyChanges(env)).toMatchObject({ sent: false, reason: "Nothing new to report" });
+    await pruneChecks(env.DB);
     expect(await row("https://a.example/")).toBeNull();
   });
 

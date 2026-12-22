@@ -253,7 +253,7 @@ export async function exportPerson(db: D1Database, site: SiteDTO, person: Person
   const visitRows: unknown[] = [];
   while (visitRows.length < EXPORT_MAX_VISITS) {
     const { results } = await db
-      .prepare(`SELECT * FROM web_sessions WHERE site_id = ?1 AND visitor_id ${IN(2)} ORDER BY started_at DESC, id LIMIT ${EXPORT_PAGE} OFFSET ?3`)
+      .prepare(`SELECT * FROM web_sessions WHERE site_id = ?1 AND visitor_id ${IN(2)} ORDER BY +started_at DESC, id LIMIT ${EXPORT_PAGE} OFFSET ?3`)
       .bind(site.id, visitors, visitRows.length)
       .all();
     visitRows.push(...results);

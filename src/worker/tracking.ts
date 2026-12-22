@@ -36,7 +36,7 @@ import { isRoutableSlug } from "../shared/slug";
 import { getSetting, isKvLink, KV_TIMEOUT_MS, kvKey, setSettingStmt, withTimeout, type KvLink } from "./db";
 import { domainsOf } from "./domains";
 import { mailerStatus, sendMail, withMailSettings } from "./mailer";
-import { decryptSecret, emit, encryptSecret, type Background } from "./webhooks";
+import { decryptSecret, emit, encryptSecret, wanted, type Background } from "./webhooks";
 
 /** Cloudflare's country code for Tor exit nodes. */
 const TOR_COUNTRY = "T1";
@@ -626,10 +626,14 @@ function flagsOf(row: Pick<TrackedRow, "tor" | "datacenter" | "private_relay" | 
 }
 
 async function notifyTrackedClick(env: Env, link: KvLink, row: TrackedRow, ctx?: Background): Promise<void> {
-  const visit = await visitNumber(env.DB, row);
+  const hooked = await wanted(env.DB, "link.tracked_click");
+  if (!hooked && !link.tn) return;
   const ip = row.ip_enc ? await decryptSecret(env, "tracking:ip", row.ip_enc) : null;
+  // Counted only when someone will read it: on a busy link the visitor's clicks are many.
+  let counted: number | undefined;
+  const visitCount = async () => (counted ??= await visitNumber(env.DB, row));
   // Webhooks carry no full IP address: who receives them isn't known here (the admin shows it, with the permission).
-  await emit(
+  if (hooked) await emit(
     env,
     "link.tracked_click",
     {
@@ -638,7 +642,7 @@ async function notifyTrackedClick(env: Env, link: KvLink, row: TrackedRow, ctx?:
       event: row.event,
       at: new Date(row.at * 1000).toISOString(),
       visitor: row.visitor,
-      visit,
+      visit: await visitCount(),
       // Not even a masked one: its /24 or /48 is part of an IP address, and the event needs only clicks.view.
       ip_recorded: ip !== null,
       location: { country: row.country, region: row.region, city: row.city, postal_code: row.postal_code, timezone: row.timezone, latitude: row.latitude, longitude: row.longitude },
@@ -658,6 +662,7 @@ async function notifyTrackedClick(env: Env, link: KvLink, row: TrackedRow, ctx?:
   if (mailerStatus(mailEnv).problem || !mailEnv.DIGEST_TO) return;
   const opened = row.event === "open";
   if (!(await claimNotification(env.DB, notifiedKey(row.domain, row.slug, opened ? "open" : "click"), link.tn, row.at))) return;
+  const visit = await visitCount();
   const short = `${row.domain}/${row.slug}`;
   const adminUrl = `https://${domainsOf(env).admin}/_admin/links/${encodeURIComponent(row.domain)}/${encodeURIComponent(row.slug)}#clicks`;
   const lines: [string, string][] = [

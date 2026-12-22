@@ -355,7 +355,8 @@ export function Payments({ d }: { d: Dash }) {
   const rematch = useMutation({
     mutationFn: () => call(api.sites[":id"].rematch.$post({ param: { id: d.id } })),
     onSuccess: (r) => {
-      toast.success(r.matched ? `Matched ${r.matched} of ${r.tried} payments` : `None of ${r.tried} payments could be matched yet`);
+      const next = r.more ? ". Match again to try more." : "";
+      toast.success((r.matched ? `Matched ${r.matched} of ${r.tried} payments` : r.tried ? `None of ${r.tried} payments could be matched yet` : "No payments are waiting for a match") + next);
       void qc.invalidateQueries({ queryKey: keys.site(d.id) });
     },
     onError: (e) => toast.error(errorText(e) ?? "Matching failed"),

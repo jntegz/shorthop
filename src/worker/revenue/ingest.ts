@@ -333,7 +333,7 @@ export async function applyEvent(env: Env, site: SiteDTO, provider: Provider, co
   for (const sub of event.subscriptions) {
     if (!admit(step, `sub:${sub.providerId}:${sub.status}:${sub.eventAt ?? ""}`)) continue;
     if (apiKey && adapter.confirmEnded && (sub.status === "canceled" || sub.status === "ended")) {
-      const { results } = await env.DB.prepare("SELECT id FROM payments WHERE site_id = ?1 AND provider = ?2 AND subscription_id = ?3 AND kind = 'charge' ORDER BY occurred_at DESC LIMIT 3")
+      const { results } = await env.DB.prepare("SELECT id FROM payments WHERE site_id = ?1 AND provider = ?2 AND subscription_id = ?3 AND kind = 'charge' ORDER BY +occurred_at DESC LIMIT 3")
         .bind(site.id, provider, sub.providerId)
         .all<{ id: string }>();
       const stored = results.map((r) => r.id.slice(`${provider}:charge:`.length));
@@ -421,9 +421,12 @@ async function findParent(db: D1Database, siteId: string, provider: string, refs
   const n = refs.length;
   return db
     .prepare(
+      // Most are found by id, and then the rest, which reads all the site's charges, isn't run.
       `SELECT ${PARENT_COLS} FROM payments
-       WHERE site_id = ?1 AND provider = ?2 AND kind = 'charge'
-         AND (id IN (${refs.map((_, i) => `?${i + 3}`).join(", ")}) OR ${refs.map((_, i) => hasRef(`?${i + 3 + n}`)).join(" OR ")}) LIMIT 1`,
+       WHERE id IN (${refs.map((_, i) => `?${i + 3}`).join(", ")}) AND site_id = ?1 AND provider = ?2 AND kind = 'charge'
+       UNION ALL
+       SELECT ${PARENT_COLS} FROM payments
+       WHERE site_id = ?1 AND provider = ?2 AND kind = 'charge' AND (${refs.map((_, i) => hasRef(`?${i + 3 + n}`)).join(" OR ")}) LIMIT 1`,
     )
     .bind(siteId, provider, ...refs.map((r) => `${provider}:charge:${r}`), ...refs)
     .first<ParentRow>();
@@ -524,8 +527,8 @@ async function settleCharge(db: D1Database, site: SiteDTO, provider: string, cha
 
 /** Providers whose events name a charge's other ids apart from the charge (NormalizedLink). */
 const LINKING: ReadonlySet<string> = new Set<Provider>(["stripe"]);
-/** A link whose charge never arrived (an invoice of another product, a failed delivery) is dropped after this long. */
-const LINK_KEEP_SEC = 30 * 86400;
+/** A link whose charge never arrived (an invoice of another product, a failed delivery) is dropped after this long, by the daily cleanup. */
+export const LINK_KEEP_SEC = 30 * 86400;
 
 /**
  * More ids of a charge: given to the charge when it is stored, otherwise kept
@@ -541,10 +544,7 @@ async function linkCharge(db: D1Database, site: SiteDTO, provider: string, link:
     // What was waiting under one of the new ids finds the charge now.
     return settleCharge(db, site, provider, charge);
   }
-  await db.batch([
-    ...refs.map((r) => db.prepare("INSERT INTO payment_links (site_id, provider, charge_ref, ref, created_at) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT DO NOTHING").bind(site.id, provider, link.chargeRef, r, now)),
-    db.prepare("DELETE FROM payment_links WHERE created_at < ?1").bind(now - LINK_KEEP_SEC),
-  ]);
+  await db.batch(refs.map((r) => db.prepare("INSERT INTO payment_links (site_id, provider, charge_ref, ref, created_at) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT DO NOTHING").bind(site.id, provider, link.chargeRef, r, now)));
 }
 
 /** Looks a refund's or dispute's charge up at the provider: more ids to find it by (ProviderAdapter.parentRefs). */
@@ -561,7 +561,7 @@ const HINT_WINDOW_SEC = 86400;
 async function findParentByHint(db: D1Database, siteId: string, provider: string, hint: ParentHint): Promise<ParentRow | null> {
   if ("firstOf" in hint) {
     return db
-      .prepare(`SELECT ${PARENT_COLS} FROM payments WHERE site_id = ?1 AND provider = ?2 AND kind = 'charge' AND subscription_id = ?3 AND billing = 'sub_new' ORDER BY occurred_at LIMIT 1`)
+      .prepare(`SELECT ${PARENT_COLS} FROM payments WHERE site_id = ?1 AND provider = ?2 AND kind = 'charge' AND subscription_id = ?3 AND billing = 'sub_new' ORDER BY +occurred_at LIMIT 1`)
       .bind(siteId, provider, hint.firstOf)
       .first<ParentRow>();
   }
@@ -800,7 +800,7 @@ export async function storePayment(
     }
     if (p.billing === null && p.subscriptionId) {
       const earlier = await db
-        .prepare("SELECT 1 FROM payments WHERE site_id = ?1 AND provider = ?2 AND kind = 'charge' AND subscription_id = ?3 AND occurred_at <= ?4 AND id != ?5 LIMIT 1")
+        .prepare("SELECT 1 FROM payments WHERE site_id = ?1 AND provider = ?2 AND kind = 'charge' AND subscription_id = ?3 AND +occurred_at <= ?4 AND id != ?5 LIMIT 1")
         .bind(site.id, provider, p.subscriptionId, p.occurredAt, `${provider}:charge:${p.providerId}`)
         .first();
       billing = earlier ? "sub_renewal" : "sub_new";

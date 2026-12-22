@@ -633,10 +633,14 @@ export async function runLinkChecks(env: Env, opts: { budget?: Budget; fetcher?:
   // Look further ahead than one run's worth, so a site with many links can't fill the run.
   const due = spreadByHost(await dueTargets(env.DB, settings.scope, now, checkLimit * 4), checkLimit, MAX_PER_HOST_PER_RUN);
   const result = await checkAndStore(env, due, budget, opts.fetcher ?? fetch, settings, planned);
-  await env.DB.prepare("DELETE FROM target_checks WHERE target NOT IN (SELECT url FROM link_destinations)").run();
   if (planned.syncDue) await syncBackups(env, settings, backupPublishes);
   if (settings.notify) await notifyChanges(env);
   return result;
+}
+
+/** Daily: forgets the results of destinations no link has any more. */
+export async function pruneChecks(db: D1Database): Promise<void> {
+  await db.prepare("DELETE FROM target_checks WHERE target NOT IN (SELECT url FROM link_destinations)").run();
 }
 
 /**
@@ -678,14 +682,15 @@ export async function notifyChanges(baseEnv: Env): Promise<{ sent: boolean; reas
   try {
     const env = await withMailSettings(baseEnv);
     const db = env.DB;
+    // Results of a destination no link has any more stay until the daily cleanup (pruneChecks), but aren't news.
     const { results: down } = await db
-      .prepare("SELECT * FROM target_checks WHERE status = 'down' AND notified = 0 ORDER BY since")
+      .prepare("SELECT * FROM target_checks WHERE status = 'down' AND notified = 0 AND target IN (SELECT url FROM link_destinations) ORDER BY since")
       .all<CheckRow>();
     // A recovered target has notified = 0 again, so "back" is tracked separately.
     const backKey = "link_checks_reported";
     const reported = new Set<string>(JSON.parse((await getSetting(db, backKey)) ?? "[]") as string[]);
     const { results: nowOk } = reported.size
-      ? await db.prepare("SELECT target FROM target_checks WHERE status = 'ok' AND target IN (SELECT value FROM json_each(?1))").bind(JSON.stringify([...reported])).all<{ target: string }>()
+      ? await db.prepare("SELECT target FROM target_checks WHERE status = 'ok' AND target IN (SELECT value FROM json_each(?1)) AND target IN (SELECT url FROM link_destinations)").bind(JSON.stringify([...reported])).all<{ target: string }>()
       : { results: [] as { target: string }[] };
     const back = nowOk.map((r) => r.target);
     if (!down.length && !back.length) return { sent: false, reason: "Nothing new to report" };

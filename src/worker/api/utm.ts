@@ -13,9 +13,9 @@ const isUnique = (err: unknown) => /UNIQUE constraint failed/i.test(String(err))
 async function list(db: D1Database): Promise<UtmPresetDTO[]> {
   const { results } = await db
     .prepare(
-      `SELECT p.id, p.name, p.template, p.updated_at AS updatedAt,
-              (SELECT COUNT(*) FROM links l WHERE l.utm = 1 AND l.utm_template = p.template) AS links
-       FROM utm_presets p ORDER BY p.name COLLATE NOCASE`,
+      `SELECT p.id, p.name, p.template, p.updated_at AS updatedAt, COALESCE(l.n, 0) AS links
+       FROM utm_presets p LEFT JOIN (SELECT utm_template, COUNT(*) AS n FROM links WHERE utm = 1 GROUP BY utm_template) l ON l.utm_template = p.template
+       ORDER BY p.name COLLATE NOCASE`,
     )
     .all<UtmPresetDTO>();
   return results;

@@ -458,14 +458,15 @@ export const sitesApi = new Hono<AppEnv>()
   .post("/:id/rematch", validate("param", siteParamSchema), async (c) => {
     const site = await getSite(c.env.DB, c.req.valid("param").id);
     if (!site) return c.json({ error: "Site not found" }, 404);
+    const limits = planLimits(c.env);
     // Also another go at amounts still waiting for an exchange rate.
     let converted = 0;
     try {
-      converted = (await refreshFx(c.env.DB, 10, site.id)).converted;
+      converted = (await refreshFx(c.env.DB, limits.fxDays, site.id, limits.fxPending)).converted;
     } catch (err) {
       console.error(JSON.stringify({ message: "fx refresh failed", site: site.id, error: String(err) }));
     }
-    return c.json({ ...(await rematchSite(c.env.DB, site, 500)), converted });
+    return c.json({ ...(await rematchSite(c.env.DB, site, limits.rematchNow)), converted });
   })
 
   // ---- Funnels.
@@ -610,7 +611,7 @@ export const sitesApi = new Hono<AppEnv>()
     // A visitor id from shorthop.visitor(): its latest visit stands in as the reference.
     let ref = body.ref ?? null;
     if (!ref && body.visitorId) {
-      const s = await c.env.DB.prepare("SELECT id FROM web_sessions WHERE site_id = ?1 AND visitor_id = ?2 AND started_at <= ?3 ORDER BY started_at DESC LIMIT 1")
+      const s = await c.env.DB.prepare("SELECT id FROM web_sessions WHERE site_id = ?1 AND visitor_id = ?2 AND +started_at <= ?3 ORDER BY +started_at DESC LIMIT 1")
         .bind(site.id, body.visitorId, occurredAt + 60)
         .first<{ id: string }>();
       ref = s?.id ?? null;
@@ -659,8 +660,8 @@ export const sitesApi = new Hono<AppEnv>()
     // An erased browser id stays nobody's, also when a server names it.
     if (await visitorRefused(c.env, site.id, visitorId, Math.floor(Date.now() / 1000))) return c.json({ ok: true, ignored: "erased" });
     await identifyVisitor(c.env.DB, site.id, visitorId, { email: body.email, name: body.name, userId: body.userId }, "server", Math.floor(Date.now() / 1000));
-    // A newly known email can match payments that were waiting for it.
-    await rematchSite(c.env.DB, site, 50);
+    // A newly known email can match payments that were waiting for it, and no others.
+    if (body.email) await rematchSite(c.env.DB, site, planLimits(c.env).rematchNow, body.email.toLowerCase());
     return c.json({ ok: true });
   })
 

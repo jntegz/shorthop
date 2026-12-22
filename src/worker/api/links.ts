@@ -304,13 +304,13 @@ async function bioFor(c: Context<AppEnv>, input: BioPage | null | undefined, pre
   if (input === null) return { ok: true, json: null };
   const checked = validateBio(input, { selfHosts: selfHosts(c.env, c.req.raw) });
   if (!checked.ok) return { ok: false, error: `bio: ${checked.problems[0]!.message}` };
-  const linked = checked.bio.blocks.flatMap((b) => ("link" in b ? [linkKey(b.link.domain, b.link.slug)] : []));
+  const linked = checked.bio.blocks.flatMap((b) => ("link" in b ? [b.link] : []));
   if (linked.length) {
-    const { results } = await c.env.DB.prepare("SELECT domain || '/' || slug AS k FROM links WHERE (domain || '/' || slug) IN (SELECT value FROM json_each(?1))")
-      .bind(JSON.stringify(linked))
-      .all<{ k: string }>();
-    const found = new Set(results.map((r) => r.k));
-    const missing = linked.find((k) => !found.has(k));
+    const { results } = await c.env.DB.prepare("SELECT domain, slug FROM links WHERE (domain, slug) IN (SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?1))")
+      .bind(JSON.stringify(linked.map((l) => [l.domain, l.slug])))
+      .all<{ domain: string; slug: string }>();
+    const found = new Set(results.map((r) => linkKey(r.domain, r.slug)));
+    const missing = linked.map((l) => linkKey(l.domain, l.slug)).find((k) => !found.has(k));
     if (missing) return { ok: false, error: `bio: ${missing} doesn't exist.` };
   }
   return { ok: true, json: JSON.stringify(checked.bio) };

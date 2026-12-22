@@ -13,6 +13,7 @@ import { PREVIEW_IMAGE_PATH } from "../shared/preview";
 import { servePreviewImage } from "./preview";
 import { serveFile } from "./file-response";
 import { pruneFiles } from "./files";
+import { pruneChecks } from "./link-check";
 import { loginApp } from "./login";
 import { notFoundResponse, serveNotFoundImage } from "./not-found";
 import { serveShare, SHARE_PREFIX } from "./share";
@@ -123,6 +124,7 @@ export default {
       else if (isRevenueRun(now)) run("revenue run", scheduledRevenue(env));
       else if (isTrackingRun(now)) {
         run("tracking run", scheduledTracking(env));
+        run("old destination checks cleanup", pruneChecks(env.DB));
         if (env.FILES) run("unused files cleanup", pruneFiles(env));
       }
       // Early mornings copy the weekly backup to R2, when a bucket is bound (BACKUPS) and one is due or unfinished.

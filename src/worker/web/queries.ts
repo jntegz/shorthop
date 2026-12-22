@@ -554,7 +554,7 @@ export async function recentSessions(d1: D1Database, siteId: string, limit: numb
 export async function visitorProfile(d1: D1Database, site: SiteDTO, visitorId: string): Promise<VisitorProfileDTO> {
   const [who, sessions, pays] = await d1.batch<Record<string, unknown>>([
     d1.prepare("SELECT email, name, trust FROM web_visitors WHERE site_id = ?1 AND id = ?2").bind(site.id, visitorId),
-    d1.prepare("SELECT * FROM web_sessions WHERE site_id = ?1 AND visitor_id = ?2 ORDER BY started_at DESC LIMIT 200").bind(site.id, visitorId),
+    d1.prepare("SELECT * FROM web_sessions WHERE site_id = ?1 AND visitor_id = ?2 ORDER BY +started_at DESC LIMIT 200").bind(site.id, visitorId),
     d1.prepare(`${PAYMENTS_SELECT} WHERE p.site_id = ?1 AND p.visitor_id = ?2 ORDER BY p.occurred_at DESC LIMIT 200`).bind(site.id, visitorId),
   ]);
   const w = (who?.results[0] ?? {}) as { email?: string | null; name?: string | null; trust?: string };
@@ -613,19 +613,20 @@ export async function subscriptionStats(d1: D1Database, site: SiteDTO, w: Window
 
 // ---- Short links ---------------------------------------------------------------------------
 
+/** SQL: visits from one short link (?1, ?2). The last part lets SQLite use web_sessions_link, which leaves out visits without a link. */
+const FROM_LINK = "s.link_domain = ?1 AND s.link_slug = ?2 AND s.link_slug != ''";
+
 /** Revenue credited to visits that came from a short link, in each site's currency. */
 export async function linkRevenue(d1: D1Database, domain: string, slug: string, since: number): Promise<LinkRevenueDTO> {
   const { results } = await d1
     .prepare(
-      `SELECT st.id AS site_id, st.name, st.currency,
-         (SELECT COUNT(*) FROM web_sessions s WHERE s.site_id = st.id AND s.link_domain = ?1 AND s.link_slug = ?2 AND s.started_at >= ?3 AND s.via != 'erased') AS sessions,
-         (SELECT SUM(${AMOUNT}) FROM payments p JOIN web_sessions s ON s.id = p.credited_session_id
-            WHERE p.site_id = st.id AND s.link_domain = ?1 AND s.link_slug = ?2 AND p.test_mode = 0 AND p.occurred_at >= ?3) AS revenue,
-         (SELECT COUNT(*) FROM payments p JOIN web_sessions s ON s.id = p.credited_session_id
-            WHERE p.site_id = st.id AND s.link_domain = ?1 AND s.link_slug = ?2 AND p.kind = 'charge' AND p.test_mode = 0 AND p.occurred_at >= ?3) AS payments,
-         (SELECT COUNT(DISTINCT ${CUSTOMER}) FROM payments p JOIN web_sessions s ON s.id = p.credited_session_id
-            WHERE p.site_id = st.id AND s.link_domain = ?1 AND s.link_slug = ?2 AND ${NEW_CHARGE} AND p.test_mode = 0 AND p.occurred_at >= ?3) AS customers
-       FROM sites st`,
+      // From the link's visits to their payments (CROSS JOIN fixes the order), not through every visit and payment since then.
+      `SELECT st.id AS site_id, st.name, st.currency, COALESCE(v.sessions, 0) AS sessions, m.revenue, COALESCE(m.payments, 0) AS payments, COALESCE(m.customers, 0) AS customers
+       FROM sites st
+       LEFT JOIN (SELECT s.site_id, COUNT(*) AS sessions FROM web_sessions s WHERE ${FROM_LINK} AND +s.started_at >= ?3 AND s.via != 'erased' GROUP BY s.site_id) v ON v.site_id = st.id
+       LEFT JOIN (SELECT p.site_id, SUM(${AMOUNT}) AS revenue, SUM(p.kind = 'charge') AS payments, COUNT(DISTINCT CASE WHEN ${NEW_CHARGE} THEN ${CUSTOMER} END) AS customers
+                  FROM web_sessions s CROSS JOIN payments p ON p.credited_session_id = s.id
+                  WHERE ${FROM_LINK} AND p.test_mode = 0 AND +p.occurred_at >= ?3 GROUP BY p.site_id) m ON m.site_id = st.id`,
     )
     .bind(domain, slug, since)
     .all<{ site_id: string; name: string; currency: string; sessions: number; revenue: number | null; payments: number; customers: number }>();
@@ -653,15 +654,15 @@ export async function linkRouteResults(d1: D1Database, domain: string, slug: str
       .prepare(
         `SELECT s.link_route AS key, st.currency, COUNT(*) AS visits, SUM(s.goals > 0) AS converted
          FROM web_sessions s JOIN sites st ON st.id = s.site_id
-         WHERE s.link_domain = ?1 AND s.link_slug = ?2 AND s.link_route != '' AND s.started_at >= ?3 AND s.started_at < ?4 AND s.via != 'erased'
+         WHERE ${FROM_LINK} AND s.link_route != '' AND +s.started_at >= ?3 AND +s.started_at < ?4 AND s.via != 'erased'
          GROUP BY s.link_route, st.currency`,
       )
       .bind(domain, slug, since, until),
     d1
       .prepare(
         `SELECT s.link_route AS key, st.currency, SUM(${AMOUNT}) AS revenue, SUM(p.kind = 'charge') AS payments, COUNT(DISTINCT CASE WHEN ${NEW_CHARGE} THEN ${CUSTOMER} END) AS customers
-         FROM payments p JOIN web_sessions s ON s.id = p.credited_session_id JOIN sites st ON st.id = p.site_id
-         WHERE s.link_domain = ?1 AND s.link_slug = ?2 AND s.link_route != '' AND s.started_at >= ?3 AND s.started_at < ?4 AND p.test_mode = 0
+         FROM web_sessions s CROSS JOIN payments p ON p.credited_session_id = s.id JOIN sites st ON st.id = p.site_id
+         WHERE ${FROM_LINK} AND s.link_route != '' AND +s.started_at >= ?3 AND +s.started_at < ?4 AND p.test_mode = 0
          GROUP BY s.link_route, st.currency`,
       )
       .bind(domain, slug, since, until),
@@ -798,16 +799,17 @@ export async function campaignRevenue(
   if (!links.length) return [];
   const { results } = await d1
     .prepare(
+      // Sites first, so that only each site's payments in the period are read (payments_site_time).
       `SELECT s.link_domain AS domain, s.link_slug AS slug, st.currency AS currency,
          SUM(COALESCE(p.amount_site_minor, 0)) AS revenue, SUM(CASE WHEN p.kind = 'charge' THEN 1 ELSE 0 END) AS payments
-       FROM payments p
-       JOIN web_sessions s ON s.id = p.credited_session_id
-       JOIN sites st ON st.id = p.site_id
+       FROM sites st
+       CROSS JOIN payments p ON p.site_id = st.id
+       CROSS JOIN web_sessions s ON s.id = p.credited_session_id
        WHERE p.test_mode = 0 AND p.occurred_at >= ?2 AND p.occurred_at < ?3
-         AND (s.link_domain || '/' || s.link_slug) IN (SELECT value FROM json_each(?1))
+         AND (s.link_domain, s.link_slug) IN (SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?1))
        GROUP BY s.link_domain, s.link_slug, st.currency`,
     )
-    .bind(JSON.stringify(links.map((l) => `${l.domain}/${l.slug}`)), since, until)
+    .bind(JSON.stringify(links.map((l) => [l.domain, l.slug])), since, until)
     .all<{ domain: string; slug: string; currency: string; revenue: number; payments: number }>();
   return results.map((r) => ({ ...r, revenue: Number(r.revenue ?? 0), payments: Number(r.payments ?? 0) }));
 }

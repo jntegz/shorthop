@@ -364,6 +364,30 @@ describe("Workers Free: at most 45 subrequests per invocation", () => {
     expect(c.count(), c.calls.join("\n")).toBeLessThanOrEqual(FREE_MAX);
   });
 
+  it("matches payments again, for a site and for a visitor a server names, however many are waiting", async () => {
+    const now = nowSec();
+    const site = await (await call(`${API}/sites`, json({ name: "Shop", domains: ["shop.example.com"] }))).json<{ id: string }>();
+    const twenty = JSON.stringify(Array.from({ length: 20 }, (_, i) => i));
+    // Every way to match is tried before the email finds the buyer.
+    await env.DB.batch([
+      env.DB
+        .prepare(
+          `INSERT INTO payments (id, site_id, provider, kind, occurred_at, amount_minor, currency, email, order_ref, ref, customer_id, subscription_id, created_at)
+           SELECT 'stripe:charge:' || value, ?1, 'stripe', 'charge', ?2 - value * 86400, 1000, 'USD', 'buyer@example.com', 'order' || value, 'sess' || value || 'unknown', 'cus' || value, 'sub' || value, ?2 FROM json_each(?3)`,
+        )
+        .bind(site.id, now, twenty),
+      env.DB.prepare("INSERT INTO web_sessions (id, site_id, visitor_id, started_at, last_seen_at) VALUES ('sessbuyer00001', ?1, 'buyer', ?2, ?2)").bind(site.id, now - 80 * 86400),
+    ]);
+    vi.stubGlobal("fetch", async () => Response.json({ date: utcDate(new Date()), rates: { USD: 1.1, GBP: 0.85 } }));
+    const named = counting();
+    expect((await call(`${API}/sites/${site.id}/identify`, json({ visitorId: "buyer", email: "buyer@example.com" }), named.env)).status).toBe(200);
+    expect(named.count(), named.calls.join("\n")).toBeLessThanOrEqual(FREE_MAX);
+    const again = counting();
+    const res = await call(`${API}/sites/${site.id}/rematch`, json({}), again.env);
+    expect(await res.json()).toMatchObject({ tried: FREE.rematchNow, matched: FREE.rematchNow, more: true });
+    expect(again.count(), again.calls.join("\n")).toBeLessThanOrEqual(FREE_MAX);
+  });
+
   it("changes a site's currency and attribution over months of payments", async () => {
     const days = 60;
     const site = await (await call(`${API}/sites`, json({ name: "Shop", domains: ["shop.example.com"], currency: "USD", idMode: "persistent" }))).json<{ id: string }>();

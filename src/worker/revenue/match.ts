@@ -140,13 +140,18 @@ export async function findMatch(db: D1Database, p: PaymentRow, opts: { serverEma
   }
 
   if (p.subscription_id || p.customer_id) {
+    // An erased payment has no visitor left to give. The match is only as sure as the one it copies.
+    const matched = `SELECT session_id, visitor_id, confidence, proves_identity FROM payments
+         WHERE site_id = ?1 AND provider = ?2 AND kind = 'charge' AND session_id IS NOT NULL AND visitor_id IS NOT NULL AND personal_cleared_at IS NULL AND id != ?3`;
     const prior = await db
       .prepare(
-        // An erased payment has no visitor left to give. The match is only as sure as the one it copies.
-        `SELECT session_id, visitor_id, confidence, proves_identity FROM payments
-         WHERE site_id = ?1 AND provider = ?2 AND kind = 'charge' AND session_id IS NOT NULL AND visitor_id IS NOT NULL AND personal_cleared_at IS NULL AND id != ?3
-           AND ((?4 IS NOT NULL AND subscription_id = ?4) OR (?5 IS NOT NULL AND customer_id = ?5))
-         ORDER BY (subscription_id = ?4) DESC, occurred_at ASC LIMIT 1`,
+        // The subscription's first, then the customer's (for a subscription, their others before single purchases):
+        // one look per index, as an OR would read all the site's payments.
+        `SELECT * FROM (
+           SELECT * FROM (${matched} AND subscription_id = ?4 ORDER BY +occurred_at LIMIT 1)
+           UNION ALL
+           SELECT * FROM (${matched} AND customer_id = ?5 ORDER BY (?4 IS NOT NULL AND subscription_id IS NULL), +occurred_at LIMIT 1)
+         ) LIMIT 1`,
       )
       .bind(p.site_id, p.provider, p.id, p.subscription_id, p.customer_id)
       .first<{ session_id: string; visitor_id: string; confidence: Match["confidence"] | null; proves_identity: number }>();
@@ -176,10 +181,11 @@ export async function findMatch(db: D1Database, p: PaymentRow, opts: { serverEma
   if (p.email) {
     const who = await db
       .prepare(
-        `SELECT s.id, s.visitor_id, v.trust FROM web_visitors v JOIN web_sessions s ON s.site_id = v.site_id AND s.visitor_id = v.id
-         WHERE v.site_id = ?1 AND v.email = ?2 AND s.started_at <= ?3 + 60
-           AND (v.trust = 'server' OR (?4 = 0 AND s.started_at >= ?3 - ${BROWSER_EMAIL_WINDOW_SEC}))
-         ORDER BY (v.trust = 'server') DESC, s.started_at DESC LIMIT 1`,
+        // From the email to its visitors to their visits. Left to itself, SQLite reads all the site's visits up to then (CROSS JOIN fixes the order, + the index).
+        `SELECT s.id, s.visitor_id, v.trust FROM web_visitors v CROSS JOIN web_sessions s ON s.site_id = v.site_id AND s.visitor_id = v.id
+         WHERE v.site_id = ?1 AND v.email = ?2 AND +s.started_at <= ?3 + 60
+           AND (v.trust = 'server' OR (?4 = 0 AND +s.started_at >= ?3 - ${BROWSER_EMAIL_WINDOW_SEC}))
+         ORDER BY (v.trust = 'server') DESC, +s.started_at DESC LIMIT 1`,
       )
       .bind(p.site_id, p.email, p.occurred_at, opts.serverEmailsOnly ? 1 : 0)
       .first<{ id: string; visitor_id: string; trust: string }>();
@@ -191,7 +197,7 @@ export async function findMatch(db: D1Database, p: PaymentRow, opts: { serverEma
     .prepare(
       `SELECT s.id, s.visitor_id FROM web_sessions s
        WHERE s.site_id = ?1 AND s.checkout_at BETWEEN ?2 AND ?3
-         AND NOT EXISTS (SELECT 1 FROM payments o WHERE o.session_id = s.id AND o.kind = 'charge' AND o.id != ?4
+         AND NOT EXISTS (SELECT 1 FROM payments o WHERE o.site_id = ?1 AND o.session_id = s.id AND o.kind = 'charge' AND o.id != ?4
                          AND o.occurred_at BETWEEN ?2 AND ?3 + ${TIMING_WINDOW_SEC})
        LIMIT 3`,
     )
@@ -277,15 +283,15 @@ const REMATCH_MAX_AGE_SEC = 90 * 86400;
 // its turn however many never match. Newest first among equals.
 const RETRY_ORDER = "ORDER BY last_match_at IS NOT NULL, last_match_at, occurred_at DESC";
 
-/** Tries again for a site's unmatched charges. */
-export async function rematchSite(db: D1Database, site: SiteDTO, limit: number): Promise<{ tried: number; matched: number }> {
+/** Tries again for a site's unmatched charges; with `email`, only for those made with it. `more`: the limit was reached, and the next call goes on with others. */
+export async function rematchSite(db: D1Database, site: SiteDTO, limit: number, email?: string): Promise<{ tried: number; matched: number; more: boolean }> {
   const { results } = await db
-    .prepare(`SELECT ${PAYMENT_COLS} FROM payments WHERE site_id = ?1 AND kind = 'charge' AND session_id IS NULL AND personal_cleared_at IS NULL AND occurred_at >= ?3 ${RETRY_ORDER} LIMIT ?2`)
-    .bind(site.id, limit, nowSec() - REMATCH_MAX_AGE_SEC)
+    .prepare(`SELECT ${PAYMENT_COLS} FROM payments WHERE site_id = ?1 AND kind = 'charge' AND session_id IS NULL AND personal_cleared_at IS NULL AND occurred_at >= ?3 AND (?4 IS NULL OR email = ?4) ${RETRY_ORDER} LIMIT ?2`)
+    .bind(site.id, limit, nowSec() - REMATCH_MAX_AGE_SEC, email ?? null)
     .all<PaymentRow>();
   let matched = 0;
   for (const p of results) if (await tryMatch(db, site, p)) matched++;
-  return { tried: results.length, matched };
+  return { tried: results.length, matched, more: results.length === limit };
 }
 
 /** The daily retry across every site, within one budget. */

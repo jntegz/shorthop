@@ -31,6 +31,7 @@ import { runRollup, type RollupResult } from "./rollup";
 import { checkNowPruneStmt, getCheckSettings, runLinkChecks } from "./link-check";
 import { pruneApiKeys } from "./users";
 import { checkMilestones, deliver, pruneDeliveries } from "./webhooks";
+import { LINK_KEEP_SEC } from "./revenue/ingest";
 import { loginConfig, plainAdminPassword, pruneLoginState } from "./session";
 import { anomalyCounts } from "./revenue/anomalies";
 import { refreshFx } from "./revenue/fx";
@@ -835,7 +836,7 @@ export async function scheduledRevenue(env: Env): Promise<void> {
  * Accepted webhook events are remembered 400 days: providers retry for 3 at
  * most, but some sign without a timestamp, so a delivery captured earlier must
  * still be known when it's sent again. Return-page claims and checkout-link
- * clicks are kept 90.
+ * clicks are kept 90, and links to a charge that never came 30.
  */
 async function prunePaymentEvents(db: D1Database, now: number): Promise<void> {
   await db.batch([
@@ -843,5 +844,6 @@ async function prunePaymentEvents(db: D1Database, now: number): Promise<void> {
     db.prepare("DELETE FROM payment_claims WHERE claimed_at < ?1").bind(now - 90 * 86400),
     // Checkout-link clicks wait 90 days for their payment, like return-page claims.
     db.prepare("DELETE FROM link_clicks WHERE clicked_at < ?1").bind(now - 90 * 86400),
+    db.prepare("DELETE FROM payment_links WHERE created_at < ?1").bind(now - LINK_KEEP_SEC),
   ]);
 }

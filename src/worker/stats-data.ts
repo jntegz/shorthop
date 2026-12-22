@@ -121,12 +121,17 @@ type Link = { domain: string; slug: string };
 /** One link, several (a campaign report), or every link when undefined. */
 type Scope = Link | readonly Link[] | undefined;
 
-/** The D1 condition for a scope, with its values bound from ?3. */
-function scopeSql(scope: Scope): { sql: string; binds: string[] } {
-  if (scope === undefined) return { sql: "", binds: [] };
-  if (Array.isArray(scope)) return { sql: " AND (domain || '/' || slug) IN (SELECT value FROM json_each(?3))", binds: [JSON.stringify(scope.map((l) => `${l.domain}/${l.slug}`))] };
+/**
+ * The D1 condition for a scope, with its values bound from ?3, and the one for
+ * the daily totals. Limited to certain links, the + keeps SQLite on those
+ * links' rows (daily_dims_slug) instead of every link's totals (daily_dims_dim).
+ */
+function scopeSql(scope: Scope): { sql: string; total: string; binds: string[] } {
+  if (scope === undefined) return { sql: "", total: "dim = 'total'", binds: [] };
+  const total = "+dim = 'total'";
+  if (Array.isArray(scope)) return { sql: " AND (domain, slug) IN (SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?3))", total, binds: [JSON.stringify(scope.map((l) => [l.domain, l.slug]))] };
   const one = scope as Link;
-  return { sql: " AND domain = ?3 AND slug = ?4", binds: [one.domain, one.slug] };
+  return { sql: " AND domain = ?3 AND slug = ?4", total, binds: [one.domain, one.slug] };
 }
 
 function aeFilter(scope: Scope): LinkFilter | undefined {
@@ -139,36 +144,28 @@ async function addD1(env: Env, agg: Aggregate, w: Windows, link: Scope, withDims
   const scoped = scopeSql(link);
   const slugSql = scoped.sql;
   const bind = (s: D1PreparedStatement) => s.bind(w.d1!.from, w.d1!.to, ...scoped.binds);
-  const stmts = [
-    bind(
-      env.DB.prepare(
-        `SELECT date, SUM(clicks) AS clicks, SUM(uniques) AS uniques, SUM(bots) AS bots FROM daily_dims
-         WHERE dim = 'total' AND date BETWEEN ?1 AND ?2${slugSql} GROUP BY date`,
-      ),
-    ),
+  const [combos, dims] = await env.DB.batch<Record<string, string | number>>([
     bind(
       env.DB.prepare(
         `SELECT country, device, source, SUM(clicks) AS clicks, SUM(bots) AS bots FROM daily_stats
          WHERE date BETWEEN ?1 AND ?2${slugSql} GROUP BY country, device, source`,
       ),
     ),
-  ];
-  if (withDims) {
-    stmts.push(
-      bind(
-        env.DB.prepare(
-          `SELECT dim, value, SUM(clicks) AS clicks, SUM(bots) AS bots FROM daily_dims
-           WHERE dim NOT IN ('total', 'miss') AND date BETWEEN ?1 AND ?2${slugSql} GROUP BY dim, value`,
-        ),
+    // The daily totals come with the breakdowns, whose rows they are stored between: a query of their own would read them all again.
+    bind(
+      env.DB.prepare(
+        `SELECT dim, CASE WHEN dim = 'total' THEN date ELSE value END AS value, SUM(clicks) AS clicks, SUM(uniques) AS uniques, SUM(bots) AS bots FROM daily_dims
+         WHERE ${withDims ? "dim != 'miss'" : scoped.total} AND date BETWEEN ?1 AND ?2${slugSql} GROUP BY 1, 2`,
       ),
-    );
-  }
-  const [series, combos, dims] = await env.DB.batch<Record<string, string | number>>(stmts);
-  for (const r of series?.results ?? []) agg.addSeries(String(r.date), Number(r.clicks), Number(r.uniques), Number(r.bots));
+    ),
+  ]);
   for (const r of combos?.results ?? []) {
     for (const d of COMBO_DIMS) agg.addDim(d, String(r[d] ?? ""), Number(r.clicks), Number(r.bots));
   }
-  for (const r of dims?.results ?? []) agg.addDim(r.dim as Dim, String(r.value ?? ""), Number(r.clicks), Number(r.bots));
+  for (const r of dims?.results ?? []) {
+    if (r.dim === "total") agg.addSeries(String(r.value), Number(r.clicks), Number(r.uniques), Number(r.bots));
+    else agg.addDim(r.dim as Dim, String(r.value ?? ""), Number(r.clicks), Number(r.bots));
+  }
 }
 
 async function addAE(env: Env, agg: Aggregate, w: Windows, link: Scope, withDims: boolean) {
@@ -209,7 +206,7 @@ async function comparison(env: Env, period: Period, from: string, series: Series
   const scoped = scopeSql(link);
   const { results } = await env.DB.prepare(
     `SELECT date, SUM(clicks) AS clicks, SUM(uniques) AS uniques, SUM(bots) AS bots FROM daily_dims
-     WHERE dim = 'total' AND date BETWEEN ?1 AND ?2${scoped.sql} GROUP BY date`,
+     WHERE ${scoped.total} AND date BETWEEN ?1 AND ?2${scoped.sql} GROUP BY date`,
   )
     .bind(prevFrom, prevTo, ...scoped.binds)
     .all<SeriesPoint>();
@@ -265,7 +262,7 @@ export async function multiLinkStats(env: Env, links: readonly Link[], period: P
     if (!w.d1 || !links.length) return;
     const { results } = await env.DB.prepare(
       `SELECT domain, slug, SUM(clicks) AS clicks, SUM(uniques) AS uniques, SUM(bots) AS bots FROM daily_dims
-       WHERE dim = 'total' AND date BETWEEN ?1 AND ?2${scoped.sql} GROUP BY domain, slug`,
+       WHERE ${scoped.total} AND date BETWEEN ?1 AND ?2${scoped.sql} GROUP BY domain, slug`,
     )
       .bind(w.d1.from, w.d1.to, ...scoped.binds)
       .all<{ domain: string; slug: string; clicks: number; uniques: number; bots: number }>();
