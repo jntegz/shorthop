@@ -58,6 +58,8 @@ export interface ProviderInfo {
   settings: ProviderSetting[];
   /** Past payments can be imported through the API. */
   importable: boolean;
+  /** What such an import can't bring in, said next to its button. */
+  importLeavesOut?: string;
   docs: string;
 }
 
@@ -71,6 +73,7 @@ export const PROVIDER_INFO: Record<Provider, ProviderInfo> = {
     apiKey: { label: "Restricted API key", hint: "Developers → API keys → Create restricted key: Read for Checkout Sessions, Invoices and Charges.", use: "Needed to import past payments. With it, a refund or dispute also finds its invoice when the invoice_payment.paid event was missed.", required: false, suggestedName: "STRIPE_API_KEY" },
     settings: [],
     importable: true,
+    importLeavesOut: "Disputes from before aren't included.",
     docs: "https://docs.stripe.com/webhooks",
   },
   paddle: {
@@ -82,6 +85,7 @@ export const PROVIDER_INFO: Record<Provider, ProviderInfo> = {
     apiKey: { label: "API key", hint: "Developer tools → Authentication → API keys, with customer.read and transaction.read.", use: "Paddle webhooks don't carry the buyer's email; with a key it's looked up, and past payments can be imported.", required: false, suggestedName: "PADDLE_API_KEY" },
     settings: [],
     importable: true,
+    importLeavesOut: "Refunds and chargebacks from before aren't included.",
     docs: "https://developer.paddle.com/webhooks/overview",
   },
   lemonsqueezy: {
@@ -93,17 +97,19 @@ export const PROVIDER_INFO: Record<Provider, ProviderInfo> = {
     apiKey: { label: "API key", hint: "Settings → API → +.", use: "Only needed to import past orders.", required: false, suggestedName: "LEMONSQUEEZY_API_KEY" },
     settings: [],
     importable: true,
+    importLeavesOut: "Only orders and their refunds are included, not subscription renewals.",
     docs: "https://docs.lemonsqueezy.com/help/webhooks",
   },
   dodo: {
     label: "Dodo Payments",
     checkout: "Checkout links get metadata_sh_ref from the script, and from a short link that points straight at one. API checkouts: metadata: { sh_ref }.",
     where: "Developer → Webhooks → Add endpoint",
-    events: ["payment.succeeded", "refund.succeeded", "dispute.opened", "dispute.won", "subscription.active", "subscription.renewed", "subscription.cancelled", "subscription.expired", "subscription.on_hold"],
+    events: ["payment.succeeded", "refund.succeeded", "dispute.opened", "dispute.won", "dispute.cancelled", "subscription.active", "subscription.renewed", "subscription.cancelled", "subscription.expired", "subscription.on_hold"],
     webhookSecret: { label: "Signing key", hint: "Developer → Webhooks → your endpoint → Signing Key.", prefix: "whsec_", suggestedName: "DODO_WEBHOOK_SECRET" },
     apiKey: { label: "API key", hint: "Developer → API Keys (live mode).", use: "Only needed to import past payments.", required: false, suggestedName: "DODO_API_KEY" },
     settings: [],
     importable: true,
+    importLeavesOut: "Disputes from before aren't included.",
     docs: "https://docs.dodopayments.com/developer-resources/webhooks",
   },
   creem: {
@@ -115,6 +121,7 @@ export const PROVIDER_INFO: Record<Provider, ProviderInfo> = {
     apiKey: { label: "API key", hint: "Developers → API keys.", use: "Gives exact amounts for renewals and imports past payments.", required: false, suggestedName: "CREEM_API_KEY" },
     settings: [{ key: "test", label: "Test mode", hint: "Use Creem's test API (test-api.creem.io) with a test key.", required: false, toggle: true }],
     importable: true,
+    importLeavesOut: "Chargebacks from before aren't included.",
     docs: "https://docs.creem.io/code/webhooks",
   },
   gumroad: {
@@ -127,6 +134,7 @@ export const PROVIDER_INFO: Record<Provider, ProviderInfo> = {
     apiKey: { label: "Access token", hint: "Settings → Advanced → Applications → create an application → Generate access token.", use: "Confirms each ping with Gumroad, which doesn't sign them, and stores the sale as Gumroad reports it. Needs the view_sales scope. Imports past sales too. Without it, Gumroad payments are labelled unverified.", required: false, suggestedName: "GUMROAD_ACCESS_TOKEN" },
     settings: [],
     importable: true,
+    importLeavesOut: "Partial refunds of sales in a currency other than US dollars aren't included.",
     docs: "https://gumroad.com/ping",
   },
   fastspring: {
@@ -138,6 +146,7 @@ export const PROVIDER_INFO: Record<Provider, ProviderInfo> = {
     apiKey: { label: "API password", hint: "Developer Tools → APIs → API Credentials → Create (gives a username and a password).", use: "With the API username, imports past orders.", required: false, suggestedName: "FASTSPRING_API_PASSWORD" },
     settings: [{ key: "username", label: "API username", hint: "The username shown with the API credentials.", required: false }],
     importable: true,
+    importLeavesOut: "Refunds and chargebacks from before aren't included.",
     docs: "https://developer.fastspring.com/reference/webhooks",
   },
   paypal: {
@@ -890,14 +899,19 @@ export interface PrivacyRequestDTO {
 
 // ---- Money ----------------------------------------------------------------------------
 
-/** Minor units per major unit for a currency (JPY 1, USD 100, KWD 1000). */
+// Currencies without the usual two decimals (ISO 4217; MGA as payment providers count it, in whole ariary).
+const NO_DECIMALS: ReadonlySet<string> = new Set(["BIF", "CLP", "DJF", "GNF", "ISK", "JPY", "KMF", "KRW", "MGA", "PYG", "RWF", "UGX", "UYI", "VND", "VUV", "XAF", "XOF", "XPF"]);
+const THREE_DECIMALS: ReadonlySet<string> = new Set(["BHD", "IQD", "JOD", "KWD", "LYD", "OMR", "TND"]);
+
+/**
+ * Minor units per major unit for a currency (JPY 1, USD 100, KWD 1000): the
+ * unit stored amounts are in. A fixed table on purpose. Intl.NumberFormat says
+ * how many decimals to show, which is not the same (it gives HUF, IDR, COP and
+ * PKR none, while providers count them in hundredths) and changes with the
+ * runtime's version, which would change what stored amounts are worth.
+ */
 export function minorFactor(currency: string): number {
-  try {
-    const digits = new Intl.NumberFormat("en", { style: "currency", currency }).resolvedOptions().maximumFractionDigits ?? 2;
-    return 10 ** digits;
-  } catch {
-    return 100;
-  }
+  return NO_DECIMALS.has(currency) ? 1 : THREE_DECIMALS.has(currency) ? 1000 : 100;
 }
 
 /** `locale` undefined: the viewer's own; emails pass "en-US" so they read the same everywhere. */

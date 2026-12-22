@@ -111,7 +111,8 @@ export async function createSite(db: D1Database, input: Required<CreateSiteInput
   return (await getSite(db, id))!;
 }
 
-export async function updateSite(db: D1Database, id: string, input: UpdateSiteInput): Promise<SiteDTO | null> {
+/** Saves a site's settings. `also` runs in the same transaction: what has to change together with them. */
+export async function updateSite(db: D1Database, id: string, input: UpdateSiteInput, also: D1PreparedStatement[] = []): Promise<SiteDTO | null> {
   const sets: string[] = [];
   const values: unknown[] = [];
   const set = (col: string, v: unknown) => {
@@ -137,9 +138,9 @@ export async function updateSite(db: D1Database, id: string, input: UpdateSiteIn
   if (input.customerRetentionMonths !== undefined) set("customer_retention_months", input.customerRetentionMonths);
   set("updated_at", nowSec());
   values.push(id);
-  const res = await db.prepare(`UPDATE sites SET ${sets.join(", ")} WHERE id = ?${values.length}`).bind(...values).run();
+  const results = await db.batch([...also, db.prepare(`UPDATE sites SET ${sets.join(", ")} WHERE id = ?${values.length}`).bind(...values)]);
   resetSiteCaches();
-  return res.meta.changes ? getSite(db, id) : null;
+  return results.at(-1)?.meta.changes ? getSite(db, id) : null;
 }
 
 /** Deletes the site and everything recorded for it. */

@@ -45,8 +45,8 @@ import { configuredDomains, domainsOf } from "../domains";
 import { csv, validate, type AppEnv } from "../hono";
 import { actorLabel } from "../users";
 import { unverifiedCount } from "../revenue/anomalies";
-import { recreditSite } from "../revenue/attribute";
-import { reconvertSite, refreshFx, unconvertedCount } from "../revenue/fx";
+import { recreditStmts } from "../revenue/attribute";
+import { reconvertStmts, refreshFx, unconvertedCount } from "../revenue/fx";
 import { planLimits } from "../plan";
 import { importPage } from "../revenue/backfill";
 import { checkConnection, connectionChanges, connectionDTO, connectionSecrets, connectionView, settingsOf } from "../revenue/connections";
@@ -190,14 +190,23 @@ export const sitesApi = new Hono<AppEnv>()
     }
     const before = await getSite(c.env.DB, id);
     if (!before) return c.json({ error: "Site not found" }, 404);
-    const site = await updateSite(c.env.DB, id, input);
+    // Revenue follows the new currency and the new attribution rules, in the same transaction as the settings:
+    // a change that fails leaves both as they were.
+    const after = {
+      ...before,
+      currency: input.currency ?? before.currency,
+      attributionModel: input.attributionModel ?? before.attributionModel,
+      lookbackDays: input.lookbackDays ?? before.lookbackDays,
+    };
+    const revenue = [
+      ...(after.currency !== before.currency ? await reconvertStmts(c.env.DB, id, after.currency) : []),
+      ...(after.attributionModel !== before.attributionModel || after.lookbackDays !== before.lookbackDays ? await recreditStmts(c.env.DB, after) : []),
+    ];
+    const site = await updateSite(c.env.DB, id, input, revenue);
     if (!site) return c.json({ error: "Site not found" }, 404);
     if (site.customerRetentionMonths !== before.customerRetentionMonths) {
       console.log(JSON.stringify({ message: "customer retention changed", site: site.id, months: site.customerRetentionMonths, by: actorLabel(c.get("actor")) }));
     }
-    // Revenue follows the new currency and the new attribution rules.
-    if (site.currency !== before.currency) await reconvertSite(c.env.DB, site.id, site.currency);
-    if (site.attributionModel !== before.attributionModel || site.lookbackDays !== before.lookbackDays) await recreditSite(c.env.DB, site);
     return c.json(site);
   })
 

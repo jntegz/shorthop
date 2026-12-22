@@ -10,18 +10,45 @@
 // payment's day: their visitor id changes daily.)
 
 import type { SiteDTO } from "../../shared/sites";
+import { jsonChunks } from "../db";
+
+/** Which of a visitor's visits gets the credit, by the site's model. The + keeps SQLite on the visitor's own visits (web_sessions_site_visitor): it would rather read all of the site's in time order. */
+const CREDIT_ORDER: Record<SiteDTO["attributionModel"], string> = {
+  first_touch: "+started_at ASC",
+  last_touch: "+started_at DESC",
+  last_non_direct: "(channel != 'Direct') DESC, +started_at DESC",
+};
 
 export async function creditedSession(db: D1Database, site: SiteDTO, visitorId: string, matchedSessionId: string, occurredAt: number): Promise<string> {
-  const from = occurredAt - site.lookbackDays * 86400;
-  const order = site.attributionModel === "first_touch" ? "started_at ASC" : site.attributionModel === "last_touch" ? "started_at DESC" : "(channel != 'Direct') DESC, started_at DESC";
   const row = await db
     .prepare(
-      `SELECT id FROM web_sessions WHERE site_id = ?1 AND visitor_id = ?2 AND started_at BETWEEN ?3 AND ?4
-       ORDER BY ${order} LIMIT 1`,
+      `SELECT id FROM web_sessions WHERE site_id = ?1 AND visitor_id = ?2 AND +started_at BETWEEN ?3 AND ?4
+       ORDER BY ${CREDIT_ORDER[site.attributionModel]} LIMIT 1`,
     )
-    .bind(site.id, visitorId, from, occurredAt + 60)
+    .bind(site.id, visitorId, occurredAt - site.lookbackDays * 86400, occurredAt + 60)
     .first<{ id: string }>();
   return row?.id ?? matchedSessionId;
+}
+
+/** creditedSession for many payments with one query (a chunk each). Payments without a visit in the lookback are left out. */
+async function creditedSessions(db: D1Database, site: SiteDTO, payments: readonly { id: string; visitor_id: string; occurred_at: number }[]): Promise<Map<string, string>> {
+  const out = new Map<string, string>();
+  if (!payments.length) return out;
+  const found = await db.batch<{ id: string; session: string | null }>(
+    jsonChunks(payments.map((p) => [p.id, p.visitor_id, p.occurred_at - site.lookbackDays * 86400, p.occurred_at + 60])).map((chunk) =>
+      db
+        .prepare(
+          `SELECT json_extract(j.value, '$[0]') AS id,
+             (SELECT s.id FROM web_sessions s WHERE s.site_id = ?1 AND s.visitor_id = json_extract(j.value, '$[1]')
+                AND +s.started_at BETWEEN json_extract(j.value, '$[2]') AND json_extract(j.value, '$[3]')
+              ORDER BY ${CREDIT_ORDER[site.attributionModel]} LIMIT 1) AS session
+           FROM json_each(?2) j`,
+        )
+        .bind(site.id, chunk),
+    ),
+  );
+  for (const { results } of found) for (const r of results) if (r.session) out.set(r.id, r.session);
+  return out;
 }
 
 /** What tells whether a payment follows an earlier one (PaymentRow has them all). */
@@ -64,11 +91,15 @@ export async function inheritedCredit(db: D1Database, p: Followable, matchedBy: 
 }
 
 /**
- * After the model or the lookback changes: every matched payment is credited
+ * For a change of the model or the lookback: every matched payment is credited
  * again, oldest first, so payments that follow an earlier one (renewals) take
  * its new credit. Erased ones keep theirs: their visitor is gone.
+ *
+ * Returns the statements for the caller to run in one batch with the site's new
+ * rules, as reconvertStmts (./fx) does and for the same reasons. Three queries,
+ * however many payments there are.
  */
-export async function recreditSite(db: D1Database, site: SiteDTO, limit = 5000): Promise<number> {
+export async function recreditStmts(db: D1Database, site: SiteDTO, limit = 5000): Promise<D1PreparedStatement[]> {
   const { results } = await db
     .prepare(
       `SELECT id, site_id, provider, visitor_id, session_id, occurred_at, subscription_id, customer_id, matched_by FROM payments
@@ -77,17 +108,19 @@ export async function recreditSite(db: D1Database, site: SiteDTO, limit = 5000):
     .bind(site.id, limit)
     .all<Followable & { visitor_id: string; session_id: string; matched_by: string | null }>();
   const sourceOf = await creditSources(db, site.id, results);
-  const updates: D1PreparedStatement[] = [];
+  const payments = results.reverse().map((p) => ({ p, source: sourceOf(p, p.matched_by) }));
+  const own = await creditedSessions(db, site, payments.filter((x) => !x.source).map((x) => x.p));
   const fresh = new Map<string, string>();
-  for (const p of results.reverse()) {
-    const source = sourceOf(p, p.matched_by);
+  for (const { p, source } of payments) {
     // The source was credited again earlier in this run; one outside it (older than the limit) keeps what it has.
-    const credited = source ? (fresh.get(source.id) ?? source.credited_session_id) : await creditedSession(db, site, p.visitor_id, p.session_id, p.occurred_at);
-    fresh.set(p.id, credited);
-    updates.push(db.prepare("UPDATE payments SET credited_session_id = ?2 WHERE id = ?1 OR parent_id = ?1").bind(p.id, credited));
+    fresh.set(p.id, source ? (fresh.get(source.id) ?? source.credited_session_id) : (own.get(p.id) ?? p.session_id));
   }
-  for (let i = 0; i < updates.length; i += 200) await db.batch(updates.slice(i, i + 200));
-  return updates.length;
+  // Refunds and disputes follow their charge.
+  return jsonChunks([...fresh]).flatMap((chunk) =>
+    ["id", "parent_id"].map((column) =>
+      db.prepare(`UPDATE payments SET credited_session_id = json_extract(j.value, '$[1]') FROM json_each(?1) j WHERE payments.${column} = json_extract(j.value, '$[0]')`).bind(chunk),
+    ),
+  );
 }
 
 type Source = { id: string; provider: string; occurred_at: number; subscription_id: string | null; customer_id: string | null; credited_session_id: string };
@@ -96,8 +129,7 @@ type Source = { id: string; provider: string; occurred_at: number; subscription_
  * creditSource for many payments with one query: the site's payments these
  * can take their credit from (the same subscription, or the same customer for
  * one matched by customer), read once, then picked in memory in creditSource's
- * order. Keeps a site's recrediting within D1's queries per request, and its
- * memory to what the payments being credited can use.
+ * order. Reads only what the payments being credited can use.
  */
 async function creditSources(
   db: D1Database,

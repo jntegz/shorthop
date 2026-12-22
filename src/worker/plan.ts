@@ -51,7 +51,7 @@ export interface PlanLimits {
   purgeSweep: number;
   /** Days of exchange rates one revenue run may fetch. */
   fxDays: number;
-  /** Payments one revenue run converts (up to two rate lookups each). */
+  /** Payments one revenue run converts (one row written each; the rates come with one query). */
   fxPending: number;
   /** Unmatched payments one revenue run tries again (up to about eight D1 calls each). */
   rematchPayments: number;
@@ -74,7 +74,7 @@ export interface PlanLimits {
   reapplyRows: number;
   /** Pages of past payments one import request reads from a provider (src/worker/api/sites.ts). */
   importPages: number;
-  /** Payments on one such page: each costs up to about fourteen D1 queries (matching, currency, storing). */
+  /** Payments on one such page: each costs up to about nineteen D1 queries (matching, currency, storing). */
   importPayments: number;
 }
 
@@ -139,7 +139,8 @@ export const FREE: PlanLimits = {
   prunedUploads: 15,
   purgeSweep: 40,
   fxDays: 1,
-  fxPending: 5,
+  // One query and one batch, however many: this limits the rows, not the calls.
+  fxPending: 200,
   rematchPayments: 2,
   // 17, one more event (16) and about 17 around them (the connection, recording the event, announcing) make 50.
   webhookBatchCalls: 17,
@@ -155,9 +156,9 @@ export const FREE: PlanLimits = {
   // About 14,000 rows written a day at most, beside the visits being recorded.
   prunedVisits: 2_000,
   reapplyRows: 100,
-  // One page of three a call: an invocation may make 50 D1 queries, and the admin keeps calling with the cursor.
+  // One page of two a call: an invocation may make 50 D1 queries, and the admin keeps calling with the cursor.
   importPages: 1,
-  importPayments: 3,
+  importPayments: 2,
 };
 
 export function isPaidPlan(env: Pick<Env, "WORKERS_PLAN">): boolean {

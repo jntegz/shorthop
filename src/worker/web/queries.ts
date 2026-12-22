@@ -573,12 +573,14 @@ export async function visitorProfile(d1: D1Database, site: SiteDTO, visitorId: s
 
 export async function subscriptionStats(d1: D1Database, site: SiteDTO, w: Window): Promise<SubscriptionStatsDTO> {
   const [mrr, started, canceled, split] = await d1.batch<Record<string, number | null>>([
-    // MRR of live subscriptions; where the provider gave no price (Lemon Squeezy), the latest payment counts as a month.
+    // MRR of live subscriptions; where the provider gave no price (Lemon Squeezy, a tiered price), the latest payment stands in,
+    // spread over its interval when that is known. The + makes SQLite look it up by subscription: by time it reads all the site's payments.
     d1
       .prepare(
         `SELECT COUNT(*) AS active, SUM(COALESCE(sub.mrr_site_minor,
-           (SELECT p.amount_site_minor FROM payments p WHERE p.site_id = sub.site_id AND p.provider = sub.provider AND p.kind = 'charge'
-              AND p.subscription_id = substr(sub.id, length(sub.provider) + 2) ORDER BY p.occurred_at DESC LIMIT 1), 0)) AS mrr
+           CAST(ROUND((SELECT p.amount_site_minor FROM payments p WHERE p.site_id = sub.site_id AND p.provider = sub.provider AND p.kind = 'charge'
+              AND p.subscription_id = substr(sub.id, length(sub.provider) + 2) ORDER BY +p.occurred_at DESC LIMIT 1)
+            * CASE sub.interval_unit WHEN 'day' THEN 30.44 WHEN 'week' THEN 4.345 WHEN 'year' THEN 1.0 / 12 ELSE 1 END / MAX(1, sub.interval_count)) AS INTEGER), 0)) AS mrr
          FROM subscriptions sub WHERE sub.site_id = ?1 AND sub.status IN ('active', 'past_due')`,
       )
       .bind(site.id),

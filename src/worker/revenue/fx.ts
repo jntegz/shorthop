@@ -7,7 +7,9 @@
 // amount, counts as 0 in the site's totals, and the overview says how many.
 
 import { FX_CURRENCIES, minorFactor } from "../../shared/sites";
+import { jsonChunks } from "../db";
 import { noteAnomaly } from "./anomalies";
+import { monthlyMinor } from "./recurring";
 
 const FX_API = "https://api.frankfurter.dev/v1";
 /** Units per EUR no currency comes near, either way: a value outside is not a rate and isn't stored. */
@@ -35,14 +37,36 @@ async function eurRate(db: D1Database, currency: string, date: string, cache?: R
   return row?.rate ?? null;
 }
 
-/** A subscription's price per month, in its own minor units. */
-export function monthlyMinor(amountMinor: number, unit: "day" | "week" | "month" | "year", count: number): number {
-  const perMonth = { day: 30.44, week: 4.345, month: 1, year: 1 / 12 }[unit] / Math.max(1, count || 1);
-  return Math.round(amountMinor * perMonth);
-}
-
 /** Rates already looked up during one job, so converting many payments doesn't repeat queries. */
 export type RateCache = Map<string, number | null>;
+
+/**
+ * Loads the rates of these currencies and days at once, as eurRate would find
+ * them one by one, so a job over many payments makes one query instead of one
+ * or two for each day it covers.
+ */
+async function loadRates(db: D1Database, pairs: Iterable<readonly [currency: string, day: string]>, cache: RateCache = new Map()): Promise<RateCache> {
+  const wanted = new Map<string, [currency: string, day: string, from: string]>();
+  for (const [currency, day] of pairs) {
+    const key = `${currency}|${day}`;
+    if (currency !== "EUR" && !cache.has(key)) wanted.set(key, [currency, day, addDays(day, -LOOKBACK_DAYS)]);
+  }
+  if (!wanted.size) return cache;
+  const found = await db.batch<{ currency: string; day: string; rate: number | null }>(
+    jsonChunks([...wanted.values()]).map((chunk) =>
+      db
+        .prepare(
+          `SELECT json_extract(j.value, '$[0]') AS currency, json_extract(j.value, '$[1]') AS day,
+             (SELECT r.rate FROM fx_rates r WHERE r.currency = json_extract(j.value, '$[0]') AND r.date <= json_extract(j.value, '$[1]') AND r.date >= json_extract(j.value, '$[2]')
+              ORDER BY r.date DESC LIMIT 1) AS rate
+           FROM json_each(?1) j`,
+        )
+        .bind(chunk),
+    ),
+  );
+  for (const { results } of found) for (const r of results) cache.set(`${r.currency}|${r.day}`, r.rate);
+  return cache;
+}
 
 /** An amount in another currency's minor units, or null when a rate is missing. */
 export async function convert(db: D1Database, amountMinor: number, from: string, to: string, date: string, cache?: RateCache): Promise<number | null> {
@@ -53,12 +77,16 @@ export async function convert(db: D1Database, amountMinor: number, from: string,
   return Math.round((major / rf) * rt * minorFactor(to));
 }
 
+const PUBLISHED: ReadonlySet<string> = new Set(FX_CURRENCIES);
+
 /**
  * Converts, fetching the day's rates first when they aren't stored yet (a new
  * install, or a currency seen for the first time). A failed fetch leaves the
- * amount for the daily job.
+ * amount for the daily job. A currency without published rates isn't worth
+ * asking for: no fetch could bring one.
  */
 export async function convertNow(db: D1Database, amountMinor: number, from: string, to: string, date: string): Promise<number | null> {
+  if (from !== to && !(PUBLISHED.has(from) && PUBLISHED.has(to))) return null;
   const first = await convert(db, amountMinor, from, to, date);
   if (first !== null) return first;
   try {
@@ -105,17 +133,6 @@ async function reportRateJumps(db: D1Database, date: string, rates: [string, num
 const convertible = (n: number, a = "p") => `(${a}.currency = s.currency OR (${a}.currency IN (SELECT value FROM json_each(?${n})) AND s.currency IN (SELECT value FROM json_each(?${n}))))`;
 const FX_JSON = JSON.stringify(FX_CURRENCIES);
 
-/** Does every one of these currencies have a rate on the day, or in the days before it that count for it? */
-async function ratesKnown(db: D1Database, currencies: string[], day: string): Promise<boolean> {
-  const needed = currencies.filter((c) => c !== "EUR");
-  if (!needed.length) return true;
-  const row = await db
-    .prepare("SELECT COUNT(DISTINCT currency) AS n FROM fx_rates WHERE date <= ?1 AND date >= ?2 AND currency IN (SELECT value FROM json_each(?3))")
-    .bind(day, addDays(day, -LOOKBACK_DAYS), JSON.stringify(needed))
-    .first<{ n: number }>();
-  return (row?.n ?? 0) >= needed.length;
-}
-
 /**
  * The daily job: today's rates, the rates of days that unconverted payments
  * need (a few days per run), then converts what it can. Payments wait in
@@ -147,31 +164,42 @@ export async function refreshFx(db: D1Database, maxDays = 10, siteId?: string, m
     set.add(p.currency).add(p.site_currency);
     needs.set(p.day, set);
   }
+  const pairs = [...needs].flatMap(([day, currencies]) => [...currencies].map((c) => [c, day] as const));
+  let cache = await loadRates(db, pairs);
   let fetched = 0;
   for (const [day, currencies] of needs) {
     if (fetched >= maxDays) break;
-    if (await ratesKnown(db, [...currencies], day)) continue;
+    if ([...currencies].every((c) => c === "EUR" || cache.get(`${c}|${day}`) != null)) continue;
     try {
       await fetchRates(db, day);
     } catch (err) {
       console.error(JSON.stringify({ message: "fx rates fetch failed", day, error: String(err) }));
     }
     fetched++;
+    // What was missing is looked up again: one day's rates also count for the days after it.
+    cache = await loadRates(db, pairs, new Map([...cache].filter(([, rate]) => rate !== null)));
   }
-  const now = Math.floor(Date.now() / 1000);
-  const updates: D1PreparedStatement[] = [];
-  const cache: RateCache = new Map();
-  let converted = 0;
+  const done: [id: string, amount: number][] = [];
+  const waiting: string[] = [];
   for (const p of pending) {
     const amount = await convert(db, p.amount_minor, p.currency, p.site_currency, p.day, cache);
-    if (amount !== null) converted++;
-    // Still waiting: to the back of the queue.
-    updates.push(amount !== null ? db.prepare("UPDATE payments SET amount_site_minor = ?1, fx_tried_at = NULL WHERE id = ?2").bind(amount, p.id) : db.prepare("UPDATE payments SET fx_tried_at = ?1 WHERE id = ?2").bind(now, p.id));
+    if (amount === null) waiting.push(p.id);
+    else done.push([p.id, amount]);
   }
-  for (let i = 0; i < updates.length; i += 200) await db.batch(updates.slice(i, i + 200));
+  if (pending.length) {
+    await db.batch([
+      ...jsonChunks(done).map((chunk) => db.prepare(SET_AMOUNTS).bind(chunk)),
+      // Still waiting: to the back of the queue.
+      db.prepare("UPDATE payments SET fx_tried_at = ?1 WHERE id IN (SELECT value FROM json_each(?2))").bind(Math.floor(Date.now() / 1000), JSON.stringify(waiting)),
+    ]);
+  }
   await convertSubscriptions(db, siteId);
-  return { converted };
+  return { converted: done.length };
 }
+
+/** Amounts in the site's currency, for a JSON list of [payment id, amount or null]. */
+const SET_AMOUNTS = `UPDATE payments SET amount_site_minor = json_extract(j.value, '$[1]'), fx_tried_at = NULL
+  FROM json_each(?1) j WHERE payments.id = json_extract(j.value, '$[0]')`;
 
 /** Monthly values still waiting for a rate (a subscription stored, or a site's currency changed, before it was known). */
 async function convertSubscriptions(db: D1Database, siteId?: string, limit = 200): Promise<void> {
@@ -187,7 +215,7 @@ async function convertSubscriptions(db: D1Database, siteId?: string, limit = 200
     .bind(siteId ?? null, limit, FX_JSON)
     .all<SubscriptionPrice & { site_currency: string }>();
   const updates = await subscriptionUpdates(db, results, (b) => b.site_currency, true);
-  for (let i = 0; i < updates.length; i += 200) await db.batch(updates.slice(i, i + 200));
+  if (updates.length) await db.batch(updates);
 }
 
 interface SubscriptionPrice {
@@ -201,45 +229,56 @@ interface SubscriptionPrice {
 /** Statements that set each subscription's monthly value in a site currency, at today's rate (as when it is stored). */
 async function subscriptionUpdates<T extends SubscriptionPrice>(db: D1Database, subs: T[], currencyOf: (s: T) => string, knownOnly: boolean): Promise<D1PreparedStatement[]> {
   const today = new Date().toISOString().slice(0, 10);
-  const cache: RateCache = new Map();
-  const updates: D1PreparedStatement[] = [];
+  const cache = await loadRates(db, subs.flatMap((b) => (b.currency === currencyOf(b) ? [] : [[b.currency, today] as const, [currencyOf(b), today] as const])));
+  const values: [id: string, mrr: number | null][] = [];
   for (const b of subs) {
     const mrr = await convert(db, monthlyMinor(b.amount_minor, b.interval_unit, b.interval_count), b.currency, currencyOf(b), today, cache);
-    if (mrr === null && knownOnly) continue;
-    updates.push(db.prepare("UPDATE subscriptions SET mrr_site_minor = ?1 WHERE id = ?2").bind(mrr, b.id));
+    if (mrr !== null || !knownOnly) values.push([b.id, mrr]);
   }
-  return updates;
+  return jsonChunks(values).map((chunk) =>
+    db.prepare("UPDATE subscriptions SET mrr_site_minor = json_extract(j.value, '$[1]') FROM json_each(?1) j WHERE subscriptions.id = json_extract(j.value, '$[0]')").bind(chunk),
+  );
 }
 
 /**
- * After a site's currency changes: every payment is converted again, and so is
+ * For a change of a site's currency: every payment is converted again, and so is
  * each subscription's monthly value (MRR). What has no rate yet is left empty
  * for the daily job, never in the old currency.
+ *
+ * Returns the statements instead of running them, for the caller to put in one
+ * batch with the site's new currency: D1 runs a batch as one transaction, so the
+ * setting and the amounts change together or not at all, and a change that
+ * failed can simply be made again. Reads take a handful of queries however many
+ * payments there are (Workers Free allows 50 in one request).
  */
-export async function reconvertSite(db: D1Database, siteId: string, siteCurrency: string): Promise<void> {
+export async function reconvertStmts(db: D1Database, siteId: string, siteCurrency: string): Promise<D1PreparedStatement[]> {
+  const startedAt = Math.floor(Date.now() / 1000);
   const { results } = await db
     // What counts as 0 until it is confirmed stays at 0 (heldCharge and heldBack in src/worker/revenue/ingest.ts): a charge the
     // provider hasn't confirmed, what is taken back from it, and an unconfirmed refund or dispute of a confirmed charge or of none.
     .prepare(
-      `SELECT p.id, p.amount_minor, p.currency, date(p.occurred_at, 'unixepoch') AS day,
+      `SELECT p.id, p.amount_minor, p.currency, date(p.occurred_at, 'unixepoch') AS day, p.created_at,
          CASE WHEN p.kind = 'charge' THEN p.unverified = 1 AND p.amount_site_minor IS 0 AND p.amount_minor != 0
            ELSE (p.unverified = 1 AND COALESCE(c.unverified, 0) = 0) OR (c.unverified IS 1 AND c.amount_site_minor IS 0 AND c.amount_minor != 0) END AS held
        FROM payments p LEFT JOIN payments c ON c.id = p.parent_id WHERE p.site_id = ?1`,
     )
     .bind(siteId)
-    .all<{ id: string; amount_minor: number; currency: string; day: string; held: number }>();
-  const updates: D1PreparedStatement[] = [];
-  const cache: RateCache = new Map();
-  for (const p of results) {
-    const amount = p.held ? 0 : await convert(db, p.amount_minor, p.currency, siteCurrency, p.day, cache);
-    updates.push(db.prepare("UPDATE payments SET amount_site_minor = ?1, fx_tried_at = NULL WHERE id = ?2").bind(amount, p.id));
-  }
+    .all<{ id: string; amount_minor: number; currency: string; day: string; created_at: number; held: number }>();
+  const cache = await loadRates(db, results.flatMap((p) => (p.held || p.currency === siteCurrency ? [] : [[p.currency, p.day] as const, [siteCurrency, p.day] as const])));
+  const amounts: [id: string, amount: number | null][] = [];
+  for (const p of results) amounts.push([p.id, p.held ? 0 : await convert(db, p.amount_minor, p.currency, siteCurrency, p.day, cache)]);
   const { results: subs } = await db
     .prepare("SELECT id, amount_minor, currency, interval_unit, interval_count FROM subscriptions WHERE site_id = ?1 AND amount_minor IS NOT NULL AND currency IS NOT NULL AND interval_unit IS NOT NULL")
     .bind(siteId)
     .all<SubscriptionPrice>();
-  updates.push(...(await subscriptionUpdates(db, subs, () => siteCurrency, false)));
-  for (let i = 0; i < updates.length; i += 200) await db.batch(updates.slice(i, i + 200));
+  return [
+    ...jsonChunks(amounts).map((chunk) => db.prepare(SET_AMOUNTS).bind(chunk)),
+    // Stored after the read above, still in the old currency: left to the daily job.
+    db
+      .prepare("UPDATE payments SET amount_site_minor = NULL, fx_tried_at = NULL WHERE site_id = ?1 AND created_at >= ?2 AND amount_site_minor IS NOT 0 AND id NOT IN (SELECT value FROM json_each(?3))")
+      .bind(siteId, startedAt, JSON.stringify(results.filter((p) => p.created_at >= startedAt).map((p) => p.id))),
+    ...(await subscriptionUpdates(db, subs, () => siteCurrency, false)),
+  ];
 }
 
 /** Payments of a period that count as 0 in the site's currency: no exchange rate yet, or none exists for their currency. */

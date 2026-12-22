@@ -28,6 +28,8 @@ export interface NormalizedPayment {
   subscriptionId?: string | null;
   /** Other ids of the same payment (checkout session, order, transaction…), for matching and de-duplication. */
   refs: string[];
+  /** Ids the merchant chooses, which separate payments may share (Creem's request_id): for matching only, never to tell that two are one. */
+  looseRefs?: string[];
   /** Refunds and disputes: an id of the charge they belong to (its providerId or one of its refs). */
   parentRef?: string | null;
   /** Other ids the charge may be stored under, tried with parentRef. */
@@ -138,6 +140,8 @@ export interface AdapterContext {
   memo?: Map<string, unknown>;
   /** The event was built from the provider's own API (an import): there is nothing to confirm. */
   fromApi?: boolean;
+  /** With fromApi: what the API returned, where a webhook alone says less (Gumroad's sale). */
+  imported?: Record<string, unknown>;
 }
 
 export interface VerifyContext extends AdapterContext {

@@ -185,14 +185,15 @@ const creemPage: PageFn = async (c, since, cursor) => {
   return { events: [event], next: !older && more ? String(page + 1) : null };
 };
 
-// Gumroad: sales after a date, page by page.
+// Gumroad: sales after a date, page by page, with what was refunded or charged back since.
 const gumroadPage: PageFn = async (c, since, cursor) => {
   const url = `https://api.gumroad.com/v2/sales?access_token=${encodeURIComponent(c.apiKey)}&after=${isoDay(since)}${cursor ? `&page_key=${encodeURIComponent(cursor)}` : ""}`;
   const body = await getJson(url, {});
   const events: NormalizedEvent[] = [];
   for (const sale of arr(body.sales).map(obj)) {
-    // The shape of a ping, so the adapter reads it.
+    // The shape of a ping, so the adapter reads it, beside the sale itself.
     const ping = new URLSearchParams();
+    const context = { ...c, imported: sale };
     const set = (k: string, v: unknown) => {
       if (v !== null && v !== undefined && v !== "") ping.set(k, String(v));
     };
@@ -208,10 +209,16 @@ const gumroadPage: PageFn = async (c, since, cursor) => {
     set("product_id", sale.product_id);
     set("product_permalink", sale.product_permalink);
     set("order_number", sale.order_id);
-    events.push(await parse("gumroad", ping.toString(), c));
+    events.push(await parse("gumroad", ping.toString(), context));
+    if (sale.refunded === true || sale.partially_refunded === true) {
+      ping.set("resource_name", "refund");
+      const refund = await parse("gumroad", ping.toString(), context);
+      // A partial refund the sale doesn't state the size of (one not in dollars) is left out: it could only replace an amount a ping gave.
+      if (refund.payments.every((p) => !p.amountUnknown)) events.push(refund);
+    }
     if (sale.chargedback === true) {
       ping.set("resource_name", "dispute");
-      events.push(await parse("gumroad", ping.toString(), c));
+      events.push(await parse("gumroad", ping.toString(), context));
     }
   }
   return { events, next: str(body.next_page_key) };

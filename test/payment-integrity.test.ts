@@ -13,7 +13,7 @@ import type { ConnectionDTO, SiteDTO, SiteOverviewDTO, SitePaymentDTO } from "..
 import type { SystemHealthDTO } from "../src/shared/types";
 import { FREE } from "../src/worker/plan";
 import { bytesToBase64, bytesToHex, sign } from "../src/worker/revenue/crypto";
-import { fetchRates, reconvertSite } from "../src/worker/revenue/fx";
+import { fetchRates, reconvertStmts } from "../src/worker/revenue/fx";
 import { storePayment, storeSubscription } from "../src/worker/revenue/ingest";
 import { claimRefs } from "../src/worker/revenue/match";
 import { announcePayments } from "../src/worker/revenue/notify";
@@ -409,7 +409,7 @@ describe("Gumroad", () => {
     const told = await row<{ payload: string }>("SELECT payload FROM webhook_deliveries WHERE event_type = 'site.payment'");
     expect((JSON.parse(told!.payload) as { data: { payment: unknown } }).data.payment).toMatchObject({ unverified: true });
     // Changing the site's currency doesn't let it in either.
-    await reconvertSite(env.DB, site.id, "USD");
+    await env.DB.batch(await reconvertStmts(env.DB, site.id, "USD"));
     expect(await net()).toBe(0);
 
     // Gumroad is back: the refund is confirmed first, then the sale.
@@ -417,7 +417,7 @@ describe("Gumroad", () => {
     gumroadSales.h1 = { id: "h1", price: 9000, currency_symbol: "$", partially_refunded: true, amount_refundable_in_currency: "60.00" };
     expect((await ping(conn, { resource_name: "refund", sale_id: "h1", price: "9000", refunded: "false" })).status).toBe(200);
     expect(await net()).toBe(0);
-    await reconvertSite(env.DB, site.id, "USD");
+    await env.DB.batch(await reconvertStmts(env.DB, site.id, "USD"));
     expect(await net()).toBe(0);
     await ageEvents();
     expect((await ping(conn, { sale_id: "h1", price: "9000" })).status).toBe(200);
@@ -444,7 +444,8 @@ describe("Gumroad", () => {
     gumroadOutage = () => new Response("down", { status: 503 });
     expect((await ping(conn, { sale_id: "other", order_number: "c1", price: "1", email: "x@example.com", "url_params[sh_ref]": planted })).status).toBe(503);
     expect(await row("SELECT ref, email, session_id FROM payments WHERE id = 'gumroad:charge:c1'")).toEqual({ ref: null, email: null, session_id: null });
-    expect(await row("SELECT COUNT(*) AS n FROM payments")).toEqual({ n: 1 });
+    // Naming its id doesn't make it that sale: the ping is a sale of its own, which counts as 0 like any unconfirmed one.
+    expect(await row("SELECT amount_site_minor, unverified FROM payments WHERE id != 'gumroad:charge:c1'")).toEqual({ amount_site_minor: 0, unverified: 1 });
   });
 
   it("checks that the access token can read sales", async () => {
@@ -599,7 +600,7 @@ describe("Gumroad", () => {
       const conn = await connect(site, { provider: "gumroad", apiKey: "tok" });
       await sale(conn, "r5", { refunded: false });
       await ping(conn, { resource_name: "refund", sale_id: "r5", price: "1000" });
-      await reconvertSite(env.DB, site.id, "USD");
+      await env.DB.batch(await reconvertStmts(env.DB, site.id, "USD"));
       expect(await row("SELECT amount_site_minor FROM payments WHERE id = 'gumroad:refund:r5'")).toEqual({ amount_site_minor: 0 });
     });
 

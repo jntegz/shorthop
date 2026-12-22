@@ -364,6 +364,28 @@ describe("Workers Free: at most 45 subrequests per invocation", () => {
     expect(c.count(), c.calls.join("\n")).toBeLessThanOrEqual(FREE_MAX);
   });
 
+  it("changes a site's currency and attribution over months of payments", async () => {
+    const days = 60;
+    const site = await (await call(`${API}/sites`, json({ name: "Shop", domains: ["shop.example.com"], currency: "USD", idMode: "persistent" }))).json<{ id: string }>();
+    const now = nowSec();
+    const list = JSON.stringify(Array.from({ length: days }, (_, i) => i));
+    await env.DB.batch([
+      env.DB.prepare("INSERT OR REPLACE INTO fx_rates (date, currency, rate) SELECT date(?1 - value * 86400, 'unixepoch'), c.column1, c.column2 FROM json_each(?2), (VALUES ('USD', 1.25), ('GBP', 0.8)) c").bind(now, list),
+      env.DB.prepare("INSERT INTO web_sessions (id, site_id, visitor_id, started_at, last_seen_at) SELECT 'visit' || value, ?1, 'v' || value, ?2 - value * 86400 - 60, ?2 - value * 86400 - 60 FROM json_each(?3)").bind(site.id, now, list),
+      env.DB
+        .prepare(
+          `INSERT INTO payments (id, site_id, provider, kind, occurred_at, amount_minor, currency, amount_site_minor, session_id, visitor_id, credited_session_id, matched_by, created_at)
+           SELECT 'api:charge:' || value, ?1, 'api', 'charge', ?2 - value * 86400, 1000, 'USD', 1000, 'visit' || value, 'v' || value, 'visit' || value, 'ref', 1 FROM json_each(?3)`,
+        )
+        .bind(site.id, now, list),
+    ]);
+    const c = counting();
+    const res = await call(`${API}/sites/${site.id}`, { ...json({ currency: "GBP", attributionModel: "first_touch" }), method: "PATCH" }, c.env);
+    expect(res.status).toBe(200);
+    expect(c.count(), c.calls.join("\n")).toBeLessThanOrEqual(FREE_MAX);
+    expect(await env.DB.prepare("SELECT COUNT(*) AS n, MIN(amount_site_minor) AS low, MAX(amount_site_minor) AS high FROM payments WHERE site_id = ?").bind(site.id).first()).toEqual({ n: days, low: 640, high: 640 });
+  });
+
   it("sends the Monday digest without rolling up twice", async () => {
     const queries = mockAeSql([]);
     await env.DB.prepare("INSERT INTO settings (key, value) VALUES ('last_rolled', ?)").bind(addDays(utcDate(new Date()), -3)).run();

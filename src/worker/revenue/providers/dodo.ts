@@ -104,9 +104,10 @@ export const dodo: ProviderAdapter = {
       return out;
     }
 
-    if (type === "dispute.opened" || type === "dispute.won") {
+    // dispute.cancelled: the buyer withdrew it, so the money stays, as when it is won.
+    if (type === "dispute.opened" || type === "dispute.won" || type === "dispute.cancelled") {
       out.payments.push({
-        kind: type === "dispute.won" ? "dispute_won" : "dispute",
+        kind: type === "dispute.opened" ? "dispute" : "dispute_won",
         providerId: str(d.dispute_id) ?? "",
         occurredAt: sec(d.created_at) ?? at,
         amountMinor: Math.round(num(d.amount) ?? 0),

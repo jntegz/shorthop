@@ -2,7 +2,7 @@ import { env } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ConnectionDTO, SiteDTO, SiteOverviewDTO, SitePaymentDTO } from "../src/shared/sites";
 import { bytesToHex, sign } from "../src/worker/revenue/crypto";
-import { recreditSite } from "../src/worker/revenue/attribute";
+import { recreditStmts } from "../src/worker/revenue/attribute";
 import { refreshFx } from "../src/worker/revenue/fx";
 import { storePayment } from "../src/worker/revenue/ingest";
 import { resetPaypalTokens } from "../src/worker/revenue/providers/paypal";
@@ -324,7 +324,7 @@ describe("crediting renewals", () => {
         return typeof value === "function" ? (value as (...a: unknown[]) => unknown).bind(target) : value;
       },
     });
-    expect(await recreditSite(db, { ...site, attributionModel: "first_touch" })).toBe(3);
+    await env.DB.batch(await recreditStmts(db, { ...site, attributionModel: "first_touch" }));
     expect(selects).toHaveLength(3);
     expect((await credits()).map((c) => c[2])).toEqual(["sessGoogle000001", "sessGoogle000001", "sessGoogle000001"]);
   });

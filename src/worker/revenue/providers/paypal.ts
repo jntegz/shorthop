@@ -179,7 +179,7 @@ export const paypal: ProviderAdapter = {
         testMode,
       });
     } else if (type === "CUSTOMER.DISPUTE.CREATED" || type === "CUSTOMER.DISPUTE.RESOLVED") {
-      const won = type === "CUSTOMER.DISPUTE.RESOLVED" && /SELLER_FAVOUR/.test(str(obj(r.dispute_outcome).outcome_code) ?? "");
+      const won = type === "CUSTOMER.DISPUTE.RESOLVED" && /SELLER_FAVOUR|CANCELED_BY_BUYER/.test(str(obj(r.dispute_outcome).outcome_code) ?? "");
       if (type === "CUSTOMER.DISPUTE.RESOLVED" && !won) return out;
       const { cur, minor } = money(obj(r.dispute_amount));
       out.payments.push({

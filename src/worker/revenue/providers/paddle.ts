@@ -11,6 +11,7 @@ import { emptyEvent } from "../types";
 import { bytesToHex, hexToBytes, hmacKey, sign, TOLERANCE_SEC, verifyAny } from "../crypto";
 import { apiCheck, TEST_BODY, testContext } from "./check";
 import { arr, compact, currency, email, num, obj, parseJson, sec, str, visitRef } from "../read";
+import { recurringTotal } from "../recurring";
 
 const SUB_STATUS: Record<string, NormalizedSubscription["status"]> = {
   active: "active",
@@ -20,7 +21,6 @@ const SUB_STATUS: Record<string, NormalizedSubscription["status"]> = {
   canceled: "canceled",
 };
 
-const INTERVALS = new Set(["day", "week", "month", "year"]);
 
 /** The customer's email through the API (sandbox keys go to the sandbox). */
 async function customerEmail(apiKey: string, customerId: string): Promise<string | null> {
@@ -122,21 +122,25 @@ export const paddle: ProviderAdapter = {
     }
 
     if (type.startsWith("subscription.")) {
-      const item = obj(arr(d.items)[0]);
-      const price = obj(item.price);
-      const unitPrice = obj(price.unit_price);
+      const items = arr(d.items).map(obj);
       const cycle = obj(d.billing_cycle);
-      const unit = str(cycle.interval);
+      const total = recurringTotal(
+        items
+          // A one-time item charged along with the subscription isn't part of its monthly value.
+          .filter((item) => item.recurring !== false)
+          .map((item) => {
+            const each = num(obj(obj(item.price).unit_price).amount);
+            return { amount: each === null ? null : each * (num(item.quantity) ?? 1), unit: str(cycle.interval), count: num(cycle.frequency) ?? 1 };
+          }),
+      );
       const status = SUB_STATUS[str(d.status) ?? ""] ?? "active";
       out.subscriptions.push({
         eventAt: sec(evt.occurred_at),
         providerId: str(d.id) ?? "",
         status,
         customerId: str(d.customer_id),
-        intervalUnit: unit && INTERVALS.has(unit) ? (unit as "day" | "week" | "month" | "year") : null,
-        intervalCount: num(cycle.frequency) ?? 1,
-        amountMinor: num(unitPrice.amount) === null ? null : num(unitPrice.amount)! * (num(item.quantity) ?? 1),
-        currency: currency(d.currency_code) ?? currency(unitPrice.currency_code),
+        ...total,
+        currency: currency(d.currency_code) ?? currency(obj(obj(items[0]?.price).unit_price).currency_code),
         startedAt: sec(d.started_at) ?? sec(d.created_at),
         canceledAt: sec(d.canceled_at),
         endedAt: status === "canceled" ? sec(d.canceled_at) : null,

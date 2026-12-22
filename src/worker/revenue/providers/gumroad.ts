@@ -179,7 +179,7 @@ export const gumroad: ProviderAdapter = {
     const moneyEvent = resource === "sale" || resource === "refund" || resource === "dispute" || resource === "dispute_won";
 
     // An import's events were read from the API already.
-    let sale: Obj = {};
+    let sale: Obj = obj(ctx.imported);
     if (ctx.apiKey && !ctx.fromApi && saleId && moneyEvent) {
       const answer = await readSale(saleId, ctx);
       if ("missing" in answer) throw new Error(`Gumroad has no sale ${saleId}`);
@@ -223,7 +223,8 @@ export const gumroad: ProviderAdapter = {
       out.payments.push({
         kind: resource === "refund" ? "refund" : resource === "dispute" ? "dispute" : "dispute_won",
         providerId: saleId,
-        occurredAt: Math.floor(Date.now() / 1000),
+        // A ping comes as it happens. An import can't tell when it did: the sale's date, as for Stripe's.
+        occurredAt: ctx.fromApi ? (sec(sale.created_at) ?? at) : Math.floor(Date.now() / 1000),
         amountMinor: amount ?? 0,
         amountUnknown: amount === null,
         currency: "USD",

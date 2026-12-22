@@ -54,7 +54,8 @@ import { limiterKey } from "../session";
 import { getSite } from "../web/sites";
 import { noteAnomaly, type PaymentAnomaly } from "./anomalies";
 import { connectionSecrets, settingsOf, type ConnectionRow } from "./connections";
-import { convert, convertNow, monthlyMinor } from "./fx";
+import { convert, convertNow } from "./fx";
+import { monthlyMinor } from "./recurring";
 import { claimRefs, hasRef, liveSession, matchPayment, PAYMENT_COLS, type PaymentRow } from "./match";
 import { ADAPTERS } from "./providers";
 import { announcePayments } from "./notify";
@@ -673,6 +674,20 @@ async function settleSharedId(db: D1Database, site: SiteDTO, provider: string, c
   return "here";
 }
 
+/**
+ * Providers that report one payment in two events under different ids: Stripe's
+ * one-time checkout and the invoice it made, Creem's checkout and its
+ * subscription.paid. The second joins the first. Elsewhere two charges are two
+ * payments, whatever ids they share (PayPal's partial captures of one order).
+ */
+const TWINS: ReadonlySet<string> = new Set<Provider>(["stripe", "creem"]);
+/** The two events of one payment are seconds apart; a bank debit's can be days. */
+const TWIN_WINDOW_SEC = 31 * 86400;
+/** SQL: the same payment stored under another id. Every argument is a SQL parameter; `refs` holds this one's ids as a JSON list. */
+const isTwin = (id: string, site: string, provider: string, at: string, refs: string) =>
+  `site_id = ${site} AND provider = ${provider} AND kind = 'charge' AND id != ${id} AND occurred_at BETWEEN ${at} - ${TWIN_WINDOW_SEC} AND ${at} + ${TWIN_WINDOW_SEC}
+     AND EXISTS (SELECT 1 FROM json_each(${refs}) r WHERE ${hasRef("r.value")})`;
+
 /** The stored row was only the webhook's word, and this write is confirmed: its values replace the row's. */
 const CONFIRMS = "(payments.unverified = 1 AND excluded.unverified = 0)";
 /** A running total that grew. An unconfirmed one can't change a confirmed row. */
@@ -734,7 +749,7 @@ export async function storePayment(
   // With a product filter, money taken back counts only for charges this site has.
   if (p.kind !== "charge" && !parent && productFilter.length) return null;
 
-  let refs = [...new Set([p.providerId, ...p.refs])];
+  let refs = [...new Set([p.providerId, ...p.refs, ...(p.looseRefs ?? [])])];
   // A single refund stored before its charge is known keeps the ids it names, so the charge's
   // running total, once it arrives, can take its place (the cleanup after the insert below).
   if (p.kind === "refund" && p.partOfTotal && !parent) refs = [...new Set([...refs, ...parentRefs.map(partOfRef)])];
@@ -742,6 +757,31 @@ export async function storePayment(
   if (p.kind !== "charge" && !parent) refs = [...new Set([...refs, ...parentRefs.map(awaitsRef)])];
   let billing: Billing = p.billing ?? "one_time";
   let linked = false;
+  let twinRefs: string | null = null;
+  const findTwin = () =>
+    db
+      .prepare(`SELECT id, unverified FROM payments WHERE ${isTwin("?1", "?2", "?3", "?4", "?5")} LIMIT 1`)
+      .bind(`${provider}:charge:${p.providerId}`, site.id, provider, p.occurredAt, twinRefs)
+      .first<{ id: string; unverified: number }>();
+  /** This event reports a payment that is stored already: it adds what the first one lacked. */
+  const mergeInto = async (twin: { id: string; unverified: number }): Promise<string> => {
+    // A ping's word alone changes nothing about a confirmed payment.
+    if (p.unverified && !twin.unverified) return twin.id;
+    if (linked) {
+      const row = await db.prepare(`SELECT ${PARENT_COLS} FROM payments WHERE id = ?1`).bind(twin.id).first<ParentRow>();
+      if (row) await teach(db, row, refs);
+      await forgetLinks(db, site.id, provider, [p.providerId, ...p.refs]);
+    }
+    await db
+      // An erased payment stays erased (src/worker/web/privacy.ts).
+      .prepare("UPDATE payments SET ref = COALESCE(ref, ?2), email = COALESCE(email, ?3), subscription_id = COALESCE(subscription_id, ?4), customer_id = COALESCE(customer_id, ?5) WHERE id = ?1 AND personal_cleared_at IS NULL")
+      .bind(twin.id, p.ref ?? null, p.email ?? null, p.subscriptionId ?? null, p.customerId ?? null)
+      .run();
+    await rematchIfOpen(db, site, twin.id);
+    const merged = await chargeRow(db, twin.id);
+    if (merged) await settleCharge(db, site, provider, merged);
+    return twin.id;
+  };
   if (p.kind === "charge") {
     if (LINKING.has(provider)) {
       // Ids reported for this charge before it arrived (linkCharge).
@@ -752,28 +792,11 @@ export async function storePayment(
       linked = results.length > 0;
       if (linked) refs = [...new Set([...refs, ...results.map((r) => r.ref)])];
     }
-    // The same payment reported twice (Creem's checkout and its subscription.paid): merge into the first.
-    const twin = await db
-      .prepare(`SELECT id, unverified FROM payments WHERE site_id = ?1 AND provider = ?2 AND kind = 'charge' AND id != ?3 AND (${refs.map((_, i) => hasRef(`?${i + 4}`)).join(" OR ")}) LIMIT 1`)
-      .bind(site.id, provider, `${provider}:charge:${p.providerId}`, ...refs)
-      .first<{ id: string; unverified: number }>();
-    if (twin) {
-      // A ping's word alone changes nothing about a confirmed payment.
-      if (p.unverified && !twin.unverified) return twin.id;
-      if (linked) {
-        const row = await db.prepare(`SELECT ${PARENT_COLS} FROM payments WHERE id = ?1`).bind(twin.id).first<ParentRow>();
-        if (row) await teach(db, row, refs);
-        await forgetLinks(db, site.id, provider, [p.providerId, ...p.refs]);
-      }
-      await db
-        // An erased payment stays erased (src/worker/web/privacy.ts).
-        .prepare("UPDATE payments SET ref = COALESCE(ref, ?2), email = COALESCE(email, ?3), subscription_id = COALESCE(subscription_id, ?4), customer_id = COALESCE(customer_id, ?5) WHERE id = ?1 AND personal_cleared_at IS NULL")
-        .bind(twin.id, p.ref ?? null, p.email ?? null, p.subscriptionId ?? null, p.customerId ?? null)
-        .run();
-      await rematchIfOpen(db, site, twin.id);
-      const merged = await chargeRow(db, twin.id);
-      if (merged) await settleCharge(db, site, provider, merged);
-      return twin.id;
+    if (TWINS.has(provider)) {
+      const loose = new Set(p.looseRefs ?? []);
+      twinRefs = JSON.stringify(refs.filter((r) => !loose.has(r)));
+      const twin = await findTwin();
+      if (twin) return mergeInto(twin);
     }
     if (p.billing === null && p.subscriptionId) {
       const earlier = await db
@@ -807,12 +830,14 @@ export async function storePayment(
   // A refund or dispute of an erased charge arrives erased too, so it can't bring the person back.
   const cleared = parent?.personal_cleared_at ? now : null;
 
-  // Ids are global: the row of another site that reported the same id is left alone (nothing is written).
+  // Ids are global: the row of another site that reported the same id is left alone (nothing is written). So is a payment stored under its other id.
   const write = () => db
     .prepare(
       `INSERT INTO payments (id, site_id, connection_id, provider, kind, billing, occurred_at, amount_minor, currency, amount_site_minor,
          customer_id, email, subscription_id, order_ref, parent_id, ref, session_id, visitor_id, credited_session_id, matched_by, confidence, test_mode, created_at, personal_cleared_at, total_at, anomaly, unverified, started_at, proves_identity)
-       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?25, ?26, ?27, ?28, ?29, ?30)
+       SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?25, ?26, ?27, ?28, ?29, ?30
+       -- Checked again as it is written: the payment's other event may have been stored since the look above.
+       WHERE ?31 IS NULL OR NOT EXISTS (SELECT 1 FROM payments WHERE ${isTwin("?1", "?2", "?4", "?7", "?31")})
        ON CONFLICT (id) DO UPDATE SET
          -- A running total only grows, so a replayed older total can't shrink it (the cap can: settleCharge, below).
          -- A confirmed write replaces an unconfirmed one, and an unconfirmed one changes nothing confirmed.
@@ -820,7 +845,8 @@ export async function storePayment(
          amount_site_minor = CASE WHEN ${CONFIRMS} OR ${GROWS} THEN excluded.amount_site_minor
            WHEN excluded.unverified > payments.unverified THEN payments.amount_site_minor
            ELSE COALESCE(payments.amount_site_minor, excluded.amount_site_minor) END,
-         occurred_at = CASE WHEN ${CONFIRMS} OR ${GROWS} THEN excluded.occurred_at ELSE payments.occurred_at END,
+         -- A total's date is its latest refund's. An import only knows the charge's date, and must not move it back.
+         occurred_at = CASE WHEN ${CONFIRMS} THEN excluded.occurred_at WHEN ${GROWS} THEN MAX(payments.occurred_at, excluded.occurred_at) ELSE payments.occurred_at END,
          started_at = COALESCE(payments.started_at, excluded.started_at),
          test_mode = CASE WHEN ${CONFIRMS} THEN excluded.test_mode ELSE payments.test_mode END,
          total_at = NULLIF(MAX(COALESCE(payments.total_at, 0), COALESCE(excluded.total_at, 0)), 0),
@@ -883,10 +909,13 @@ export async function storePayment(
       p.unverified ? 1 : 0,
       p.startedAt ?? null,
       cleared ? 0 : (parent?.proves_identity ?? 0),
+      twinRefs,
     )
     .run();
   let written = await write();
   if (!written.meta.changes) {
+    const twin = twinRefs ? await findTwin() : null;
+    if (twin) return mergeInto(twin);
     const settled = await settleSharedId(db, site, provider, connectionId, p, id, parent, reported);
     if (settled === "there") return null;
     if (settled === "here") written = await write();

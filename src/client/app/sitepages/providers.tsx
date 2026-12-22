@@ -521,11 +521,13 @@ function ImportPast({ site, conn }: { site: SiteDTO; conn: ConnectionDTO }) {
   const [days, setDays] = useState(365);
   const [running, setRunning] = useState(false);
   const [done, setDone] = useState<number | null>(null);
+  /** Where an import that failed goes on from, with what it had brought in. */
+  const [stopped, setStopped] = useState<{ cursor: string; total: number } | null>(null);
   const run = async () => {
     setRunning(true);
-    setDone(0);
-    let cursor: string | null = null;
-    let total = 0;
+    let cursor = stopped?.cursor ?? null;
+    let total = stopped?.total ?? 0;
+    setDone(total);
     try {
       do {
         const r: { imported: number; next: string | null } = await call(api.sites[":id"].connections[":conn"].import.$post({ param: { id: site.id, conn: conn.id }, json: { days, cursor } }));
@@ -533,22 +535,28 @@ function ImportPast({ site, conn }: { site: SiteDTO; conn: ConnectionDTO }) {
         setDone(total);
         cursor = r.next;
       } while (cursor);
+      setStopped(null);
       toast.success(`Imported ${total} past payment${total === 1 ? "" : "s"}`, { description: "Ones already recorded were skipped." });
       void qc.invalidateQueries({ queryKey: keys.site(site.id) });
     } catch (e) {
-      toast.error(e instanceof Error ? e.message : "Import failed");
+      setStopped(cursor ? { cursor, total } : null);
+      toast.error(e instanceof Error ? e.message : "Import failed", cursor ? { description: "Continue the import to go on from where it stopped." } : undefined);
     } finally {
       setRunning(false);
     }
   };
+  const leavesOut = PROVIDER_INFO[conn.provider].importLeavesOut;
   return (
     <div className="sitepage-inline-form">
       <Select
         id={`imp-${conn.id}`}
         label="Import past payments"
-        hint={conn.hasApiKey ? "Reads earlier payments through the API. Safe to run again: payments already recorded are skipped." : `Add the ${PROVIDER_INFO[conn.provider].apiKey?.label ?? "API key"} first.`}
+        hint={conn.hasApiKey ? `Reads earlier payments through the API. Safe to run again: payments already recorded are skipped.${leavesOut ? ` ${leavesOut}` : ""}` : `Add the ${PROVIDER_INFO[conn.provider].apiKey?.label ?? "API key"} first.`}
         value={String(days)}
-        onChange={(e) => setDays(Number(e.target.value))}
+        onChange={(e) => {
+          setDays(Number(e.target.value));
+          setStopped(null);
+        }}
         options={[
           { value: "30", label: "Last 30 days" },
           { value: "90", label: "Last 90 days" },
@@ -557,7 +565,7 @@ function ImportPast({ site, conn }: { site: SiteDTO; conn: ConnectionDTO }) {
         ]}
       />
       <Button onClick={() => void run()} loading={running} disabled={!conn.hasApiKey}>
-        Import
+        {stopped ? "Continue import" : "Import"}
       </Button>
       {done !== null ? <span className="sitepage-note sitepage-tabular" role="status">{done} imported</span> : null}
     </div>
