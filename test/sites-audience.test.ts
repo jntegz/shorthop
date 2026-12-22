@@ -1,6 +1,7 @@
 import { env } from "cloudflare:test";
 import { beforeEach, describe, expect, it } from "vitest";
 import { GOAL_NAME_RE, type SiteBreakdownRow, type SiteDTO, type SiteOverviewDTO } from "../src/shared/sites";
+import { resetCollectBudget } from "../src/worker/web/budget";
 import { screenClass, vitalsOf } from "../src/worker/web/collect";
 import { previousWindow, windowOf } from "../src/worker/web/queries";
 import { API, call, json, ORIGIN, resetData } from "./helpers";
@@ -16,7 +17,7 @@ async function createSite(body: Record<string, unknown> = {}): Promise<SiteDTO> 
   return res.json<SiteDTO>();
 }
 
-function collect(site: SiteDTO, payload: Record<string, unknown>, opts: { ip?: string; cf?: Record<string, unknown> } = {}): Promise<Response> {
+function collect(site: SiteDTO, payload: Record<string, unknown>, opts: { ip?: string; cf?: Record<string, unknown> } = {}, vars: Partial<Env> = {}): Promise<Response> {
   return call(
     new Request(`${ORIGIN}/_t/e`, {
       method: "POST",
@@ -24,6 +25,8 @@ function collect(site: SiteDTO, payload: Record<string, unknown>, opts: { ip?: s
       body: JSON.stringify({ s: site.id, t: "pageview", u: `${SITE_ORIGIN}/`, r: "", w: 1440, ...payload }),
       cf: { country: "DE", city: "Berlin", region: "Berlin", continent: "EU", timezone: "Europe/Berlin", asOrganization: "Example Corp", ...opts.cf },
     } as RequestInit),
+    undefined,
+    vars,
   );
 }
 
@@ -68,6 +71,23 @@ describe("website audience", () => {
     expect((await collect(site, { t: "vitals", lcp: 0, inp: 0 })).status).toBe(202);
     const { n } = (await env.DB.prepare("SELECT COUNT(*) AS n FROM web_sessions WHERE site_id = ?").bind(site.id).first<{ n: number }>())!;
     expect(n).toBe(1);
+  });
+
+  it("reads the visit for page speed, without rewriting it or using up the day's writes", async () => {
+    const site = await createSite();
+    await collect(site, {});
+    await env.DB.prepare("UPDATE web_sessions SET last_seen_at = last_seen_at - 60 WHERE site_id = ?").bind(site.id).run();
+    const visit = () => env.DB.prepare("SELECT * FROM web_sessions WHERE site_id = ?").bind(site.id).first();
+    const before = await visit();
+    resetCollectBudget();
+    const free = { WORKERS_PLAN: "free" } as Partial<Env>;
+    for (let i = 0; i < 20; i++) expect((await collect(site, { t: "vitals", lcp: 1800, cls: 0.02, inp: 120 }, {}, free)).status).toBe(200);
+    expect(await visit()).toEqual(before);
+    // Twenty events at the usual guess of five rows would have passed the 60 at which the count is written.
+    expect(await env.DB.prepare("SELECT value FROM settings WHERE key LIKE 'collect_events:%'").first()).toBeNull();
+    // Reading time still counts.
+    await collect(site, { t: "engage", d: 4000, sd: 50 }, {}, free);
+    expect(await visit()).toMatchObject({ engaged_ms: 4000 });
   });
 
   it("returns the period before and spikes with the overview", async () => {

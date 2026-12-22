@@ -266,7 +266,7 @@ What changes:
 - **The login page is public.** Anyone who finds `/_admin/login` can try passwords. They're slowed by the lockout (5 wrong passwords within 15 minutes lock a network for a minute, doubling up to 24 hours; 30 failures an hour from 5 or more networks pause every login for 15 minutes), but nothing stops them from trying.
 - **Someone with several networks can keep you from signing in.** That global pause applies to you too: by failing from 5 or more networks every 15 minutes, an attacker can block new logins. One network alone can't trigger it. Sessions you already have keep working, and so does a network you signed in from in the last 30 days. From a new network, wait or [lift the pause from your Cloudflare account](../SECURITY.md#password-only-mode-add-a-rate-limiting-rule). Access avoids this, because nobody reaches the login page without your email.
 - **Use a long random password.** The setup accepts any password of at least 9 characters, but the generated one (32 characters) is the right choice.
-- **Add a rate-limiting rule** for `/_admin/login` in the Cloudflare WAF. See [SECURITY.md](../SECURITY.md).
+- **Add a rate-limiting rule** for paths that start with `/_admin/login` in the Cloudflare WAF. See [SECURITY.md](../SECURITY.md).
 - The admin shows a "Cloudflare Access off" warning in Settings → Access & security and in System status. It isn't emailed as an alert, unless Access settings are left filled in (then it's a configuration warning).
 
 Switching to Access later is `npm run setup -- access`. Existing password-only sessions stop working when Access is on, so you'll sign in again.

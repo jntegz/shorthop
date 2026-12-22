@@ -3,6 +3,50 @@
 What changed in each Shorthop release, and what to do when you upgrade.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+A review of the whole code for wasted Cloudflare usage, slow paths, wrong revenue figures and security. No feature changes, but an install reads far fewer database rows, redirects don't wait for the database, and several revenue figures are corrected. Read **Upgrading** before you update.
+
+### Fixed: revenue figures
+
+- **Changing a website's currency** either finishes or changes nothing. On Workers Free it could stop halfway on a long history, and the old amounts stayed under the new currency. The same goes for changing how sales are credited.
+- **Stripe payments in ISK and UGX** were shown 100 times too high. Stored ones are corrected by the update.
+- **Currency units no longer depend on the runtime.** They came from the JavaScript engine's own tables, which differ between versions (for HUF and IDR, for example). They are now a fixed list from ISO 4217.
+- **Disputes that end without a loss** give the money back: Stripe's closed early warnings, PayPal disputes the buyer cancelled and Dodo's `dispute.cancelled`.
+- **Two part payments of one PayPal order** count as two, not one. Two Stripe events about one sale that arrive together count as one, not two.
+- **MRR of Stripe and Paddle subscriptions** adds up all their items, not only the first. A price that isn't known counts as unknown, not 0.
+- **Importing past payments** keeps refunds on their own date, includes Gumroad refunds, and can go on from where a failed import stopped. The hint says what each provider's import leaves out.
+
+### Changed: less of your Cloudflare allowance
+
+- **Database reads.** A sale read the website's whole visit history, a tracked click all of that link's clicks, and a link's statistics every link's. Each now reads only its own rows.
+- **The dashboard** keeps the totals of finished days until the next nightly summary, so a refresh reads only today.
+- **The admin stops refreshing** after 10 idle minutes on every page, not only on some, and catches up when you come back. Searches wait until you pause typing.
+- **The website script is a static file**, minified (26 to 13 KB), at the same address. Loading it no longer uses a Worker request.
+- **Page-speed reports write nothing to D1**, so on Workers Free the day's budget covers about 7,000 typical website visits instead of 5,000 to 6,000.
+- **The nightly summary** writes about a quarter fewer rows.
+
+### Changed: faster redirects
+
+- **A redirect doesn't wait for the database.** The list of tracked websites used to be read again now and then while a visitor waited. It is now refreshed after the response, and only a freshly started Worker reads it before one, for at most half a second.
+- **Installs from the Deploy to Cloudflare button** no longer write to the database each time the Worker starts.
+
+### Security
+
+- **Passkeys without Cloudflare Access:** in password-only mode, anyone could ask for a passkey sign-in again and again, which cancelled the one you were in the middle of and used up database writes. A challenge now stays with the browser that asked for it.
+- **Payment webhooks** check at most five signatures. One unsigned request could make the Worker check about 1,900.
+- **Changing your password** stops at the limit also when guesses arrive at the same moment.
+- **Invented page names** can't fill the database: the daily totals keep the most used names per website and list (Free 500, at most 3,000 rows a day in all; Paid 5,000).
+- **Campaign reports** show the links the tag has now. After a tag moved from one link to another, the old link's numbers could stay for five minutes.
+
+### Upgrading
+
+1. **Update as usual.** One migration, `0054`: a new index on tracked clicks, a smaller one on daily totals, and the correction of Stripe amounts in ISK and UGX. Building the indexes writes one row per tracked click, daily link total and missed path you have stored, once. On Workers Free with tens of thousands of them, update when little else is happening, because those writes count towards that day's 100,000.
+2. **If you take ISK or UGX through Stripe:** payments in your website's own currency are right at once. Others count as 0 until the 03:00 UTC run converts them, which takes a few nights on Free if you have more than 200. A backup made before this update still holds the old amounts, and restoring it brings them back.
+3. **Password-only mode:** change your rate-limiting rule from "equals `/_admin/login`" to "starts with `/_admin/login`", so it also covers the code step and passkeys ([SECURITY.md](SECURITY.md#password-only-mode-add-a-rate-limiting-rule)).
+
+For scripts: `GET /api/links?light=1` leaves out click counts, checks and shares, for lists that need only the links.
+
 ## [2.0.6] - 2026-12-17
 
 The headline is **backup destinations**: while destination checks find a link's destination down, visitors go to a backup you chose, and back once it works. The release also tells link previews and AI agents apart from people in your statistics, gives A/B splits a steady variant per person and results per variant, takes conversions from your server, exports your links as redirect rules for another web server, and fixes the findings of a December security audit. Read **Upgrading** before you update.

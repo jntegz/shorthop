@@ -315,7 +315,8 @@ export async function handleCollect(request: Request, env: Env, ctx: ExecutionCo
     adoptIdentity: !ownId,
   });
   if (!session) return reply(202, origin);
-  ctx.waitUntil(chargeCollectBudget(env, now, session.rowsWritten));
+  // Page speed reads the visit and writes no row. For the others 0 means D1 gave no figure, and is charged as a guess.
+  if (kind !== "vitals" || session.rowsWritten) ctx.waitUntil(chargeCollectBudget(env, now, session.rowsWritten));
 
   const name = kind === "goal" ? scrubText(str(p.n, 64).trim()) : kind === "outbound" || kind === "checkout" ? outboundName(str(p.n, 2000)) : "";
   try {

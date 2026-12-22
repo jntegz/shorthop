@@ -66,7 +66,7 @@ export interface PlanLimits {
    * event, which can take about 16. What doesn't fit waits for the provider's retry (revenue/ingest.ts).
    */
   webhookBatchCalls: number;
-  /** D1 rows website events may write per UTC day (src/worker/web/budget.ts): a typical visit writes about eleven. */
+  /** D1 rows website events may write per UTC day (src/worker/web/budget.ts): a typical visit writes about eight. */
   collectRows: number;
   /** Wrong API keys and tokens recorded in D1 per day, all networks together (src/worker/auth.ts): one row written each. */
   apiFailureWrites: number;
@@ -158,7 +158,7 @@ export const FREE: PlanLimits = {
   rematchNow: 3,
   // 17, one more event (16) and about 17 around them (the connection, recording the event, announcing) make 50.
   webhookBatchCalls: 17,
-  // 60,000 of D1's 100,000 rows written a day: about 5,000 to 6,000 typical visits (about five rows for
+  // 60,000 of D1's 100,000 rows written a day: about 7,000 typical visits (about five rows for
   // a visit's first event, three for each later one). The rest stays for logins, links and payments.
   collectRows: 60_000,
   // A script with a stale key failing once a minute is 1,440 a day. Past this, wrong credentials are still refused.

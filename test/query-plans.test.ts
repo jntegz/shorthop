@@ -12,7 +12,8 @@ import { inheritedCredit } from "../src/worker/revenue/attribute";
 import { findMatch, type PaymentRow } from "../src/worker/revenue/match";
 import { storePayment } from "../src/worker/revenue/ingest";
 import { announcePayments } from "../src/worker/revenue/notify";
-import { linkStats, multiLinkStats } from "../src/worker/stats-data";
+import { digestData } from "../src/worker/digest";
+import { linkStats, multiLinkStats, overview } from "../src/worker/stats-data";
 import { recordTrackedClick } from "../src/worker/tracking";
 import { findSpikes } from "../src/worker/web/alerts";
 import { customerValue, purchasePaths } from "../src/worker/web/insights";
@@ -136,6 +137,20 @@ describe("a short link's own rows are read", () => {
   });
 });
 
+describe("the index of daily totals", () => {
+  it("holds the totals and missed paths only, and every question about them uses it", async () => {
+    const insert = (dim: string, value: string) => env.DB.prepare("INSERT INTO daily_dims (date, domain, slug, dim, value, clicks, uniques, bots) VALUES ('2026-01-01', 'sh.example', 'promo', ?, ?, 1, 1, 0)").bind(dim, value).run();
+    const [total, country] = [await insert("total", ""), await insert("country", "DE")];
+    expect(total.meta.rows_written - country.meta.rows_written).toBe(1);
+
+    const r = recorder();
+    await digestData({ ...env, DB: r.DB });
+    await overview({ ...env, DB: r.DB }, { range: "30d" });
+    for (const dim of ["'total'", "'miss'"]) expect((await r.plan(`dim = ${dim}`)).join("\n")).toContain("daily_dims_dim");
+    expect((await r.plan("daily_dims")).join("\n")).not.toMatch(/SCAN (d|daily_dims)\b/);
+  });
+});
+
 describe("work nobody asked for is skipped", () => {
   const click = async (DB: D1Database, id: string) => {
     const url = new URL(`${ORIGIN}/promo`);
@@ -151,7 +166,10 @@ describe("work nobody asked for is skipped", () => {
     expect(quiet.sent.some((s) => s.sql.includes("COUNT(*)"))).toBe(false);
 
     await call(`${API}/webhooks`, json({ url: "https://hooks.example.com/x", events: ["link.tracked_click"] }));
-    await click(recorder().DB, "click-2");
+    const counted = recorder();
+    await click(counted.DB, "click-2");
+    // That visitor's clicks, not all of the link's.
+    expect((await counted.plan("COUNT(*) AS n FROM tracked_clicks")).join("\n")).toContain("tracked_clicks_visitor");
     const sent = await env.DB.prepare("SELECT payload FROM webhook_deliveries WHERE event_type = 'link.tracked_click'").first<{ payload: string }>();
     expect(JSON.parse(sent!.payload)).toMatchObject({ data: { visit: 2 } });
   });

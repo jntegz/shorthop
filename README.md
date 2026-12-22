@@ -99,7 +99,7 @@ Earlier releases are in the [changelog](CHANGELOG.md).
 
 ### Websites
 
-- **One script tag:** `/_t/script.js` (about 8 KB compressed) records visits, sources and channels, pages, goals, scroll goals and outbound clicks. It counts single-page-app navigation too.
+- **One script tag:** `/_t/script.js` (about 6 KB compressed, a static file that costs no Worker request) records visits, sources and channels, pages, goals, scroll goals and outbound clicks. It counts single-page-app navigation too.
 - **Works where your site lives:** plain **HTML**, **Next.js**, **WordPress**, **Shopify**, **Webflow**, **Framer**, **Wix**, **Squarespace**, **Ghost** and anything else that lets you add a tag to the page head. The site's setup page shows the exact steps for each, with your values filled in, and checks live that the script arrives.
 - **Live view:** who is on the site right now, where they came from and which pages they're reading, refreshed every 15 seconds.
 - **Peak hours:** a weekday × hour heatmap of visits, sales or revenue in the site's time zone, with the busiest hours named, so you know when to post.
@@ -347,7 +347,7 @@ npm run types            # then regenerate worker-configuration.d.ts
 | `/{slug}` | KV lookup of `<domain>/<slug>`, then a 302 (to the destination smart routing picks, or to a file link's signed `/_f/` address), a bio page, or the 404 page (logged as a miss). A destination Cloudflare flags gets a warning page first. A password-protected link shows its password form first (POST to the same path); a link at its click limit shows a "limit reached" page; preview crawlers get the link's social preview. A link marked "no longer working" gets a 410 page: a button to its replacement link, or, without a usable one, a redirect after a few seconds to the site set in Settings |
 | `/_og/<key>` | An uploaded social-preview image. Also served on `ADMIN_HOST`, for the editor |
 | `/_f/<slug>/<signature>/<name>` | The file behind a file link, from R2, with range requests. The address is signed for the click that was sent there: it works for 12 hours (4 on a link with a visit limit, and 30 minutes on one with a password in a browser that hasn't entered it), and then leads back to the short link, except for a part of a file, which is refused. The link is read again each time, so turning it off ends it too. Only types that can't run scripts open in the browser; everything else is saved |
-| `/_t/script.js` | The website analytics script, on every host (CORS `*`, cached an hour) |
+| `/_t/script.js` | The website analytics script, on every host: a static file (CORS `*`, cached an hour) |
 | `/_t/e` | Its collector: one event per POST. The Origin and page must belong to the site, bots are dropped, and `COLLECT_LIMITER` brakes floods per network |
 | `/_pay/<provider>/<connection>` | Payment webhooks (Stripe, Paddle, Lemon Squeezy, Dodo Payments, Creem, Gumroad, FastSpring, PayPal), checked with the connection's secret (PayPal through its verification API, Gumroad by the token in the address); each event is processed once, and one PayPal delivery can't carry a second event. `PUBLIC_LIMITER` per network before any lookup |
 | `/_p/<slug>(.gif)` | The email-open pixel of a tracked link: always the same transparent GIF, for any slug. An open is recorded only for a live link with Advanced tracking and the pixel on, `PUBLIC_LIMITER` per network |

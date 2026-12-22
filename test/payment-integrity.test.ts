@@ -7,6 +7,7 @@ import { env } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import checksMigration from "../migrations/0040_payment_checks.sql?raw";
 import subscriptionMigration from "../migrations/0041_subscription_order.sql?raw";
+import unitsMigration from "../migrations/0054_lighter_indexes.sql?raw";
 import { csv, csvCell } from "../src/shared/csv";
 import { buildLocation } from "../src/shared/target";
 import type { ConnectionDTO, SiteDTO, SiteOverviewDTO, SitePaymentDTO } from "../src/shared/sites";
@@ -1485,6 +1486,45 @@ describe("upgrading a database with payments in it", () => {
     // An event from before the cancellation can no longer bring it back.
     await storeSubscription(env.DB, site, "paypal", { providerId: "I-1", status: "active", eventAt: canceled - 60 });
     expect(await row("SELECT status FROM subscriptions WHERE id = 'paypal:I-1'")).toEqual({ status: "canceled" });
+  });
+
+  it("corrects Stripe amounts in ISK and UGX, once and nothing else", async () => {
+    const site = await createSite();
+    const iceland = await createSite("is.example.com");
+    await env.DB.prepare("UPDATE sites SET currency = 'ISK' WHERE id = ?").bind(iceland.id).run();
+    const pay = (id: string, siteId: string, provider: string, currency: string, amount: number, inSite: number | null) =>
+      env.DB.prepare("INSERT INTO payments (id, site_id, provider, kind, occurred_at, amount_minor, currency, amount_site_minor, created_at) VALUES (?1, ?2, ?3, 'charge', 1, ?4, ?5, ?6, 1)").bind(id, siteId, provider, amount, currency, inSite);
+    const sub = (id: string, provider: string, currency: string, amount: number | null, mrr: number | null) =>
+      env.DB.prepare("INSERT INTO subscriptions (id, site_id, provider, status, amount_minor, currency, mrr_site_minor, started_at, updated_at) VALUES (?1, ?2, ?3, 'active', ?4, ?5, ?6, 0, 0)").bind(id, site.id, provider, amount, currency, mrr);
+    await env.DB.batch([
+      pay("a-converted", site.id, "stripe", "ISK", 500_000, 350_000),
+      pay("b-refund", site.id, "stripe", "UGX", -200_000, null),
+      pay("c-held", site.id, "stripe", "ISK", 500_000, 0),
+      pay("d-own", iceland.id, "stripe", "ISK", 500_000, 500_000),
+      pay("e-new", iceland.id, "stripe", "ISK", 4_999, 4_999), // Stored by the new version already.
+      pay("f-api", iceland.id, "api", "ISK", 5_000, 5_000),
+      pay("g-usd", site.id, "stripe", "USD", 5_000, 5_000),
+      sub("a-isk", "stripe", "ISK", 90_000, 640),
+      sub("b-unknown", "stripe", "ISK", null, null),
+      sub("c-usd", "stripe", "USD", 900, 900),
+    ]);
+    for (const sql of updates(unitsMigration)) await env.DB.exec(sql.replace(/\s+/g, " "));
+    const { results } = await env.DB.prepare("SELECT id, amount_minor AS amount, amount_site_minor AS inSite FROM payments ORDER BY id").all();
+    expect(results).toEqual([
+      { id: "a-converted", amount: 5_000, inSite: null },
+      { id: "b-refund", amount: -2_000, inSite: null },
+      { id: "c-held", amount: 5_000, inSite: 0 },
+      { id: "d-own", amount: 5_000, inSite: 5_000 },
+      { id: "e-new", amount: 4_999, inSite: 4_999 },
+      { id: "f-api", amount: 5_000, inSite: 5_000 },
+      { id: "g-usd", amount: 5_000, inSite: 5_000 },
+    ]);
+    const subs = await env.DB.prepare("SELECT id, amount_minor AS amount, mrr_site_minor AS mrr FROM subscriptions ORDER BY id").all();
+    expect(subs.results).toEqual([
+      { id: "a-isk", amount: 900, mrr: null },
+      { id: "b-unknown", amount: null, mrr: null },
+      { id: "c-usd", amount: 900, mrr: 900 },
+    ]);
   });
 
   it("labels Gumroad payments received without an access token, and nothing else", async () => {

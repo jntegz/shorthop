@@ -138,7 +138,7 @@ Each export and erasure is logged with who did it, when and how many records, wi
 This is about the people who use the admin, not visitors.
 
 - **Login log:** the time, the result, the email of who signed in, the country and a keyed hash of the network (never the IP address), kept for 30 days.
-- **Cookies:** the admin uses a session cookie, and Cloudflare Access sets its own when it's on; both are needed to sign in.
+- **Cookies:** the admin uses a session cookie and, for up to 5 minutes while someone signs in, one for the code step or a passkey, and Cloudflare Access sets its own when it's on. They are needed to sign in.
 - **People** added in Settings → Access & security: their email, name, role, permissions, who added them, when they last signed in, and whether, until when and by whom their access is paused. This stays until they are removed. Their password is stored only as a PBKDF2 hash, and invite and reset links only as SHA-256 hashes.
 - **After someone is removed:** their account and API keys go, but their email stays where it records what they did: in link history (versions are kept for a year unless you choose otherwise, a link's latest one for as long as the link exists), on shares they created and in privacy-request records. It isn't anonymized, so you can still tell who changed what.
 - **Backups** always contain your team's emails and names, including those records. The "people's details" tick only adds customers' emails and ids and visitor ids.

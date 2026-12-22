@@ -157,7 +157,8 @@ export async function touchSession(db: D1Database, c: SessionContext): Promise<S
     }
 
     if (open && !(pv && isNewCampaign(open, c.attribution))) {
-      const touched = await db
+      // Page speed changes nothing about the visit, and the page's own events have already said it is there.
+      const touched = c.kind === "vitals" ? null : await db
         .prepare(
           `UPDATE web_sessions SET
              last_seen_at = MAX(last_seen_at, ?2),
@@ -172,7 +173,7 @@ export async function touchSession(db: D1Database, c: SessionContext): Promise<S
         )
         .bind(open.id, c.now, pv, c.kind === "goal" ? 1 : 0, Math.min(c.engagedMs, MAX_ENGAGED_MS), c.path, c.hostname, c.kind === "checkout" ? 1 : 0)
         .run();
-      wrote(touched.meta.rows_written);
+      wrote(touched?.meta.rows_written);
       return {
         id: open.id,
         isNew: false,
