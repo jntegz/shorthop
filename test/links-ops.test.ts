@@ -4,7 +4,7 @@
 
 import { env } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { bioButtonUrls, renderBio, validateBio, type BioPage } from "../src/shared/bio";
+import { bioUrls, renderBio, validateBio, type BioPage } from "../src/shared/bio";
 import { isFetchableUrl } from "../src/shared/link-check";
 import type { SiteDTO } from "../src/shared/sites";
 import type { LinkChecksDTO, LinkDTO, VersionDTO } from "../src/shared/types";
@@ -146,6 +146,147 @@ describe("edits that overlap", () => {
     expect(calls).toBe(2);
     expect(await row("stale")).toBeNull();
     expect(await kv("stale")).toBeNull();
+  });
+
+  const again = async (slug: string) => {
+    await env.DB.prepare("INSERT INTO links (domain, slug, target, created_at, updated_at) VALUES ('sh.example', ?1, 'https://example.com/new', 1, 1)").bind(slug).run();
+    await putLink(slug, { u: "https://example.com/new" });
+  };
+
+  it("doesn't remove a link created again before the second pass", async () => {
+    await create("quick");
+    let calls = 0;
+    // The delete's own D1 batch is done: someone creates the link again.
+    const DB = new Proxy(env.DB, {
+      get(target, key) {
+        if (key === "batch")
+          return async (stmts: D1PreparedStatement[]) => {
+            const done = await target.batch(stmts);
+            if (!(await row("quick"))) await again("quick");
+            return done;
+          };
+        const value = Reflect.get(target, key) as unknown;
+        return typeof value === "function" ? (value as (...a: unknown[]) => unknown).bind(target) : value;
+      },
+    });
+    const LINKS = kvWith({ delete: async (key) => (calls++, env.LINKS.delete(key)) });
+    expect((await del("quick", { LINKS, DB })).status).toBe(200);
+    expect(calls).toBe(1);
+    expect(await kv("quick")).toMatchObject({ u: "https://example.com/new" });
+  });
+
+  it("publishes a link again that came back while its record was being removed", async () => {
+    await create("back");
+    let calls = 0;
+    const LINKS = kvWith({
+      delete: async (key) => {
+        if (++calls === 2) await again("back");
+        await env.LINKS.delete(key);
+      },
+    });
+    expect((await del("back", { LINKS })).status).toBe(200);
+    expect(calls).toBe(2);
+    expect(await kv("back")).toMatchObject({ u: "https://example.com/new" });
+  });
+
+  /** KV that runs `meanwhile` once, just before the first record of a republish lands. */
+  const during = (meanwhile: () => Promise<unknown>) => {
+    let done = false;
+    return kvWith({
+      put: async (key, value) => {
+        if (!done) {
+          done = true;
+          await meanwhile();
+        }
+        await env.LINKS.put(key, value!);
+      },
+    });
+  };
+  const deleteNow = (slug: string) => env.DB.prepare("DELETE FROM links WHERE slug = ?").bind(slug).run();
+  const editNow = (slug: string) => env.DB.prepare("UPDATE links SET target = 'https://example.com/edited' WHERE slug = ?").bind(slug).run();
+
+  it("follows D1 when links are deleted or edited while all are republished", async () => {
+    for (const slug of ["keep", "gone", "edited"]) await create(slug);
+    const LINKS = during(async () => {
+      await deleteNow("gone");
+      await editNow("edited");
+    });
+    const res = await call(`${API}/resync`, { method: "POST", headers: bearer }, { LINKS });
+    expect(await res.json()).toEqual({ published: 3, next: null });
+    expect(await kv("gone")).toBeNull();
+    expect(await kv("edited")).toMatchObject({ u: "https://example.com/edited" });
+    expect(await kv("keep")).toMatchObject({ u: TARGET });
+  });
+
+  it("does the same during an import, and when KV refuses to write a key again at once", async () => {
+    let puts = 0;
+    const real = during(async () => {
+      await deleteNow("in-gone");
+      await editNow("in-edited");
+    });
+    const LINKS = {
+      get: real.get.bind(real),
+      list: real.list.bind(real),
+      delete: real.delete.bind(real),
+      put: async (key: string, value: string) => {
+        if (key.endsWith("/in-edited") && ++puts === 2) throw new Error("KV PUT failed: 429 Too Many Requests");
+        await real.put(key, value);
+      },
+    } as unknown as KVNamespace;
+    const rows = ["in-gone", "in-edited"].map((slug) => ({ slug, target: "https://example.com/imported" }));
+    const res = await call(`${API}/import`, json({ rows }), { LINKS });
+    expect(await res.json()).toMatchObject({ created: 2, errors: 0 });
+    expect(puts).toBe(3);
+    expect(await kv("in-gone")).toBeNull();
+    expect(await kv("in-edited")).toMatchObject({ u: "https://example.com/edited" });
+  });
+
+  /** KV where a link is deleted while its record is being written, and created again just before that record is removed. */
+  const comesBack = (slug: string) => {
+    let step = 0;
+    return kvWith({
+      put: async (key, value) => {
+        if (step === 0) {
+          step = 1;
+          await deleteNow(slug);
+        }
+        await env.LINKS.put(key, value!);
+      },
+      delete: async (key) => {
+        if (step === 1) {
+          step = 2;
+          await again(slug);
+        }
+        await env.LINKS.delete(key);
+      },
+    });
+  };
+
+  it.each([
+    ["an edit", (LINKS: KVNamespace) => patch("phoenix", { target: "https://example.com/edit" }, { LINKS })],
+    ["turning links off in bulk", (LINKS: KVNamespace) => call(`${API}/links/bulk`, json({ links: [ref("phoenix")], action: "disable" }), { LINKS })],
+    ["republishing all links", (LINKS: KVNamespace) => call(`${API}/resync`, { method: "POST", headers: bearer }, { LINKS })],
+  ])("keeps a link that comes back while %s removes the old one's record", async (_, act) => {
+    await create("phoenix");
+    await act(comesBack("phoenix"));
+    expect(await row("phoenix")).not.toBeNull();
+    expect(await kv("phoenix")).toMatchObject({ u: "https://example.com/new" });
+  });
+
+  it("does the same in the second pass of a bulk delete", async () => {
+    for (const slug of ["phoenix", "other"]) await create(slug);
+    let calls = 0;
+    const LINKS = kvWith({
+      delete: async (key) => {
+        if (key.endsWith("/phoenix") && ++calls === 2) await again("phoenix");
+        await env.LINKS.delete(key);
+      },
+    });
+    const res = await call(`${API}/links/bulk`, json({ links: [ref("phoenix"), ref("other")], action: "delete" }), { LINKS });
+    expect(await res.json()).toMatchObject({ changed: 2 });
+    expect(calls).toBe(2);
+    expect(await kv("phoenix")).toMatchObject({ u: "https://example.com/new" });
+    expect(await kv("other")).toBeNull();
   });
 
   it("leaves a slug alone that is used again before the second try", async () => {
@@ -307,7 +448,7 @@ describe("one rule for destinations", () => {
     await create("page", { bio: { name: "Me", text: "", avatarKey: null, theme: "auto", accent: "#6554c0", blocks: [{ label: "Go", url: "https://example.com/button" }] } });
     const { results } = await env.DB.prepare("SELECT url FROM link_destinations WHERE slug = 'page' ORDER BY url").all<{ url: string }>();
     expect(results.map((r) => r.url)).toEqual(["https://example.com/button", TARGET]);
-    expect(bioButtonUrls({ name: "", text: "", avatarKey: null, theme: "auto", accent: "#000000", blocks: [{ type: "text", text: "x" }, { label: "Mine", link: { domain: "sh.example", slug: "a" } }] })).toEqual([]);
+    expect(bioUrls({ name: "", text: "", avatarKey: null, theme: "auto", accent: "#000000", blocks: [{ type: "text", text: "x" }, { label: "Mine", link: { domain: "sh.example", slug: "a" } }] })).toEqual([]);
   });
 
   it("says where in each link a checked destination is, since what fixes it depends on that", async () => {

@@ -722,7 +722,7 @@ export async function storePayment(
   takenElsewhere: () => Promise<boolean> = () => Promise.resolve(false),
 ): Promise<string | null> {
   if (!p.providerId || !Number.isFinite(p.amountMinor)) return null;
-  await settleAmountUnits(db);
+  await settleAmountUnits(db, provider, p.currency);
   const now = Math.floor(Date.now() / 1000);
   if (productFilter.length) {
     if (p.productIds.length) {
@@ -990,7 +990,7 @@ const ENDED_STATES = "('canceled', 'ended')";
  */
 export async function storeSubscription(db: D1Database, site: SiteDTO, provider: string, s: NormalizedSubscription): Promise<void> {
   if (!s.providerId) return;
-  await settleAmountUnits(db);
+  await settleAmountUnits(db, provider, s.currency);
   const now = Math.floor(Date.now() / 1000);
   let mrr: number | null = null;
   if (s.amountMinor != null && s.currency && s.intervalUnit) {
@@ -1014,7 +1014,13 @@ export async function storeSubscription(db: D1Database, site: SiteDTO, provider:
          -- An event that doesn't mention the price keeps it. One whose price isn't known (?16) ends the old one.
          amount_minor = CASE WHEN ?16 = 0 THEN COALESCE(excluded.amount_minor, subscriptions.amount_minor) END,
          currency = COALESCE(excluded.currency, subscriptions.currency),
-         mrr_site_minor = CASE WHEN ?16 = 0 THEN COALESCE(excluded.mrr_site_minor, subscriptions.mrr_site_minor) END,
+         -- Without an exchange rate, the value stored before stays only while the price does, and not one from before the
+         -- currency list (it may be off by 100, and is no longer corrected once marked below): the daily job converts it.
+         mrr_site_minor = CASE WHEN ?16 = 0 THEN COALESCE(excluded.mrr_site_minor, CASE
+           WHEN COALESCE(excluded.amount_minor, subscriptions.amount_minor) IS subscriptions.amount_minor
+             AND COALESCE(excluded.currency, subscriptions.currency) IS subscriptions.currency
+             AND (excluded.interval_unit IS NULL OR (excluded.interval_unit IS subscriptions.interval_unit AND excluded.interval_count IS subscriptions.interval_count))
+             AND (excluded.amount_minor IS NULL OR subscriptions.amount_units != 0) THEN subscriptions.mrr_site_minor END) END,
          amount_units = CASE WHEN ?16 = 1 OR excluded.amount_minor IS NOT NULL THEN excluded.amount_units ELSE subscriptions.amount_units END,
          -- Earlier payments were for the price or the interval it had before (subscriptionStats). A price from before
          -- the update (amount_units 0, or 2 once corrected) proves nothing: tiered ones were stored as 0, metered ones as the price of a unit.

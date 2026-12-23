@@ -4,7 +4,7 @@ import type { WebhookDTO, WebhookDeliveryDTO } from "../src/shared/types";
 import { runLinkChecks } from "../src/worker/link-check";
 import { webhookSignature } from "../src/worker/mailer";
 import { checkMilestones, deliver } from "../src/worker/webhooks";
-import { API, bearer, call, enableChecks, json, resetData } from "./helpers";
+import { API, bearer, call, enableChecks, json, resetData, skipWaits } from "./helpers";
 import { addUser, adminCall } from "./people";
 
 const HOOK = "https://hooks.example.com/shorthop";
@@ -150,6 +150,7 @@ describe("delivery", () => {
     const test = await call(`${API}/webhooks/${body.id}/test`, { method: "POST", headers: bearer });
     expect(((await test.json()) as { delivery: WebhookDeliveryDTO }).delivery).toMatchObject({ type: "webhook.test", status: "delivered" });
     reply = () => new Response(null, { status: 405 });
+    await skipWaits();
     const failedTest = await call(`${API}/webhooks/${body.id}/test`, { method: "POST", headers: bearer });
     expect(((await failedTest.json()) as { delivery: WebhookDeliveryDTO }).delivery).toMatchObject({ status: "failed", httpStatus: 405, nextAt: null });
     reply = () => new Response("ok");

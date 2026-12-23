@@ -26,6 +26,7 @@ export function adminCall(email: string, path: string, init: { method?: string; 
   );
 }
 
+/** Someone in the users table. Without an invite they have chosen a password (one no login here matches unless given), as people with API keys have. */
 export async function addUser(
   email: string,
   role: Role = "user",
@@ -42,7 +43,7 @@ export async function addUser(
       email.split("@")[0],
       role,
       formatPermissions(permissions),
-      opts.password ? await hashPassword(opts.password, 10_000) : null,
+      opts.password ? await hashPassword(opts.password, 10_000) : opts.inviteToken ? null : "chosen",
       crypto.randomUUID(),
       opts.inviteToken ? await sha256Hex(opts.inviteToken) : null,
       opts.inviteToken ? (opts.inviteExpires ?? now + 3600) : null,

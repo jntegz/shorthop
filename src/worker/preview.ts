@@ -81,6 +81,13 @@ export type UploadResult =
   | { ok: true; key: string; width: number | null; height: number | null; type: PreviewImageType; bytes: number }
   | { ok: false; status: 400 | 413; error: string };
 
+/** Why no more images can be uploaded now, or null: the workspace's uploads of the last 24 hours, used or not. */
+export async function uploadsUsedUp(env: Env, now = nowSec()): Promise<string | null> {
+  const { uploadsPerDay } = planLimits(env);
+  const recent = await env.DB.prepare("SELECT COUNT(*) AS n FROM preview_images WHERE created_at > ?").bind(now - 86400).first<number>("n");
+  return (recent ?? 0) >= uploadsPerDay ? `${uploadsPerDay} images were uploaded in the last 24 hours, the most this Shorthop takes. Try again later, or use an image's https:// address.` : null;
+}
+
 /** Stores an uploaded preview image under a new random key. */
 export async function savePreviewImage(env: Env, bytes: ArrayBuffer): Promise<UploadResult> {
   if (bytes.byteLength > PREVIEW_IMAGE_MAX_BYTES) return { ok: false, status: 413, error: "The image must be 5 MB or smaller." };

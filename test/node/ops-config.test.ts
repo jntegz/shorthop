@@ -12,6 +12,7 @@ import { DatabaseSync } from "node:sqlite";
 import { parse as parseToml } from "smol-toml";
 import { summarize, type Plan } from "../../scripts/setup/update-copy";
 import { hasOldUnits } from "../../src/shared/backup-restore";
+import { isReservedSecretName } from "../../src/shared/sites";
 import { buildBranchProblem, configFromText, EXAMPLE_CONFIG, keepOwnSettings, mergeButtonConfig, outdatedProblems, parseJsonc, renderButtonConfig, renderConfig, type SetupConfig } from "../../scripts/setup/template";
 
 const WORKFLOW = readFileSync(new URL("../../.github/workflows/update-shorthop.yml", import.meta.url), "utf8").replace(/\r\n/g, "\n");
@@ -36,6 +37,22 @@ describe("platform logging", () => {
   it("reaches a copy through the normal update", () => {
     assert.match(OLD_COPY, /\[observability\.traces\]\s+enabled = true/);
     assertMinimal((parseToml(mergeButtonConfig(OLD_COPY)) as unknown as { observability: Observability }).observability);
+  });
+});
+
+describe("the Worker's own settings", () => {
+  it("can't be named as a payment connection's secret, whichever the code reads", () => {
+    const dir = new URL("../../src/worker/", import.meta.url);
+    const sources = readdirSync(dir, { recursive: true, encoding: "utf8" }).filter((f) => f.endsWith(".ts")).map((f) => readFileSync(new URL(f.replaceAll("\\", "/"), dir), "utf8"));
+    // env.NAME, c.env.NAME and (env as { NAME?: … }).NAME; import.meta.env has only DEV.
+    const read = new Set(sources.flatMap((s) => [...s.matchAll(/\benv(?: as [^;\n]*?\))?\.([A-Z][A-Z0-9_]+)\b/g)].map((m) => m[1]!)));
+    const button = JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8")) as { cloudflare: { bindings: Record<string, unknown> } };
+    // Not text, so a connection can't read them (src/worker/revenue/secrets.ts).
+    const BINDINGS = new Set(["AI", "ASSETS", "BACKUPS", "CLICKS", "CLICK_CAPS", "DB", "DEV", "DIGEST", "FILES", "LINKS", "LOADER", "PEOPLE_MAIL", "WEB"]);
+    const names = [...new Set([...read, ...Object.keys(button.cloudflare.bindings)])].filter((n) => !BINDINGS.has(n) && !n.endsWith("_LIMITER"));
+    for (const known of ["ADMIN_AUTH", "API_TOKEN_SCOPE", "HSTS", "SAFETY_DNS", "SESSION_SECRET", "WORKERS_DEV_ADMIN"]) assert.ok(names.includes(known), `${known} wasn't found: has the way the code reads it changed?`);
+    assert.deepEqual(names.filter((n) => !isReservedSecretName(n)), [], "add these to isReservedSecretName (src/shared/sites.ts)");
+    assert.equal(isReservedSecretName("STRIPE_WEBHOOK_SECRET"), false);
   });
 });
 

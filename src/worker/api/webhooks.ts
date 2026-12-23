@@ -3,10 +3,11 @@ import { z } from "zod";
 import { can, PERMISSION_INFO, type Actor, type Permission } from "../../shared/permissions";
 import { EVENT_TYPES, MAX_WEBHOOKS, WEBHOOK_EVENTS, WEBHOOK_FIELD_SETS, webhookUrlProblem } from "../../shared/webhooks";
 import { normalizeTags } from "../../shared/schemas";
-import { nowSec } from "../db";
+import { claimSlot, nowSec, SEND_PREFIX } from "../db";
 import { validate, type AppEnv } from "../hono";
 import type { WebhookDeliveryDTO, WebhookDTO } from "../../shared/types";
-import { deliver, emit, encryptSecret, hidesProtected, listDeliveries, listWebhooks, newSecret, protectedLinks, redeliver, resetClickHooks, withoutProtected } from "../webhooks";
+import { withinLimit } from "./previews";
+import { deliver, emit, encryptSecret, getDelivery, hidesProtected, listDeliveries, listWebhooks, newSecret, protectedLinks, redeliver, resetClickHooks, withoutProtected } from "../webhooks";
 
 /** Events that carry data with its own permission: subscribing to them, or reading their payloads, needs it too. */
 const EVENT_PERMISSION: Partial<Record<string, Permission>> = {
@@ -64,6 +65,9 @@ async function storedHook(db: D1Database, id: number): Promise<{ url: string; fi
   }
   return { url: row.url ?? "", filters: row.filters ?? null, events: [...new Set([...events, ...(waiting?.results ?? []).flatMap((r) => (r.event_type ? [r.event_type] : []))])] };
 }
+
+/** Between two tests of one webhook, and between two times one delivery is sent again. */
+const SEND_INTERVAL_SEC = 5;
 
 const idParam = z.object({ id: z.coerce.number().int().positive() });
 const body = z.object({
@@ -183,11 +187,20 @@ export const webhooksApi = new Hono<AppEnv>()
   /** Sends a webhook.test event to this endpoint now and reports how it went. */
   .post("/:id/test", validate("param", idParam), async (c) => {
     const { id } = c.req.valid("param");
+    const hook = await storedHook(c.env.DB, id);
+    if (!hook) return c.json({ error: "Webhook not found, or paused" }, 404);
+    // The test says nothing, but its answer does: whether the endpoint is up, and what it replies. The same permissions as changing it.
+    const forbidden = forbiddenEvent(c.get("actor"), hook.events);
+    if (forbidden) return c.json({ error: forbidden }, 403);
+    // Each test is a request to someone's server and a row in the log.
+    const wait = await claimSlot(c.env.DB, `${SEND_PREFIX}hook:${id}`, SEND_INTERVAL_SEC);
+    if (wait !== null) return c.json({ error: `Wait ${wait} seconds between tests.` }, 429);
     const ids = await emit(c.env, "webhook.test", { message: "A test event from Shorthop. Your endpoint received and can verify webhooks." }, { only: id });
     if (!ids.length) return c.json({ error: "Webhook not found, or paused" }, 404);
     await deliver(c.env, { ids });
-    const delivery = (await listDeliveries(c.env, id)).find((d) => d.id === ids[0]);
-    return c.json({ delivery: delivery! });
+    const delivery = await getDelivery(c.env, ids[0]!);
+    if (!delivery) return c.json({ error: "Webhook not found, or paused" }, 404);
+    return c.json({ delivery });
   })
 
   /** Deliveries of events the caller may not see are left out, and only counted in `hidden`. */
@@ -199,12 +212,19 @@ export const webhooksApi = new Hono<AppEnv>()
 
   .post("/deliveries/:delivery/redeliver", validate("param", z.object({ delivery: z.string().regex(/^dlv_[A-Za-z0-9_-]{16}$/) })), async (c) => {
     const id = c.req.valid("param").delivery;
-    const row = await c.env.DB.prepare("SELECT webhook_id, event_type FROM webhook_deliveries WHERE id = ?").bind(id).first<{ webhook_id: number; event_type: string }>();
+    const row = await getDelivery(c.env, id);
     if (!row) return c.json({ error: "Delivery not found" }, 404);
     // Sending it again posts the stored payload to the webhook's address as it is now.
-    const forbidden = forbiddenEvent(c.get("actor"), [row.event_type]);
+    const forbidden = forbiddenEvent(c.get("actor"), [row.type]);
     if (forbidden) return c.json({ error: forbidden }, 403);
+    // Per delivery, so several can be sent again one after the other; per person for all of them together.
+    if (!(await withinLimit(c.env, `redeliver:${c.get("identity")}`))) return c.json({ error: "Too many deliveries sent again in a minute. Try again shortly." }, 429);
+    const wait = await claimSlot(c.env.DB, `${SEND_PREFIX}delivery:${id}`, SEND_INTERVAL_SEC);
+    if (wait !== null) return c.json({ error: `This delivery was just sent again. Wait ${wait} seconds.` }, 429);
     if (!(await redeliver(c.env, id))) return c.json({ error: "Delivery not found" }, 404);
-    const [delivery] = await readable(c, (await listDeliveries(c.env, row.webhook_id)).filter((d) => d.id === id));
+    // By its id: the log's list ends at the latest 100, and older ones can be sent again too.
+    const sent = await getDelivery(c.env, id);
+    if (!sent) return c.json({ error: "Delivery not found" }, 404);
+    const [delivery] = await readable(c, [sent]);
     return c.json({ delivery: delivery! });
   });

@@ -59,6 +59,9 @@ const LOGIN_REQUIRED: AuthFailure = { ok: false, status: 401, reason: "Log in wi
 export const PASSWORD_UNCONFIGURED =
   "Admin password is not configured. Set the ADMIN_PASSWORD secret (9 or more characters) under the Worker's Settings → Variables and Secrets, or run npm run setup -- password, then open this page again.";
 
+const BAD_AUTH_MODE: AuthFailure = { ok: false, status: 500, reason: 'ADMIN_AUTH must be empty, "access+password" or "password".' };
+const ACCESS_UNCONFIGURED: AuthFailure = { ok: false, status: 500, reason: "Admin access is not configured." };
+
 const DEV_IDENTITY = "dev@localhost";
 
 export type AdminAuthMode = "access+password" | "password";
@@ -66,7 +69,7 @@ export type AdminAuthMode = "access+password" | "password";
 /**
  * ADMIN_AUTH: empty or "access+password" keeps Cloudflare Access in front of the
  * password; only the exact value "password" turns Access off. Anything else is
- * a typo, and null makes every admin request fail.
+ * a typo, and null makes every admin and API request fail.
  */
 export function adminAuthMode(env: Env): AdminAuthMode | null {
   const v = env.ADMIN_AUTH ?? "";
@@ -91,7 +94,7 @@ export async function verifyIdentity(request: Request, env: Env): Promise<Access
     return { ok: true, email, owner: email === DEV_IDENTITY || ownerEmails(env).includes(email) };
   }
   const mode = adminAuthMode(env);
-  if (!mode) return { ok: false, status: 500, reason: 'ADMIN_AUTH must be empty, "access+password" or "password".' };
+  if (!mode) return BAD_AUTH_MODE;
   if (mode === "password") return { ok: true, email: PASSWORD_IDENTITY, owner: true };
   return verifyAccess(request, env);
 }
@@ -104,9 +107,7 @@ async function verifyAccess(request: Request, env: Env): Promise<AccessResult> {
   const origin = teamOrigin(env.ACCESS_TEAM_DOMAIN ?? "");
   const audiences = splitList(env.ACCESS_AUD);
   const owners = ownerEmails(env);
-  if (!origin || audiences.length === 0 || owners.length === 0) {
-    return { ok: false, status: 500, reason: "Admin access is not configured." };
-  }
+  if (!origin || audiences.length === 0 || owners.length === 0) return ACCESS_UNCONFIGURED;
 
   const token = request.headers.get("Cf-Access-Jwt-Assertion");
   if (!token) return { ok: false, status: 401, reason: "Missing Cloudflare Access token." };
@@ -193,6 +194,20 @@ async function apiFailureKey(env: Env, ip: string): Promise<string> {
   return `api:${hex}`;
 }
 
+/**
+ * Sign-in configuration that keeps the admin shut keeps the API shut too, or
+ * null: with a typo in ADMIN_AUTH nothing gets in, and while Access is on but
+ * not set up, personal keys wait, since nobody can sign in to see or revoke
+ * them. The API_TOKEN secret still works then: it's set and removed where that
+ * configuration is. Local development goes without, like the admin.
+ */
+function apiShut(request: Request, env: Env, personal: boolean): AuthFailure | null {
+  if (isDevBypass(request, env)) return null;
+  const mode = adminAuthMode(env);
+  if (!mode) return BAD_AUTH_MODE;
+  return personal && mode === "access+password" && !accessConfigured(env) ? ACCESS_UNCONFIGURED : null;
+}
+
 const TOO_MANY = "Too many failed attempts. Try again later.";
 
 /**
@@ -206,12 +221,15 @@ export async function verifyBearer(request: Request, env: Env, ctx?: WaitUntil):
   const header = request.headers.get("Authorization") ?? "";
   const presented = /^Bearer\s+(\S+)$/i.exec(header)?.[1] ?? "";
   if (!presented) return { ok: false, status: 401, reason: "Missing API key: send it as Authorization: Bearer <key>." };
+  const personal = presented.startsWith("shp_");
+  // Before the key is looked at, so it isn't counted as a wrong one either.
+  const shut = apiShut(request, env, personal);
+  if (shut) return shut;
 
   // Per /64 for IPv6, so rotating addresses inside one allocation doesn't escape the limit.
   const ip = ipBucket(request.headers.get("CF-Connecting-IP") ?? "unknown");
   const key = await apiFailureKey(env, ip);
   const now = nowSec();
-  const personal = presented.startsWith("shp_");
   // The lock and the key in one trip to D1. While the network is locked, what the key is makes no difference to the answer.
   const lookup = personal ? await apiKeyStmt(env.DB, presented) : null;
   const [locks, keys] = await env.DB.batch<{ locked_until: number } | KeyLookup>([env.DB.prepare("SELECT locked_until FROM auth_failures WHERE key = ?").bind(key), ...(lookup ? [lookup] : [])]);

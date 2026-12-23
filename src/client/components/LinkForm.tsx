@@ -309,7 +309,7 @@ export function LinkForm({ open, onOpenChange, link, initialSlug, initialDomain,
   const passwordError = f.passwordMode === "set" ? linkPasswordProblem(f.password) : null;
   const capNumber = Number(f.maxClicks);
   const capError = f.capOn && (!Number.isInteger(capNumber) || capNumber < 1 || capNumber > MAX_CLICK_LIMIT) ? `Enter a whole number from 1 to ${MAX_CLICK_LIMIT.toLocaleString("en")}.` : null;
-  const bioCheck = f.bio ? validateBio(f.bio, { selfHosts: domains }) : null;
+  const bioCheck = f.bio ? validateBio(f.bio, { selfHosts: domains, savedSocials: (base ?? link)?.bio?.socials }) : null;
   const bioProblems = bioCheck && !bioCheck.ok ? bioCheck.problems.map((p) => p.message) : [];
   const fileError = !f.asFile ? null : uploading ? "Wait for the upload to finish." : !f.file && !filesOn ? "File links aren't turned on yet." : !f.file ? "Choose the file this link opens." : !f.file.name.trim() ? "Give the file a name." : null;
   const trackingError = canTrack ? trackingProblem(tracking, policyQ.data?.policy, can("clicks.ip")) : null;

@@ -7,6 +7,7 @@ import { Dialog as D } from "radix-ui";
 import { useEffect, useMemo, useState, type ComponentType } from "react";
 import { useNavigate } from "react-router";
 import { api, call, keys } from "../api";
+import { commandItems } from "../lib/command";
 import { useDebounced } from "../lib/debounce";
 import { hostOf } from "../lib/format";
 import { linkPath, useLinkLabel } from "../lib/links";
@@ -28,7 +29,8 @@ export function CommandBar({ open, onOpenChange, onCreate }: { open: boolean; on
   const label = useLinkLabel();
   const can = useCan();
   const [text, setText] = useState("");
-  const q = useDebounced(text.trim());
+  const typed = text.trim();
+  const q = useDebounced(typed);
   const [active, setActive] = useState(0);
   const query = { q: q || undefined, tag: undefined, domain: undefined, status: "all" as const, light: "1" as const };
   const links = useQuery({ queryKey: keys.links(query), queryFn: ({ signal }) => call(api.links.$get({ query }, { init: { signal } })), enabled: open && q.length > 0, placeholderData: (prev) => prev });
@@ -57,8 +59,6 @@ export function CommandBar({ open, onOpenChange, onCreate }: { open: boolean; on
       ...(onCreate ? [{ id: "a-create", group: "Actions", label: "Create link", hint: "C", icon: Plus, run: () => { onOpenChange(false); onCreate(); } }] : []),
       { id: "a-theme", group: "Actions", label: "Switch theme", icon: SunMoon, run: () => saveTheme(savedTheme() === "dark" ? "light" : savedTheme() === "light" ? "auto" : "dark") },
     ];
-    const needle = q.toLowerCase();
-    const filtered = needle ? base.filter((i) => i.label.toLowerCase().includes(needle)) : base;
     const found: Item[] = q && links.data
       ? links.data.links.slice(0, 8).map((l) => ({
           id: `l-${l.domain}/${l.slug}`,
@@ -69,10 +69,11 @@ export function CommandBar({ open, onOpenChange, onCreate }: { open: boolean; on
           run: go(linkPath(l)),
         }))
       : [];
-    return [...found, ...filtered];
-  }, [q, links.data, label, navigate, onCreate, onOpenChange, can]);
+    // While the next answer is on its way, the links shown are those of an earlier search.
+    return commandItems(typed, base, found, links.isPlaceholderData ? "" : q);
+  }, [typed, q, links.data, links.isPlaceholderData, label, navigate, onCreate, onOpenChange, can]);
 
-  useEffect(() => setActive(0), [q]);
+  useEffect(() => setActive(0), [typed]);
   const current = Math.min(active, Math.max(0, items.length - 1));
 
   const onKey = (e: React.KeyboardEvent) => {
@@ -133,7 +134,7 @@ export function CommandBar({ open, onOpenChange, onCreate }: { open: boolean; on
                 </li>
               );
             })}
-            {!items.length ? <li className="ui-command-empty">{links.isFetching ? "Searching…" : `Nothing matches “${q}”.`}</li> : null}
+            {!items.length ? <li className="ui-command-empty">{links.isFetching || typed !== q ? "Searching…" : `Nothing matches “${typed}”.`}</li> : null}
           </ul>
           <div className="ui-command-foot">
             <span><kbd>↑</kbd><kbd>↓</kbd> move</span>

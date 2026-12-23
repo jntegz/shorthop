@@ -97,7 +97,7 @@ Generated from the server's own catalog (`scripts/skill-reference.ts`). Base URL
 | Endpoint | What it does | Permission |
 |---|---|---|
 | `POST /files` | Upload a file for a link to serve (raw bytes, up to 95 MB, with a Content-Length). Send the returned `key` as `file: { key }` when creating or changing a link. 501 without the FILES bucket | links.create or links.edit |
-| `POST /previews/images` | Upload a social-preview image (raw bytes, up to 5 MB) | links.create or links.edit |
+| `POST /previews/images` | Upload a social-preview image (raw bytes, up to 5 MB; in 24 hours at most 100 on Workers Free, 5,000 on Paid) | links.create or links.edit |
 | `POST /previews/fetch` | Read a page's own title, description and image | links.create or links.edit |
 | `POST /previews/ai/slug` | Workers AI: slug ideas for a destination (501 without the AI binding) | links.create or links.edit |
 | `POST /previews/ai/tags` | Workers AI: up to three of your existing tags for a destination (501 without the AI binding) | links.create or links.edit |
@@ -118,9 +118,9 @@ Generated from the server's own catalog (`scripts/skill-reference.ts`). Base URL
 | `PUT /webhooks/{id}` | Change a webhook (needs the permissions of the events it has, of deliveries still waiting, and of those it gets). Changing the address without links.edit stops it receiving where password-protected links go; saving with links.edit lifts that | settings.manage |
 | `POST /webhooks/{id}/rotate` | Make a new signing secret (needs the permissions of the webhook's events) | settings.manage |
 | `DELETE /webhooks/{id}` | Delete a webhook | settings.manage |
-| `POST /webhooks/{id}/test` | Send a test event | settings.manage |
+| `POST /webhooks/{id}/test` | Send a test event (needs the permissions of the webhook's events; every 5 seconds at most) | settings.manage |
 | `GET /webhooks/{id}/deliveries` | The last deliveries (only of events you may see; without links.edit, payloads leave out where password-protected links go) | settings.manage |
-| `POST /webhooks/deliveries/{delivery}/redeliver` | Send a delivery again (needs the permission of its event) | settings.manage |
+| `POST /webhooks/deliveries/{delivery}/redeliver` | Send a delivery again (needs the permission of its event; the same one every 5 seconds at most) | settings.manage |
 
 ## AI assistants
 

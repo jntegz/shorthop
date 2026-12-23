@@ -541,22 +541,30 @@ export async function listWebhooks(env: Env): Promise<WebhookDTO[]> {
   );
 }
 
+const deliveryDTO = (d: DeliveryRow): WebhookDeliveryDTO => ({
+  id: d.id,
+  eventId: d.event_id,
+  type: d.event_type,
+  status: d.status,
+  attempts: d.attempts,
+  nextAt: d.next_at,
+  httpStatus: d.last_status,
+  error: d.last_error,
+  lastAt: d.last_at,
+  durationMs: d.duration_ms,
+  createdAt: d.created_at,
+  payload: d.payload,
+});
+
+/** A webhook's latest deliveries, as its log shows them. Older ones are kept too (DELIVERY_RETENTION_DAYS): read one with getDelivery. */
 export async function listDeliveries(env: Env, webhookId: number): Promise<WebhookDeliveryDTO[]> {
   const { results } = await env.DB.prepare("SELECT * FROM webhook_deliveries WHERE webhook_id = ? ORDER BY created_at DESC, id LIMIT 100").bind(webhookId).all<DeliveryRow>();
-  return results.map((d) => ({
-    id: d.id,
-    eventId: d.event_id,
-    type: d.event_type,
-    status: d.status,
-    attempts: d.attempts,
-    nextAt: d.next_at,
-    httpStatus: d.last_status,
-    error: d.last_error,
-    lastAt: d.last_at,
-    durationMs: d.duration_ms,
-    createdAt: d.created_at,
-    payload: d.payload,
-  }));
+  return results.map(deliveryDTO);
+}
+
+export async function getDelivery(env: Env, id: string): Promise<WebhookDeliveryDTO | null> {
+  const row = await env.DB.prepare("SELECT * FROM webhook_deliveries WHERE id = ?").bind(id).first<DeliveryRow>();
+  return row && deliveryDTO(row);
 }
 
 // ---- link.clicked: straight from the redirect -----------------------------------------------

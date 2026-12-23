@@ -51,6 +51,8 @@ export interface PlanLimits {
   webRollupRows: number;
   /** Unused uploads removed per cleanup run: one KV delete and one D1 delete each. */
   prunedUploads: number;
+  /** Images (previews, QR logos, avatars) the workspace may upload in 24 hours: one KV write each, of the 1,000 a day links are saved with on Free. */
+  uploadsPerDay: number;
   /** KV operations the purge's final sweep of leftover keys may spend. */
   purgeSweep: number;
   /** Days of exchange rates one revenue run may fetch. */
@@ -106,6 +108,7 @@ export const PAID: PlanLimits = {
   webRollupNames: 5_000,
   webRollupRows: Number.POSITIVE_INFINITY,
   prunedUploads: 200,
+  uploadsPerDay: 5_000,
   purgeSweep: 900,
   fxDays: 10,
   fxPending: 500,
@@ -149,6 +152,8 @@ export const FREE: PlanLimits = {
   webRollupNames: 500,
   webRollupRows: 3_000,
   prunedUploads: 15,
+  // At most a tenth of the day's KV writes, and half of KV's 1 GB if each is as large as allowed.
+  uploadsPerDay: 100,
   purgeSweep: 40,
   fxDays: 1,
   // One query and one batch, however many: this limits the rows, not the calls.

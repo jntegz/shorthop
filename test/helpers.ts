@@ -17,11 +17,15 @@ export const API = `${ORIGIN}/api`;
 export const API_TOKEN = "test-api-token-0123456789abcdef";
 export const bearer = { Authorization: `Bearer ${API_TOKEN}` };
 
+/** Personal keys only work where people can sign in (apiShut in src/worker/auth.ts): requests with one get Access settings unless a test sets its own. */
+const ACCESS_SET = { ACCESS_TEAM_DOMAIN: "team.cloudflareaccess.com", ACCESS_AUD: "aud-tag-123" } as Partial<Env>;
+
 /** Calls the Worker and waits for its background work (analytics) to finish. */
 export async function call(input: string | Request, init?: RequestInit, envOverride: Partial<Env> = {}): Promise<Response> {
   const request = typeof input === "string" ? new Request(input, init) : input;
   const ctx = createExecutionContext();
-  const res = await worker.fetch(request as Parameters<typeof worker.fetch>[0], { ...env, ...envOverride }, ctx);
+  const withKey = /^Bearer shp_/.test(request.headers.get("Authorization") ?? "") ? ACCESS_SET : {};
+  const res = await worker.fetch(request as Parameters<typeof worker.fetch>[0], { ...env, ...withKey, ...envOverride }, ctx);
   await waitOnExecutionContext(ctx);
   return res;
 }
@@ -35,6 +39,9 @@ export function captureClicks() {
 export async function putLink(slug: string, link: Partial<KvLink> & { u: string }, domain = "sh.example"): Promise<void> {
   await env.LINKS.put(`${domain}/${slug}`, JSON.stringify({ a: 1, e: null, utm: 0, qp: 0, ...link }));
 }
+
+/** Ends the waits between tests of a webhook, resends, connection checks and imports (claimSlot), as a few seconds would. */
+export const skipWaits = () => env.DB.prepare("DELETE FROM settings WHERE key LIKE 'send_at:%'").run();
 
 export function json(body: unknown, headers: Record<string, string> = {}): RequestInit {
   return { method: "POST", headers: { "Content-Type": "application/json", ...bearer, ...headers }, body: JSON.stringify(body) };

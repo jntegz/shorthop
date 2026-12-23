@@ -3,19 +3,25 @@
 What changed in each Shorthop release, and what to do when you upgrade.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [2.0.7] - 2026-12-23
 
 A review of the whole code for wasted Cloudflare usage, slow paths, wrong revenue figures and security. No feature changes, but an install reads far fewer database rows, redirects don't wait for the database, and several revenue figures are corrected. Read **Upgrading** before you update.
 
 ### Fixed: revenue figures
 
-- **Changing a website's currency** either finishes or changes nothing. On Workers Free it could stop halfway on a long history, and the old amounts stayed under the new currency. The same goes for changing how sales are credited.
+- **Changing a website's currency** either finishes or changes nothing. On Workers Free it could stop halfway on a long history, and the old amounts stayed under the new currency. The same goes for changing how sales are credited. A payment or subscription that changes at that moment no longer keeps an amount in the old currency: the daily job converts it.
 - **Stripe payments in ISK and UGX** were shown 100 times too high. Stored ones are corrected by the update.
 - **Currency units no longer depend on the runtime.** They came from the JavaScript engine's own tables, which differ between versions (for HUF and IDR, for example). They are now a fixed list from ISO 4217. Amounts converted from or to HUF and IDR were off by a factor of 100, and the update has them converted again. Every stored amount now says which rule it was stored by.
 - **Disputes that end without a loss** give the money back: Stripe's closed early warnings, PayPal disputes the buyer cancelled and Dodo's `dispute.cancelled`.
 - **Two part payments of one PayPal order** count as two, not one. Two Stripe events about one sale that arrive together count as one, not two.
-- **MRR of Stripe and Paddle subscriptions** adds up all their items, not only the first. A price that isn't known (tiered or metered) counts as unknown, not 0 and not the price before it, and the latest payment stands in for it.
+- **MRR of Stripe and Paddle subscriptions** adds up all their items, not only the first. A price that isn't known (tiered or metered) counts as unknown, not 0 and not the price before it, and the latest payment stands in for it. A new price for which no exchange rate is known yet no longer keeps the old price's value; it is converted once there is a rate.
 - **Importing past payments** keeps refunds on their own date, includes Gumroad refunds, and can go on from where a failed import stopped. The hint says what each provider's import leaves out.
+
+### Fixed: links and the admin
+
+- **Deleted and edited links stay that way** while many links are published at once (Republish all links, an import, the malware check). A link deleted at that moment could go on redirecting, and an edit could be undone for visitors.
+- **A link made again right after it was deleted** keeps working. Removing the old one's record could take the new one's with it, so the new link answered "not found" until it was saved again.
+- **The command bar** opens what you typed. Pressing Enter before the search had caught up could open a result for the text before.
 
 ### Changed: less of your Cloudflare allowance
 
@@ -28,7 +34,7 @@ A review of the whole code for wasted Cloudflare usage, slow paths, wrong revenu
 
 ### Changed: faster redirects
 
-- **A redirect doesn't wait for the database.** The list of tracked websites used to be read again now and then while a visitor waited. It is now refreshed after the response, and only a freshly started Worker reads it before one, for at most half a second.
+- **A redirect doesn't wait for the database.** The list of tracked websites used to be read again now and then while a visitor waited. It is now refreshed after the response, and only a freshly started Worker reads it before one, for at most half a second. A list more than five minutes old is waited for too, for at most 0.2 seconds, so a click doesn't follow settings from hours ago.
 - **Installs from the Deploy to Cloudflare button** no longer write to the database each time the Worker starts.
 
 ### Security
@@ -37,11 +43,21 @@ A review of the whole code for wasted Cloudflare usage, slow paths, wrong revenu
 - **Payment webhooks** check at most five signatures. One unsigned request could make the Worker check about 1,900.
 - **Changing your password** stops at the limit also when guesses arrive at the same moment.
 - **Invented page names** can't fill the database: the daily totals keep the most used names per website and list (Free 500, at most 3,000 rows a day in all; Paid 5,000).
+- **The optional bot check (Turnstile)** lets a login through without a check only when Cloudflare can't answer or no longer knows `TURNSTILE_SECRET`. Any other error answer used to count as an outage too.
+- **Code Mode** can no longer make your Shorthop call an address on the spot. Text an assistant reads could have asked its code to put data in a link's address, have a destination check open it, and delete the link again. Code can't start destination checks or test and resend webhooks any more, nor download payments as CSV. The host names of links it writes are looked up by the half-hourly run instead of at once, so the malware warning on such a link comes later: usually within 30 minutes, at night (UTC) up to a few hours. [SECURITY.md](SECURITY.md) says what an assistant's key can still send out.
+- **Testing a webhook** takes the permissions of the events it carries, as changing it already did.
+- **A bio page's social links** are looked up as malware and phishing and checked by Link health, like its buttons. Networks that refuse automated checks show as "can't check". A social link can't be one of your own short links: add those as a button. One that is already on a page stays, and the page can still be saved.
+- **Uploads and repeated requests** have limits. Images: 120 a minute per person, and 100 in 24 hours for the whole workspace on Workers Free (Paid: 5,000), because each one uses up a write that links are saved with. Tests of a webhook, resends of a delivery, checks of a payment connection and starts of an import wait 5 seconds.
+- **A typo in `ADMIN_AUTH`** closes the API as well as the admin. While Cloudflare Access is on but not set up, personal API keys don't work, and neither does the key of someone who has no password.
+- **Payment connections** can't name any of Shorthop's own settings as their Cloudflare secret. A few newer ones were missing from the list.
+- **Papa Parse 5.7.2**, which reads CSV imports in your browser, with the fix for [GHSA-2m3w-6mh6-8j3w](https://github.com/advisories/GHSA-2m3w-6mh6-8j3w): a crafted file could freeze the page. For development, newer Wrangler and Cloudflare plugins with fixes in `ws` and `semver`.
+- **Vite 8.3.7** for development, with the fix for [GHSA-p4f5-76q4-ffq7](https://github.com/advisories/GHSA-p4f5-76q4-ffq7). It only concerned a development server opened to the network (`--host`), not a deployed Shorthop.
+- **Sending an old webhook delivery again** answers with the delivery also when it isn't among the latest 100. The API sent an empty answer.
 - **Campaign reports** show the links the tag has now. After a tag moved from one link to another, the old link's numbers could stay for five minutes.
 
 ### Upgrading
 
-1. **Update as usual.** Two migrations: `0054` adds an index on tracked clicks and makes the one on daily totals smaller. `0055` marks which units each stored amount is in. The new version corrects the wrong ones when the next payment arrives, or in its first half-hourly run (steps 2 and 3). Building the indexes writes one row per tracked click, daily link total and missed path you have stored, once. On Workers Free with tens of thousands of them, update when little else is happening, because those writes count towards that day's 100,000.
+1. **Update as usual.** Three migrations: `0054` adds an index on tracked clicks and makes the one on daily totals smaller. `0055` marks which units each stored amount is in. `0056` makes a bio page's social links destinations, has pages with them looked up again, and adds a small index on uploaded images. The new version corrects the wrong amounts when the next payment arrives, or in its first run at half past the hour (steps 2 and 3). If that fails it is tried again every hour, and payments and destination checks go on meanwhile; only Stripe payments in ISK and UGX are refused until then, and Stripe sends them again. Building the indexes writes one row per tracked click, daily link total and missed path you have stored, once. On Workers Free with tens of thousands of them, update when little else is happening, because those writes count towards that day's 100,000.
 2. **If you take ISK or UGX through Stripe:** payments in your website's own currency are right after that. The half-hourly run converts up to 200 others on Free and 500 on Paid. The rest count as 0 until the next nights' 03:00 UTC runs. A backup made before this update still holds the old amounts. Restored with this version's script, they are corrected in the same way.
 3. **If a website is in HUF or IDR, or is paid in them:** its converted amounts are cleared and worked out again, in the same steps of 200 or 500. What waits counts as 0. **Match again** in the website's Payments list does the next batch at once. Backups are the same as in step 2.
 4. **If you take HUF, IDR, COP, PKR or a similar currency through the API, PayPal or FastSpring:** older payments may now show 100 times too low. Check a few, and correct them with the command in [SETUP.md](docs/SETUP.md#old-amounts).
@@ -731,6 +747,7 @@ A new admin, and the features that make Shorthop a place to move your links to.
 
 First release.
 
+[2.0.7]: https://github.com/jntegz/shorthop/compare/v2.0.6...v2.0.7
 [2.0.6]: https://github.com/jntegz/shorthop/compare/v2.0.5...v2.0.6
 [2.0.5]: https://github.com/jntegz/shorthop/compare/v2.0.4...v2.0.5
 [2.0.4]: https://github.com/jntegz/shorthop/compare/v2.0.3...v2.0.4

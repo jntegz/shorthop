@@ -4,13 +4,17 @@ import { fetchPreviewSchema } from "../../shared/schemas";
 import { readCapped } from "../body";
 import { selfHosts } from "../domains";
 import { validate, type AppEnv } from "../hono";
-import { fetchDestinationPreview, savePreviewImage } from "../preview";
+import { fetchDestinationPreview, savePreviewImage, uploadsUsedUp } from "../preview";
 import { aiAvailable, suggestSlugs, suggestTags, writePreview } from "../ai";
 import { reportTagProblems, tagCounts } from "./links";
 
 export const previewsApi = new Hono<AppEnv>()
   /** Uploads a preview image: the raw bytes as the body. The link refers to it once saved. */
   .post("/images", async (c) => {
+    // Each upload is a KV write, and those are what links are saved with: per person a minute, and for everyone a day.
+    if (!(await withinLimit(c.env, `upload:${c.get("identity")}`))) return c.json({ error: TOO_MANY_UPLOADS }, 429);
+    const full = await uploadsUsedUp(c.env);
+    if (full) return c.json({ error: full }, 429);
     const body = await readCapped(c.req.raw, PREVIEW_IMAGE_MAX_BYTES);
     if (!body) return c.json({ error: "The image must be 5 MB or smaller." }, 413);
     const result = await savePreviewImage(c.env, body.buffer as ArrayBuffer);
@@ -67,12 +71,14 @@ export const previewsApi = new Hono<AppEnv>()
     return c.json(result);
   });
 
-/** One request against PUBLIC_LIMITER under `key`. A limiter error lets it through. */
-export async function withinLimit(env: Env, key: string): Promise<boolean> {
+export const TOO_MANY_UPLOADS = "Too many uploads in a minute. Try again shortly.";
+
+/** One request against PUBLIC_LIMITER (120 a minute), or another limiter, under `key`. A limiter error lets it through. */
+export async function withinLimit(env: Env, key: string, limiter: RateLimit = env.PUBLIC_LIMITER): Promise<boolean> {
   try {
-    return (await env.PUBLIC_LIMITER.limit({ key })).success;
+    return (await limiter.limit({ key })).success;
   } catch (err) {
-    console.error(JSON.stringify({ message: "preview rate limiter failed", error: String(err) }));
+    console.error(JSON.stringify({ message: "rate limiter failed", error: String(err) }));
     return true;
   }
 }

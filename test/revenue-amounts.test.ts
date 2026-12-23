@@ -5,14 +5,14 @@
 import { env } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { minorFactor, type ConnectionDTO, type SiteDTO, type SiteOverviewDTO } from "../src/shared/sites";
-import { convertNow } from "../src/worker/revenue/fx";
+import { convertNow, reconvertStmts, refreshFx } from "../src/worker/revenue/fx";
 import { storePayment, storeSubscription } from "../src/worker/revenue/ingest";
 import { ADAPTERS } from "../src/worker/revenue/providers";
 import { recurringTotal } from "../src/worker/revenue/recurring";
 import type { NormalizedEvent, NormalizedPayment } from "../src/worker/revenue/types";
 import { subscriptionStats } from "../src/worker/web/queries";
 import { resetSiteCaches } from "../src/worker/web/sites";
-import { API, call, json, resetData } from "./helpers";
+import { API, call, json, resetData, skipWaits } from "./helpers";
 
 const DAY = 86400;
 const headers = json({}).headers;
@@ -162,6 +162,83 @@ describe("changing a site's currency or attribution", () => {
     expect((await patch(site, { currency: "GBP", name: "Renamed" }, { DB })).status).toBe(200);
     expect(await siteNow(site)).toMatchObject({ currency: "GBP", name: "Renamed" });
     expect((await amounts()).map((r) => r.amount_site_minor)).toEqual(Array(5).fill(640));
+  });
+
+  it("leaves nothing in the old currency when a subscription changes or arrives meanwhile", async () => {
+    const site = await siteWithPayments(1);
+    await env.DB.prepare(
+      "INSERT INTO subscriptions (id, site_id, provider, status, interval_unit, interval_count, amount_minor, currency, mrr_site_minor, started_at, updated_at) VALUES ('api:changed', ?1, 'api', 'active', 'month', 1, 1000, 'USD', 1000, 1, 1)",
+    )
+      .bind(site.id)
+      .run();
+    const stmts = await reconvertStmts(env.DB, site.id, "GBP");
+    // Between the read and the batch: a new price, and a new subscription, in the old currency.
+    await env.DB.batch([
+      env.DB.prepare("UPDATE subscriptions SET amount_minor = 5000, mrr_site_minor = 5000 WHERE id = 'api:changed'"),
+      env.DB.prepare(
+        "INSERT INTO subscriptions (id, site_id, provider, status, interval_unit, interval_count, amount_minor, currency, mrr_site_minor, started_at, updated_at) VALUES ('api:new', ?1, 'api', 'active', 'month', 1, 2000, 'USD', 2000, 1, 1)",
+      ).bind(site.id),
+    ]);
+    await env.DB.batch([...stmts, env.DB.prepare("UPDATE sites SET currency = 'GBP' WHERE id = ?1").bind(site.id)]);
+    const mrr = () => all("SELECT id, mrr_site_minor AS mrr FROM subscriptions ORDER BY id");
+    expect(await mrr()).toEqual([{ id: "api:changed", mrr: null }, { id: "api:new", mrr: null }, { id: "api:s", mrr: 640 }]);
+    // The daily job fills in the rest.
+    await refreshFx(env.DB);
+    expect(await mrr()).toEqual([{ id: "api:changed", mrr: 3200 }, { id: "api:new", mrr: 1280 }, { id: "api:s", mrr: 640 }]);
+  });
+
+  it("leaves a refund that grew and a charge that was confirmed meanwhile to the daily job", async () => {
+    const site = await siteWithPayments(2);
+    const pay = (id: string, kind: string, amount: number, inSite: number, unverified: number) =>
+      env.DB.prepare("INSERT INTO payments (id, site_id, provider, kind, occurred_at, amount_minor, currency, amount_site_minor, created_at, unverified) VALUES (?1, ?2, 'api', ?3, ?4, ?5, 'USD', ?6, 1, ?7)").bind(id, site.id, kind, now(), amount, inSite, unverified);
+    await env.DB.batch([pay("refund", "refund", -300, -300, 0), pay("held", "charge", 1000, 0, 1), pay("still-held", "charge", 1000, 0, 1)]);
+    const stmts = await reconvertStmts(env.DB, site.id, "GBP");
+    await env.DB.batch([
+      env.DB.prepare("UPDATE payments SET amount_minor = -900, amount_site_minor = -900 WHERE id = 'refund'"),
+      env.DB.prepare("UPDATE payments SET unverified = 0, amount_site_minor = 1000 WHERE id = 'held'"),
+    ]);
+    await env.DB.batch([...stmts, env.DB.prepare("UPDATE sites SET currency = 'GBP' WHERE id = ?1").bind(site.id)]);
+    const inSite = async () => Object.fromEntries((await amounts()).map((r) => [r.id, r.amount_site_minor]));
+    expect(await inSite()).toEqual({ "api:charge:p000": 640, "api:charge:p001": 640, refund: null, held: null, "still-held": 0 });
+    await refreshFx(env.DB);
+    expect(await inSite()).toEqual({ "api:charge:p000": 640, "api:charge:p001": 640, refund: -576, held: 640, "still-held": 0 });
+  });
+
+  it("doesn't write the daily job's amounts in a currency the site no longer has", async () => {
+    const site = await siteWithPayments(1);
+    /** The site changes its currency while the job, which has read it already, looks up rates. */
+    const changedMeanwhile = () => {
+      let changed = false;
+      return new Proxy(env.DB, {
+        get(target, key) {
+          if (key === "batch")
+            return async (stmts: D1PreparedStatement[]) => {
+              if (!changed) await target.prepare("UPDATE sites SET currency = 'GBP' WHERE id = ?1").bind(site.id).run();
+              changed = true;
+              return target.batch(stmts);
+            };
+          const value = Reflect.get(target, key) as unknown;
+          return typeof value === "function" ? (value as (...a: unknown[]) => unknown).bind(target) : value;
+        },
+      });
+    };
+    const values = async () => [(await amounts())[0]!.amount_site_minor, (await all<{ m: number | null }>("SELECT mrr_site_minor AS m FROM subscriptions"))[0]!.m];
+    const usdAgain = () => env.DB.prepare("UPDATE sites SET currency = 'USD' WHERE id = ?1").bind(site.id).run();
+
+    // A payment in another currency, so the job needs rates for it.
+    await env.DB.batch([env.DB.prepare("UPDATE payments SET currency = 'HUF', amount_minor = 400000, amount_site_minor = NULL")]);
+    await refreshFx(changedMeanwhile());
+    expect((await values())[0]).toBeNull();
+    await refreshFx(env.DB);
+    expect((await values())[0]).toBe(800);
+
+    // And a subscription, with no payment waiting.
+    await usdAgain();
+    await env.DB.prepare("UPDATE subscriptions SET currency = 'HUF', amount_minor = 4800000, mrr_site_minor = NULL").run();
+    await refreshFx(changedMeanwhile());
+    expect((await values())[1]).toBeNull();
+    await refreshFx(env.DB);
+    expect((await values())[1]).toBe(800);
   });
 
   it("credits payments again by the new model, refunds with their charge", async () => {
@@ -380,6 +457,7 @@ describe("importing Gumroad's past sales", () => {
     const run = async () => {
       let cursor: string | null = null;
       let imported = 0;
+      await skipWaits();
       do {
         const res = await call(`${API}/sites/${site.id}/connections/${conn.id}/import`, json({ days: 365, cursor }));
         expect(res.status).toBe(200);

@@ -80,22 +80,39 @@ export async function repairAmountUnits(db: D1Database, fxDays: number, fxPendin
 
 // Per isolate: nothing from before the list is waiting any more.
 let unitsSettled = false;
+/** After a correction that failed, payments don't try it again for this long: each try can take until D1 gives up. */
+const SETTLE_RETRY_MS = 60_000;
+let settleFailedAt = 0;
 
 /**
  * Before a payment or subscription is stored: amounts from before the list are
  * corrected now rather than at the next half-hourly run, so a new amount is never
  * compared with an old one. One read per isolate. The mark stays for that run:
  * the version before may still be storing its last requests.
+ *
+ * When that fails, the payment is stored all the same and the half-hourly run
+ * corrects the old ones. Only where old and new amounts can't be told apart
+ * (HUNDREDTHS) is it refused, for the provider to send again.
  */
-export async function settleAmountUnits(db: D1Database): Promise<void> {
+export async function settleAmountUnits(db: D1Database, provider: string, currency: string | null | undefined): Promise<void> {
   if (unitsSettled) return;
-  if ((await getSetting(db, UNITS_PENDING_KEY)) !== null) await db.batch(REPAIRS.map((sql) => db.prepare(sql)));
-  unitsSettled = true;
+  if (Date.now() - settleFailedAt >= SETTLE_RETRY_MS) {
+    try {
+      if ((await getSetting(db, UNITS_PENDING_KEY)) !== null) await db.batch(REPAIRS.map((sql) => db.prepare(sql)));
+      unitsSettled = true;
+      return;
+    } catch (err) {
+      settleFailedAt = Date.now();
+      console.error(JSON.stringify({ message: "stored amounts not corrected yet", error: String(err) }));
+    }
+  }
+  if (provider === "stripe" && (currency === "ISK" || currency === "UGX")) throw new Error("Amounts stored before the update aren't corrected yet");
 }
 
 /** Tests only: look again whether amounts wait. */
 export function resetAmountUnits(): void {
   unitsSettled = false;
+  settleFailedAt = 0;
 }
 
 interface StoredCharge {

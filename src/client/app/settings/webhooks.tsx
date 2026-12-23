@@ -439,8 +439,8 @@ export function WebhooksSection() {
                     icon={Send}
                     onClick={() => test.mutate(h)}
                     loading={testing}
-                    disabled={!h.active || (test.isPending && !testing)}
-                    title={h.active ? undefined : "Paused: turn it on to send a test"}
+                    disabled={!h.active || h.urlHidden || (test.isPending && !testing)}
+                    title={h.urlHidden ? "It carries events you can't see, so you can't test it" : h.active ? undefined : "Paused: turn it on to send a test"}
                   >
                     Test
                   </Button>

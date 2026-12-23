@@ -117,6 +117,32 @@ describe("link-in-bio pages", () => {
   });
 });
 
+describe("a social link to a short domain, saved before they were refused", () => {
+  const own = { network: "website", url: "https://sh.example/about" };
+  const page = { ...bio([{ label: "Site", url: "https://example.com/" }]), socials: [own], socialsAt: "top", share: false };
+  const saved = async () => {
+    expect((await call(`${API}/links`, json({ slug: "me", target: "https://example.com/", bio: { ...page, socials: [] } }))).status).toBe(201);
+    await env.DB.prepare("UPDATE links SET bio = json_set(bio, '$.socials', json(?1)) WHERE slug = 'me'").bind(JSON.stringify([own])).run();
+  };
+  const edit = (b: unknown) => call(`${API}/links/sh.example/me`, { ...json({ bio: b }), method: "PATCH" });
+
+  it("stays while the rest of the page changes, but no other can be added", async () => {
+    await saved();
+    expect((await edit({ ...page, text: "New text" })).status).toBe(200);
+    expect(JSON.parse((await env.DB.prepare("SELECT bio FROM links WHERE slug = 'me'").first<{ bio: string }>())!.bio)).toMatchObject({ text: "New text", socials: [own] });
+    expect((await edit({ ...page, socials: [own, { network: "website", url: "https://sh.example/other" }] })).status).toBe(400);
+    // Once removed, it can't come back.
+    expect((await edit({ ...page, socials: [] })).status).toBe(200);
+    expect((await edit(page)).status).toBe(400);
+  });
+
+  it("comes along when an export is imported", async () => {
+    const res = await call(`${API}/import`, json({ rows: [{ slug: "moved", target: "https://example.com/", config: { bio: page } }] }));
+    expect(await res.json()).toMatchObject({ created: 1, errors: 0 });
+    expect(JSON.parse((await env.DB.prepare("SELECT bio FROM links WHERE slug = 'moved'").first<{ bio: string }>())!.bio)).toMatchObject({ socials: [own] });
+  });
+});
+
 describe("bio pages from stored data", () => {
   const stored = (over: Partial<BioPage>): BioPage => ({ ...bio([{ label: "Site", url: "https://example.com/" }]), socials: [], socialsAt: "top", share: false, ...over }) as BioPage;
   const render = (b: BioPage) => renderBio(b, { domain: "sh.example", linkHref: (l) => `https://${l.domain}/${l.slug}` });

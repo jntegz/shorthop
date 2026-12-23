@@ -8,8 +8,8 @@ import { capCount, capReset } from "../click-cap";
 import { hashLinkPassword } from "../link-password";
 import { parseRouting, splitChanged, validateRouting, type RouteRule, type Routing, type RoutingError } from "../../shared/routing";
 import { pullLinks, VendorError } from "../import/vendors";
-import { destinationGroups, safetyOfEach, UNSAFE_FLAGGED, UNSAFE_NONE, UNSAFE_TRUSTED, unsafeFrom } from "../safety";
-import { bioButtonUrls, parseBio, validateBio, type BioPage } from "../../shared/bio";
+import { destinationGroups, lookupsNow, safetyOfEach, UNSAFE_FLAGGED, UNSAFE_NONE, UNSAFE_TRUSTED, unsafeFrom } from "../safety";
+import { bioUrls, parseBio, validateBio, type BioPage } from "../../shared/bio";
 import { deletedQuerySchema, bulkSchema, byTargetQuerySchema, pullSchema, createLinkSchema, exportQuerySchema, importSchema, redirectExportQuerySchema, linkParamSchema, normalizeTags, restoreVersionQuerySchema, tagParamSchema, tagRenameSchema, versionParamSchema, listQuerySchema, resyncQuerySchema, updateLinkSchema } from "../../shared/schemas";
 import { isCheckProblem, isChecked, MONITOR_DEFAULT, MONITOR_NEVER, MONITOR_ON, type CheckStatus } from "../../shared/link-check";
 import { can, PERMISSION_INFO } from "../../shared/permissions";
@@ -17,7 +17,7 @@ import { generateSlug, validateSlug } from "../../shared/slug";
 import { normalizeTarget, validateUtmTemplate } from "../../shared/target";
 import type { BulkResult, CapDTO, ImportResult, ImportRowResult, LinkDTO, LinkListItem } from "../../shared/types";
 import { fullTokenScope, TOKEN_SCOPE_ERROR } from "../auth";
-import { dropFromKv, getDefaultUtm, getLink, hasTag, kvKey, nowSec, OFF_HOME, publish, published, publishLatest, publishSaved, samePublished, splitKey, toDTO, type LinkRow } from "../db";
+import { dropDeleted, getDefaultUtm, getLink, hasTag, kvKey, nowSec, OFF_HOME, publish, publishAll, published, publishLatest, publishSaved, samePublished, splitKey, toDTO, type LinkRow } from "../db";
 import { configuredDomains, domainsOf, isConfiguredDomain, NO_DOMAIN_ERROR, selfHosts, shortOrigin } from "../domains";
 import { claimUploads, linkFile, releaseStmts } from "../files";
 import { csv, validate, type AppEnv } from "../hono";
@@ -262,7 +262,7 @@ function restoreProblem(c: Context<AppEnv>, r: LinkRow): string | null {
   }
   const bio = parseBio(r.bio);
   if (bio) {
-    const checked = validateBio(bio, { selfHosts: selfHosts(c.env, c.req.raw) });
+    const checked = validateBio(bio, { selfHosts: selfHosts(c.env, c.req.raw), savedSocials: bio.socials });
     if (!checked.ok) return `This version can't be restored: bio page: ${checked.problems[0]!.message}`;
   }
   if (r.backup_url) {
@@ -302,7 +302,7 @@ function backupProblem(r: Pick<LinkRow, "backup_url" | "target" | "bio" | "file"
 async function bioFor(c: Context<AppEnv>, input: BioPage | null | undefined, prev: string | null): Promise<{ ok: true; json: string | null } | { ok: false; error: string }> {
   if (input === undefined) return { ok: true, json: prev };
   if (input === null) return { ok: true, json: null };
-  const checked = validateBio(input, { selfHosts: selfHosts(c.env, c.req.raw) });
+  const checked = validateBio(input, { selfHosts: selfHosts(c.env, c.req.raw), savedSocials: parseBio(prev)?.socials });
   if (!checked.ok) return { ok: false, error: `bio: ${checked.problems[0]!.message}` };
   const linked = checked.bio.blocks.flatMap((b) => ("link" in b ? [b.link] : []));
   if (linked.length) {
@@ -349,7 +349,7 @@ async function fileGone(db: D1Database, row: Pick<LinkRow, "file">): Promise<boo
  */
 async function checkSafety(env: Env, row: Pick<LinkRow, "target" | "routing" | "backup_url" | "bio" | "unsafe" | "unsafe_at">): Promise<void> {
   const groups = destinationGroups(row.target, row.routing, row.backup_url, row.bio);
-  const { verdicts } = await safetyOfEach(env, groups, planLimits(env).inlineLookups);
+  const { verdicts } = await safetyOfEach(env, groups, lookupsNow(env));
   const { unsafe, known } = unsafeFrom(verdicts[0], groups.length > 1 ? verdicts[1] : null);
   row.unsafe = unsafe;
   row.unsafe_at = known ? nowSec() : null;
@@ -454,7 +454,7 @@ const MAY_PUBLISH_SEC = 60;
 function sweepDeleted(c: Context<AppEnv>, deleted: LinkRow[]): void {
   const since = nowSec() - MAY_PUBLISH_SEC;
   const recent = deleted.filter((r) => r.updated_at >= since).sort((a, b) => b.updated_at - a.updated_at);
-  for (const r of recent.slice(0, planLimits(c.env).bulkSweep)) c.executionCtx.waitUntil(dropFromKv(c.env, r.domain, r.slug));
+  c.executionCtx.waitUntil(dropDeleted(c.env, recent.slice(0, planLimits(c.env).bulkSweep)));
 }
 
 export const linksApi = new Hono<AppEnv>()
@@ -506,8 +506,8 @@ export const linksApi = new Hono<AppEnv>()
     const checkOf = new Map(checks.results.map((r) => [r.target, r]));
     let links: LinkListItem[] = results.map((r) => {
       const key = linkKey(r.domain, r.slug);
-      // The worst state across the target, every routed destination and the bio page's own buttons.
-      const urls = [r.target, ...(parseRouting(r.routing)?.rules.filter((x) => x.enabled).flatMap((x) => x.variants.map((v) => v.url)) ?? []), ...bioButtonUrls(parseBio(r.bio))];
+      // The worst state across the target, every routed destination and the bio page's own buttons and social links.
+      const urls = [r.target, ...(parseRouting(r.routing)?.rules.filter((x) => x.enabled).flatMap((x) => x.variants.map((v) => v.url)) ?? []), ...bioUrls(parseBio(r.bio))];
       const ch = !r.file && isChecked(r.monitor, scope) ? worstCheck(urls.map((u) => checkOf.get(u))) : undefined;
       return {
         ...dto(c, r),
@@ -643,7 +643,7 @@ export const linksApi = new Hono<AppEnv>()
           await Promise.all(latest.filter((row) => !samePublished(row, sent.get(linkKey(row.domain, row.slug))!)).map(publishRow));
           // Deleted meanwhile: what was published above would keep redirecting, with no link left in the admin to remove.
           for (const row of latest) sent.delete(linkKey(row.domain, row.slug));
-          for (const row of sent.values()) c.executionCtx.waitUntil(dropFromKv(c.env, row.domain, row.slug));
+          c.executionCtx.waitUntil(dropDeleted(c.env, [...sent.values()]));
         }
       }
       const events: Event[] = saved.map(({ row, before, after }) => ({ type: "link.updated", data: { link: linkPayload(row), changes: changedFields(before, after) } }));
@@ -910,10 +910,10 @@ export const linksApi = new Hono<AppEnv>()
       return c.json({ error: "Couldn't remove the link from KV, so it wasn't deleted. Try again in a minute.", link: dto(c, existing) }, 502);
     }
     const [, removed] = await c.env.DB.batch<LinkRow>([...deleteStmts(c.env.DB, domain, slug, c.get("identity"), nowSec()), ...releaseStmts(c.env.DB, [existing.file])]);
-    // Again, for anything that published between the two steps above: an edit (its own check covers later ones), and
-    // republishers that leave updated_at as it was (/resync, the unsafe backlog, the tracking policy), so not sweepDeleted.
+    // Again, for anything that published between the two steps above: an edit, and republishers that leave updated_at as
+    // it was (/resync, the unsafe backlog, the tracking policy), so not sweepDeleted. Their own checks cover later ones.
     // In the background, and never throwing: the link is deleted whatever comes of it.
-    c.executionCtx.waitUntil(dropFromKv(c.env, domain, slug));
+    c.executionCtx.waitUntil(dropDeleted(c.env, [{ domain, slug }]));
     // Only the request that removed the row reports it.
     const row = removed?.results[0];
     if (row) await emit(c.env, "link.deleted", { link: linkPayload(row) }, { ctx: c.executionCtx });
@@ -1182,7 +1182,9 @@ export const linksApi = new Hono<AppEnv>()
           // Not bioFor: the links its buttons name may come later in this import.
           let checked: ReturnType<typeof validateBio>;
           try {
-            checked = validateBio(cfg.bio as unknown as BioPage, { selfHosts: own });
+            const page = cfg.bio as unknown as BioPage;
+            // An export brings pages as they were saved.
+            checked = validateBio(page, { selfHosts: own, savedSocials: page.socials });
           } catch {
             fail("bio: This page can't be read.");
             continue;
@@ -1307,7 +1309,7 @@ export const linksApi = new Hono<AppEnv>()
         const changed = !old || old.target !== r.target || old.routing !== routing || (old.bio ?? null) !== bio;
         return { routing, groups: changed ? destinationGroups(r.target, routing, backup, bio) : null };
       });
-      const { verdicts } = await safetyOfEach(c.env, lookups.flatMap((l) => l.groups ?? []), planLimits(c.env).inlineLookups);
+      const { verdicts } = await safetyOfEach(c.env, lookups.flatMap((l) => l.groups ?? []), lookupsNow(c.env));
       let looked = 0;
       const safety = lookups.map((l) => {
         if (!l.groups) return undefined;
@@ -1429,14 +1431,7 @@ export const linksApi = new Hono<AppEnv>()
         .bind(keysJson, now)
         .all<LinkRow>();
       const defaultUtm = await getDefaultUtm(c.env.DB);
-      const failed = new Set<string>();
-      await Promise.all(
-        saved.map((r) =>
-          publish(c.env, r, defaultUtm).catch(() => {
-            failed.add(linkKey(r.domain, r.slug));
-          }),
-        ),
-      );
+      const failed = new Set((await publishAll(c.env, saved, defaultUtm)).map(({ row }) => linkKey(row.domain, row.slug)));
       // New links only, queued in one round trip. The first few deliveries go now; the cron sends the rest, a few each run.
       const created = new Set(results.filter((r) => r.status === "created").map((r) => linkKey(r.domain, r.slug)));
       await emitAll(
@@ -1495,7 +1490,8 @@ export const linksApi = new Hono<AppEnv>()
       .bind(afterDomain, afterSlug, page)
       .all<LinkRow>();
     const defaultUtm = await getDefaultUtm(c.env.DB);
-    await Promise.all(results.map((r) => publish(c.env, r, defaultUtm)));
+    const [failed] = await publishAll(c.env, results, defaultUtm);
+    if (failed) throw failed.error;
     const last = results.at(-1);
     return c.json({ published: results.length, next: results.length === page && last ? linkKey(last.domain, last.slug) : null });
   })

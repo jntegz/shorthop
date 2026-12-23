@@ -643,7 +643,8 @@ describe("tracker", () => {
   it("counts a page restored from the back/forward cache, and only that pageshow", () => {
     expect(tracker).toMatch(/addEventListener\("pageshow", function \(e\) \{ if \(e\.persisted\) pageview\(true\); \}\)/);
     // Still a small script (the README says about 7 KB compressed).
-    expect(tracker.length).toBeLessThan(26_000);
+    // Counted with LF line ends: a Windows checkout adds a character to every line.
+    expect(tracker.replaceAll("\r\n", "\n").length).toBeLessThan(26_000);
   });
 });
 

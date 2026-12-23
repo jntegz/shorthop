@@ -793,6 +793,41 @@ describe("backup destinations", () => {
     expect(await pending()).toBeNull();
   });
 
+  it("keeps a link that comes back while a switch removes the deleted one's record", async () => {
+    const real = env.LINKS;
+    /** A link at this address again, just before its old record goes. */
+    const again = (slug: string) => {
+      let done = false;
+      return async (key: string) => {
+        if (!done) {
+          done = true;
+          await env.DB.prepare("INSERT INTO links (domain, slug, target, created_at, updated_at) VALUES ('sh.example', ?1, 'https://again.example/', 1, 1)").bind(slug).run();
+          await real.put(key, JSON.stringify({ u: "https://again.example/" }));
+        }
+        await real.delete(key);
+      };
+    };
+    const kvFor = (slug: string, put: (key: string, value: string) => Promise<void> = real.put.bind(real)) => ({ get: real.get.bind(real), list: real.list.bind(real), put, delete: again(slug) }) as unknown as KVNamespace;
+
+    // Deleted while its switch is being published.
+    await downWithoutSwitch("https://busy.example/", "bye");
+    let deleted = false;
+    const LINKS = kvFor("bye", async (key, value) => {
+      if (!deleted) await env.DB.prepare("DELETE FROM links WHERE slug = 'bye'").run();
+      deleted = true;
+      await real.put(key, value);
+    });
+    await syncBackups({ ...env, LINKS } as Env, await getCheckState(env.DB), 10);
+    expect(await kv("bye")).toMatchObject({ u: "https://again.example/" });
+
+    // Deleted before: only its note and its record are left.
+    await env.LINKS.put("sh.example/ghost", JSON.stringify({ u: "https://spare.example/" }));
+    await env.DB.prepare("INSERT INTO settings (key, value) VALUES ('backup_pending', ?)").bind(JSON.stringify([["sh.example", "ghost"]])).run();
+    await syncBackups({ ...env, LINKS: kvFor("ghost") } as Env, await getCheckState(env.DB), 10);
+    expect(await kv("ghost")).toMatchObject({ u: "https://again.example/" });
+    expect(await pending()).toBeNull();
+  });
+
   it("keeps a backup an older file doesn't mention working, and drops it when the file turns checks off", async () => {
     await createLink("kept", "https://a.example/", { backupUrl: "https://b.example/" });
     const row = (config: Record<string, unknown>) => [{ domain: "sh.example", slug: "kept", target: "https://a.example/", config }];

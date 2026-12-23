@@ -219,6 +219,22 @@ describe("a click doesn't wait for the database", () => {
     expect(ms).toBeLessThan(400);
   });
 
+  it("doesn't act on a list from hours ago when D1 answers", async () => {
+    expect(tagged(await call(get("/promo")))).toBe(true);
+    // Changed by another isolate, so this one's list isn't reset.
+    await env.DB.prepare("UPDATE sites SET tag_links = 0").run();
+    const real = Date.now();
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => real + 90_000);
+    // A little old: used once more, and read again behind the answer.
+    expect(tagged(await call(get("/promo")))).toBe(true);
+    await env.DB.prepare("UPDATE sites SET tag_links = 1").run();
+    clock.mockImplementation(() => real + 3600_000);
+    expect(tagged(await call(get("/promo")))).toBe(true);
+    await env.DB.prepare("UPDATE sites SET tag_links = 0").run();
+    clock.mockImplementation(() => real + 2 * 3600_000);
+    expect(tagged(await call(get("/promo")))).toBe(false);
+  });
+
   it("goes on without them when it knows none, and has them again once D1 answers", async () => {
     const { res, ms } = await clickWhileHanging();
     expect(res.status).toBe(302);

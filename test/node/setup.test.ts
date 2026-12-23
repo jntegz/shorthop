@@ -64,9 +64,12 @@ const REAL: SetupConfig = {
   mailgunRegion: "eu",
 };
 
+/** A committed file with LF line ends, as it is in git: a Windows checkout has CRLF. */
+const committed = (path: string) => readFileSync(path, "utf8").replaceAll("\r\n", "\n");
+
 describe("config template", () => {
   it("renders the committed example exactly (run npm run config:example after changing the template)", () => {
-    assert.equal(renderConfig(EXAMPLE_CONFIG), readFileSync(EXAMPLE_FILE, "utf8"));
+    assert.equal(renderConfig(EXAMPLE_CONFIG), committed(EXAMPLE_FILE));
   });
 
   it("keeps account and resource ids out of the example", () => {
@@ -139,7 +142,7 @@ describe("configs from older versions", () => {
 
 describe("Deploy to Cloudflare button config", () => {
   it("renders the committed wrangler.toml exactly (run npm run config:example after changing the template)", () => {
-    assert.equal(readFileSync(BUTTON_FILE, "utf8"), renderButtonConfig());
+    assert.equal(committed(BUTTON_FILE), renderButtonConfig());
   });
 
   it("is the JSON config as TOML: workers.dev, no routes, no ids, no required secrets", () => {

@@ -285,4 +285,46 @@ describe("bot check (Turnstile)", () => {
     // Without TURNSTILE_SECRET the saved switch does nothing.
     expect(await (await open("/_admin/login", ANNA)).text()).not.toContain("data-sitekey");
   });
+
+  const answers = (status: number, body = "") => vi.spyOn(globalThis, "fetch").mockImplementation(async () => new Response(body, { status }));
+  const login = (token: string) => open("/_admin/login", ANNA, secret, { password: PASSWORD, "cf-turnstile-response": token });
+
+  it("refuses a login Cloudflare answers with a 4xx, and lets it through on a 429 or 5xx", async () => {
+    await addUser(ANNA, "user", [], { password: PASSWORD });
+    await turnOn();
+    for (const [body, code] of [[JSON.stringify({ success: false, "error-codes": ["bad-request"] }), "bad-request"], ["", "HTTP 400"], ["null", "HTTP 400"], [JSON.stringify({ success: true }), "HTTP 400"]] as const) {
+      answers(400, body);
+      const refused = await login("any");
+      expect(refused.status).toBe(400);
+      expect(await refused.text()).toContain(`(${code})`);
+    }
+    expect(await failures()).toBe(0);
+
+    for (const status of [429, 503]) {
+      answers(status);
+      expect((await login("any")).status).toBe(303);
+    }
+  });
+
+  it("refuses a token longer than Turnstile's own without asking Cloudflare", async () => {
+    await addUser(ANNA, "user", [], { password: PASSWORD });
+    await turnOn();
+    const asked = siteverify(true);
+    expect((await login("a".repeat(2049))).status).toBe(400);
+    expect(asked).not.toHaveBeenCalled();
+    expect((await login("a".repeat(2048))).status).toBe(303);
+    expect(asked).toHaveBeenCalledOnce();
+  });
+
+  it("doesn't lock anyone out when Cloudflare no longer knows the secret, but doesn't turn on with it", async () => {
+    await addUser(ANNA, "user", [], { password: PASSWORD });
+    await turnOn();
+    // What siteverify sends for a deleted or replaced secret, whatever the token.
+    answers(400, JSON.stringify({ "error-codes": ["invalid-input-secret"], success: false, messages: [] }));
+    expect((await login("any")).status).toBe(303);
+
+    const test = await call(new Request(`${LOCAL}/_admin/bot-check`, form({ "cf-turnstile-response": "any" })), undefined, as("", secret));
+    expect(test.status).toBe(400);
+    expect(await test.text()).toContain("invalid-input-secret");
+  });
 });

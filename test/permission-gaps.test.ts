@@ -82,8 +82,9 @@ describe("webhooks carry data with its own permission", () => {
     expect(sent).toEqual([]);
     expect((await adminCall(SETTINGS_ONLY, "/webhooks/deliveries/dlv_link0123456789ab/redeliver", { method: "POST" })).status).toBe(200);
     expect(sent.map((s) => s.body)).toEqual(['{"slug":"a"}']);
-    // A test event carries nothing.
-    expect((await adminCall(SETTINGS_ONLY, `/webhooks/${id}/test`, { method: "POST" })).status).toBe(200);
+    // A test event carries nothing, but its answer tells about an endpoint whose address they aren't shown.
+    expect((await adminCall(SETTINGS_ONLY, `/webhooks/${id}/test`, { method: "POST" })).status).toBe(403);
+    expect(sent).toHaveLength(1);
 
     const owner = await call(`${API}/webhooks/deliveries/dlv_pay0123456789abc/redeliver`, { method: "POST", headers: bearer });
     expect(owner.status).toBe(200);

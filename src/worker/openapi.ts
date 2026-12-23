@@ -115,7 +115,7 @@ export const CATALOG: Record<string, Route> = {
   "POST /checks/links/:domain/:slug": { tag: "Link health", summary: "Check one link's destinations now" },
 
   "POST /files": { tag: "Tools", summary: "Upload a file for a link to serve (raw bytes, up to 95 MB, with a Content-Length). Send the returned `key` as `file: { key }` when creating or changing a link. 501 without the FILES bucket", query: uploadFileQuerySchema, upload: true },
-  "POST /previews/images": { tag: "Tools", summary: "Upload a social-preview image (raw bytes, up to 5 MB)" },
+  "POST /previews/images": { tag: "Tools", summary: "Upload a social-preview image (raw bytes, up to 5 MB; in 24 hours at most 100 on Workers Free, 5,000 on Paid)" },
   "POST /previews/fetch": { tag: "Tools", summary: "Read a page's own title, description and image", body: fetchPreviewSchema },
   "POST /previews/ai/slug": { tag: "Tools", summary: "Workers AI: slug ideas for a destination (501 without the AI binding)", body: fetchPreviewSchema },
   "POST /previews/ai/tags": { tag: "Tools", summary: "Workers AI: up to three of your existing tags for a destination (501 without the AI binding)", body: fetchPreviewSchema },
@@ -131,9 +131,9 @@ export const CATALOG: Record<string, Route> = {
   "PUT /webhooks/:id": { tag: "Webhooks", summary: "Change a webhook (needs the permissions of the events it has, of deliveries still waiting, and of those it gets). Changing the address without links.edit stops it receiving where password-protected links go; saving with links.edit lifts that" },
   "POST /webhooks/:id/rotate": { tag: "Webhooks", summary: "Make a new signing secret (needs the permissions of the webhook's events)" },
   "DELETE /webhooks/:id": { tag: "Webhooks", summary: "Delete a webhook" },
-  "POST /webhooks/:id/test": { tag: "Webhooks", summary: "Send a test event" },
+  "POST /webhooks/:id/test": { tag: "Webhooks", summary: "Send a test event (needs the permissions of the webhook's events; every 5 seconds at most)" },
   "GET /webhooks/:id/deliveries": { tag: "Webhooks", summary: "The last deliveries (only of events you may see; without links.edit, payloads leave out where password-protected links go)" },
-  "POST /webhooks/deliveries/:delivery/redeliver": { tag: "Webhooks", summary: "Send a delivery again (needs the permission of its event)" },
+  "POST /webhooks/deliveries/:delivery/redeliver": { tag: "Webhooks", summary: "Send a delivery again (needs the permission of its event; the same one every 5 seconds at most)" },
   "POST /mcp": { tag: "AI assistants", summary: "Model Context Protocol server (JSON-RPC): tools to create links and read statistics" },
   "POST /mcp/code": {
     tag: "AI assistants",

@@ -138,7 +138,6 @@ export interface KeyLookup {
   user_paused_at: number | null;
   user_paused_until: number | null;
   user_password_hash: string | null;
-  user_invite_hash: string | null;
   /** The workspace requires two-factor sign-in ("1"), and whether the key's owner has a method. */
   require_2fa: string | null;
   has_factor: number;
@@ -152,7 +151,7 @@ export async function apiKeyStmt(db: D1Database, presented: string): Promise<D1P
       `SELECT k.id, k.owner, k.name, k.permissions, k.expires_at, k.last_used_at,
             u.email AS user_email, u.name AS user_name, u.role AS user_role, u.permissions AS user_permissions,
             u.paused_at AS user_paused_at, u.paused_until AS user_paused_until,
-            u.password_hash AS user_password_hash, u.invite_hash AS user_invite_hash,
+            u.password_hash AS user_password_hash,
             (SELECT value FROM settings WHERE key = 'require_2fa') AS require_2fa,
             EXISTS (SELECT 1 FROM auth_factors f WHERE f.email = k.owner) AS has_factor
        FROM api_keys k LEFT JOIN users u ON u.email = k.owner WHERE k.hash = ?`,
@@ -162,8 +161,8 @@ export async function apiKeyStmt(db: D1Database, presented: string): Promise<D1P
 
 /**
  * The Actor for a personal key, or null when it's unknown, expired, or its
- * owner's standing has ended: gone, paused, waiting on an invite link (a reset
- * by an admin clears their password until they choose a new one), unable to
+ * owner's standing has ended: gone, paused, without a password (a reset by an
+ * admin clears it until they choose a new one from the invite link), unable to
  * sign in because Access is off, or no longer allowed to use the API. The key's
  * permissions are limited to what its owner can do right now.
  */
@@ -180,7 +179,7 @@ export function keyActor(env: Env, row: KeyLookup | undefined, now: number): { a
     // Without Access only the owner can sign in: other people's keys wait until it's back on.
     if (env.ADMIN_AUTH === "password") return null;
     if (isPaused({ paused_at: row.user_paused_at, paused_until: row.user_paused_until }, now)) return null;
-    if (row.user_password_hash === null && row.user_invite_hash !== null) return null;
+    if (row.user_password_hash === null) return null;
     person = userActor({ email: row.user_email, name: row.user_name ?? "", role: row.user_role, permissions: row.user_permissions ?? "" } as UserRow);
   } else return null;
   if (!person.permissions.includes("api.use")) return null;

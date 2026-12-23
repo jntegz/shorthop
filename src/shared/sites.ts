@@ -745,9 +745,9 @@ export const paymentsSearchSchema = siteQuerySchema.and(z.object({ ...paymentsLi
 /** A Cloudflare Worker secret's name, as `wrangler secret put` takes it. */
 export const SECRET_NAME_RE = /^[A-Z][A-Z0-9_]{2,63}$/;
 
-/** The Worker's own secrets and settings: a connection may not read them. */
+/** The Worker's own secrets and settings: a connection may not read them. A test (test/node/ops-config.test.ts) fails when a new one is missing here. */
 export function isReservedSecretName(name: string): boolean {
-  return /^(SESSION_SECRET|ENCRYPTION_KEY|ADMIN_PASSWORD|ADMIN_PASSWORD_HASH|ADMIN_EMAIL|ADMIN_HOST|VISITOR_SALT|CF_ANALYTICS_TOKEN|CF_ACCOUNT_ID|API_TOKEN|TURNSTILE_SECRET|RESEND_API_KEY|EMAILIT_API_KEY|POSTMARK_API_KEY|SENDGRID_API_KEY|MAILGUN_API_KEY|ACCESS_.*|DIGEST_.*|DEV_.*|PRIVACY_.*|SHORT_DOMAINS|FALLBACK_URL|KV_CACHE_TTL|WORKERS_PLAN)$/.test(name);
+  return /^(SESSION_SECRET|ENCRYPTION_KEY|ADMIN_AUTH|ADMIN_PASSWORD|ADMIN_PASSWORD_HASH|ADMIN_EMAIL|ADMIN_HOST|VISITOR_SALT|CF_ANALYTICS_TOKEN|CF_ACCOUNT_ID|API_TOKEN|API_TOKEN_SCOPE|TURNSTILE_SECRET|RESEND_API_KEY|EMAILIT_API_KEY|POSTMARK_API_KEY|SENDGRID_API_KEY|MAILGUN_API_KEY|ACCESS_.*|DIGEST_.*|DEV_.*|PRIVACY_.*|SHORT_DOMAINS|FALLBACK_URL|KV_CACHE_TTL|WORKERS_PLAN|WORKERS_DEV_ADMIN|AE_DATASET|AE_WEB_DATASET|AI_GATEWAY_ID|HSTS|SAFETY_DNS|TRACKING_NET)$/.test(name);
 }
 
 const secretName = z

@@ -290,6 +290,9 @@ export async function claimSlot(db: D1Database, key: string, interval: number, n
   return Math.min(interval, Math.max(1, interval - (now - last)));
 }
 
+/** Keys of claimSlot for sending something out again: a webhook, a delivery, a payment connection. One row each. */
+export const SEND_PREFIX = "send_at:";
+
 export function setSettingStmt(db: D1Database, key: string, value: string): D1PreparedStatement {
   return db
     .prepare("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value")
@@ -310,6 +313,17 @@ export async function statsSince(db: D1Database): Promise<string | null> {
 
 export async function getLink(db: D1Database, domain: string, slug: string): Promise<LinkRow | null> {
   return db.prepare("SELECT * FROM links WHERE domain = ? AND slug = ?").bind(domain, slug).first<LinkRow>();
+}
+
+type LinkAddress = Pick<LinkRow, "domain" | "slug">;
+
+/** Which of these links D1 has now, by their KV key, in one read. */
+async function linksNow(db: D1Database, links: LinkAddress[]): Promise<Map<string, LinkRow>> {
+  const { results } = await db
+    .prepare("SELECT l.* FROM json_each(?1) j JOIN links l ON l.domain = json_extract(j.value, '$[0]') AND l.slug = json_extract(j.value, '$[1]')")
+    .bind(JSON.stringify(links.map((l) => [l.domain, l.slug])))
+    .all<LinkRow>();
+  return new Map(results.map((r) => [kvKey(r.domain, r.slug), r]));
 }
 
 export async function publish(env: Env, row: LinkRow, defaultUtm: string): Promise<void> {
@@ -364,10 +378,38 @@ export async function dropFromKv(env: Env, domain: string, slug: string): Promis
 }
 
 /**
+ * The second pass over KV after links were deleted: removes what was published
+ * during the delete, unless the slug is in use again. One that comes back while
+ * its record is being removed (created again, or restored) is published again.
+ * Two reads and a KV call per link, whatever their number; more only for those
+ * that came back. Never throws, like dropFromKv.
+ */
+export async function dropDeleted(env: Env, links: LinkAddress[]): Promise<void> {
+  if (!links.length) return;
+  try {
+    const kept = await linksNow(env.DB, links);
+    const gone = links.filter((l) => !kept.has(kvKey(l.domain, l.slug)));
+    if (!gone.length) return;
+    await Promise.all(gone.map((l) => dropFromKv(env, l.domain, l.slug)));
+    const back = await linksNow(env.DB, gone);
+    await Promise.all(
+      [...back.values()].map(async (row) => {
+        if ((await publishLatest(env, row)) !== "failed") return;
+        await new Promise((r) => setTimeout(r, KV_RETRY_MS));
+        await publishLatest(env, row);
+      }),
+    );
+  } catch (err) {
+    console.error(JSON.stringify({ message: "second pass over deleted links failed", links: links.map((l) => kvKey(l.domain, l.slug)), error: String(err) }));
+  }
+}
+
+/**
  * Publishes a saved link and reads it back. Two saves can reach KV in the
  * opposite order from D1; whoever publishes last then sees that D1 holds
  * something else and publishes that, so KV ends up matching D1. "gone": the
- * link was deleted meanwhile, and its record is removed again.
+ * link was deleted meanwhile, and its record is removed again (one created
+ * again at that very moment is published instead).
  */
 export async function publishLatest(env: Env, saved: LinkRow): Promise<"ok" | "failed" | "gone"> {
   let row = saved;
@@ -377,12 +419,44 @@ export async function publishLatest(env: Env, saved: LinkRow): Promise<"ok" | "f
     if (!latest) {
       // Together with the delete's second KV pass, KV ends up matching D1 whichever way the two interleave.
       await dropFromKv(env, row.domain, row.slug);
-      return "gone";
+      const back = await getLink(env.DB, row.domain, row.slug);
+      if (!back) return "gone";
+      row = back;
+      continue;
     }
     if (samePublished(latest, row)) return "ok";
     row = latest;
   }
   return "ok";
+}
+
+/**
+ * Publishes many links as D1 held them when they were read, then reads them
+ * back once: one edited or deleted meanwhile may have reached KV first, and what
+ * was published here would undo that (a deleted link would redirect again).
+ * Returns the ones KV refused; never throws for those.
+ */
+export async function publishAll(env: Env, rows: LinkRow[], defaultUtm: string): Promise<{ row: LinkRow; error: unknown }[]> {
+  const failed: { row: LinkRow; error: unknown }[] = [];
+  const put = (row: LinkRow) => publish(env, row, defaultUtm).then(() => true, (error: unknown) => (failed.push({ row, error }), false));
+  const sent = await Promise.all(rows.map(put));
+  let check = rows.filter((_, i) => sent[i]);
+  for (let round = 0; round < 3 && check.length; round++) {
+    const latest = await linksNow(env.DB, check);
+    const changed: LinkRow[] = [];
+    await Promise.all([
+      dropDeleted(env, check.filter((r) => !latest.has(kvKey(r.domain, r.slug)))),
+      ...check.map(async (r) => {
+        const now = latest.get(kvKey(r.domain, r.slug));
+        if (!now || samePublished(now, r)) return;
+        // The key was written a moment ago, which KV may refuse to do again so soon.
+        await publish(env, now, defaultUtm).catch(() => new Promise((resolve) => setTimeout(resolve, KV_RETRY_MS)).then(() => put(now)));
+        changed.push(now);
+      }),
+    ]);
+    check = changed;
+  }
+  return failed;
 }
 
 /**

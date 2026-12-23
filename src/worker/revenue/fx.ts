@@ -179,16 +179,16 @@ export async function refreshFx(db: D1Database, maxDays = 10, siteId?: string, m
     // What was missing is looked up again: one day's rates also count for the days after it.
     cache = await loadRates(db, pairs, new Map([...cache].filter(([, rate]) => rate !== null)));
   }
-  const done: [id: string, amount: number][] = [];
+  const done: [id: string, amount: number, minor: number, currency: string, siteCurrency: string][] = [];
   const waiting: string[] = [];
   for (const p of pending) {
     const amount = await convert(db, p.amount_minor, p.currency, p.site_currency, p.day, cache);
     if (amount === null) waiting.push(p.id);
-    else done.push([p.id, amount]);
+    else done.push([p.id, amount, p.amount_minor, p.currency, p.site_currency]);
   }
   if (pending.length) {
     await db.batch([
-      ...jsonChunks(done).map((chunk) => db.prepare(SET_AMOUNTS).bind(chunk)),
+      ...jsonChunks(done).map((chunk) => db.prepare(SET_WAITING).bind(chunk)),
       // Still waiting: to the back of the queue.
       db.prepare("UPDATE payments SET fx_tried_at = ?1 WHERE id IN (SELECT value FROM json_each(?2))").bind(Math.floor(Date.now() / 1000), JSON.stringify(waiting)),
     ]);
@@ -197,9 +197,30 @@ export async function refreshFx(db: D1Database, maxDays = 10, siteId?: string, m
   return { converted: done.length };
 }
 
-/** Amounts in the site's currency, for a JSON list of [payment id, amount or null]. */
-const SET_AMOUNTS = `UPDATE payments SET amount_site_minor = json_extract(j.value, '$[1]'), fx_tried_at = NULL
-  FROM json_each(?1) j WHERE payments.id = json_extract(j.value, '$[0]')`;
+/** The payment still has the amount and currency it was read with: elements 2 and 3 of its list. */
+const SAME_AMOUNT = "payments.amount_minor IS json_extract(j.value, '$[2]') AND payments.currency IS json_extract(j.value, '$[3]')";
+
+/**
+ * Amounts in the site's currency for payments that wait for one: a JSON list of
+ * [payment id, amount, its own amount, its currency, the site's currency].
+ * Fetching rates takes a while; what changed since the payments were read, the
+ * site's currency above all, leaves them waiting for the next run.
+ */
+const SET_WAITING = `UPDATE payments SET amount_site_minor = json_extract(j.value, '$[1]'), fx_tried_at = NULL
+  FROM json_each(?1) j WHERE payments.id = json_extract(j.value, '$[0]') AND payments.amount_site_minor IS NULL AND ${SAME_AMOUNT}
+    AND (SELECT s.currency FROM sites s WHERE s.id = payments.site_id) IS json_extract(j.value, '$[4]')`;
+
+/**
+ * The same for a site that changes its currency (?2 is the site), whatever they
+ * had before: [payment id, amount or null, its own amount, its currency, what it
+ * had in the site's old currency]. One that changed since it was read (a refund
+ * total that grew, a charge that was confirmed) is left to the daily job; what
+ * counts as 0 stays at 0.
+ */
+const SET_AMOUNTS = `UPDATE payments SET fx_tried_at = NULL, amount_site_minor = CASE
+    WHEN ${SAME_AMOUNT} AND payments.amount_site_minor IS json_extract(j.value, '$[4]') THEN json_extract(j.value, '$[1]')
+    WHEN payments.amount_site_minor = 0 THEN 0 END
+  FROM json_each(?1) j WHERE payments.id = json_extract(j.value, '$[0]') AND payments.site_id = ?2`;
 
 /** Monthly values still waiting for a rate (a subscription stored, or a site's currency changed, before it was known). */
 async function convertSubscriptions(db: D1Database, siteId?: string, limit = 200): Promise<void> {
@@ -226,17 +247,24 @@ interface SubscriptionPrice {
   interval_count: number;
 }
 
-/** Statements that set each subscription's monthly value in a site currency, at today's rate (as when it is stored). */
-async function subscriptionUpdates<T extends SubscriptionPrice>(db: D1Database, subs: T[], currencyOf: (s: T) => string, knownOnly: boolean): Promise<D1PreparedStatement[]> {
+/** Statements that set each subscription's monthly value in a site currency, at today's rate (as when it is stored). One whose price changed since it was read is left alone, and with `waiting` also one whose site has another currency by now. */
+async function subscriptionUpdates<T extends SubscriptionPrice>(db: D1Database, subs: T[], currencyOf: (s: T) => string, waiting: boolean): Promise<D1PreparedStatement[]> {
   const today = new Date().toISOString().slice(0, 10);
   const cache = await loadRates(db, subs.flatMap((b) => (b.currency === currencyOf(b) ? [] : [[b.currency, today] as const, [currencyOf(b), today] as const])));
-  const values: [id: string, mrr: number | null][] = [];
+  const values: [id: string, mrr: number | null, amount: number, currency: string, unit: string, count: number, siteCurrency: string | null][] = [];
   for (const b of subs) {
     const mrr = await convert(db, monthlyMinor(b.amount_minor, b.interval_unit, b.interval_count), b.currency, currencyOf(b), today, cache);
-    if (mrr !== null || !knownOnly) values.push([b.id, mrr]);
+    if (mrr !== null || !waiting) values.push([b.id, mrr, b.amount_minor, b.currency, b.interval_unit, b.interval_count, waiting ? currencyOf(b) : null]);
   }
   return jsonChunks(values).map((chunk) =>
-    db.prepare("UPDATE subscriptions SET mrr_site_minor = json_extract(j.value, '$[1]') FROM json_each(?1) j WHERE subscriptions.id = json_extract(j.value, '$[0]')").bind(chunk),
+    db
+      .prepare(
+        `UPDATE subscriptions SET mrr_site_minor = json_extract(j.value, '$[1]') FROM json_each(?1) j
+         WHERE subscriptions.id = json_extract(j.value, '$[0]') AND subscriptions.amount_minor IS json_extract(j.value, '$[2]') AND subscriptions.currency IS json_extract(j.value, '$[3]')
+           AND subscriptions.interval_unit IS json_extract(j.value, '$[4]') AND subscriptions.interval_count IS json_extract(j.value, '$[5]')
+           AND (json_extract(j.value, '$[6]') IS NULL OR json_extract(j.value, '$[6]') = (SELECT s.currency FROM sites s WHERE s.id = subscriptions.site_id))`,
+      )
+      .bind(chunk),
   );
 }
 
@@ -257,26 +285,28 @@ export async function reconvertStmts(db: D1Database, siteId: string, siteCurrenc
     // What counts as 0 until it is confirmed stays at 0 (heldCharge and heldBack in src/worker/revenue/ingest.ts): a charge the
     // provider hasn't confirmed, what is taken back from it, and an unconfirmed refund or dispute of a confirmed charge or of none.
     .prepare(
-      `SELECT p.id, p.amount_minor, p.currency, date(p.occurred_at, 'unixepoch') AS day, p.created_at,
+      `SELECT p.id, p.amount_minor, p.currency, p.amount_site_minor AS was, date(p.occurred_at, 'unixepoch') AS day, p.created_at,
          CASE WHEN p.kind = 'charge' THEN p.unverified = 1 AND p.amount_site_minor IS 0 AND p.amount_minor != 0
            ELSE (p.unverified = 1 AND COALESCE(c.unverified, 0) = 0) OR (c.unverified IS 1 AND c.amount_site_minor IS 0 AND c.amount_minor != 0) END AS held
        FROM payments p LEFT JOIN payments c ON c.id = p.parent_id WHERE p.site_id = ?1`,
     )
     .bind(siteId)
-    .all<{ id: string; amount_minor: number; currency: string; day: string; created_at: number; held: number }>();
+    .all<{ id: string; amount_minor: number; currency: string; was: number | null; day: string; created_at: number; held: number }>();
   const cache = await loadRates(db, results.flatMap((p) => (p.held || p.currency === siteCurrency ? [] : [[p.currency, p.day] as const, [siteCurrency, p.day] as const])));
-  const amounts: [id: string, amount: number | null][] = [];
-  for (const p of results) amounts.push([p.id, p.held ? 0 : await convert(db, p.amount_minor, p.currency, siteCurrency, p.day, cache)]);
+  const amounts: [id: string, amount: number | null, minor: number, currency: string, was: number | null][] = [];
+  for (const p of results) amounts.push([p.id, p.held ? 0 : await convert(db, p.amount_minor, p.currency, siteCurrency, p.day, cache), p.amount_minor, p.currency, p.was]);
   const { results: subs } = await db
     .prepare("SELECT id, amount_minor, currency, interval_unit, interval_count FROM subscriptions WHERE site_id = ?1 AND amount_minor IS NOT NULL AND currency IS NOT NULL AND interval_unit IS NOT NULL")
     .bind(siteId)
     .all<SubscriptionPrice>();
   return [
-    ...jsonChunks(amounts).map((chunk) => db.prepare(SET_AMOUNTS).bind(chunk)),
+    ...jsonChunks(amounts).map((chunk) => db.prepare(SET_AMOUNTS).bind(chunk, siteId)),
     // Stored after the read above, still in the old currency: left to the daily job.
     db
       .prepare("UPDATE payments SET amount_site_minor = NULL, fx_tried_at = NULL WHERE site_id = ?1 AND created_at >= ?2 AND amount_site_minor IS NOT 0 AND id NOT IN (SELECT value FROM json_each(?3))")
       .bind(siteId, startedAt, JSON.stringify(results.filter((p) => p.created_at >= startedAt).map((p) => p.id))),
+    // The same for subscriptions: emptied first, then set where the price is still the one read above.
+    db.prepare("UPDATE subscriptions SET mrr_site_minor = NULL WHERE site_id = ?1 AND mrr_site_minor IS NOT NULL").bind(siteId),
     ...(await subscriptionUpdates(db, subs, () => siteCurrency, false)),
   ];
 }

@@ -89,6 +89,8 @@ function tidySocialUrl(network: SocialNetwork, raw: string): string {
   return `mailto:${address}`;
 }
 
+const OWN_LINK = "pick it from your links instead of pasting its address";
+
 /**
  * Whether a button or social address follows the rules for a link's destination
  * (src/shared/target.ts): https, a real host, no username or password in it.
@@ -97,16 +99,18 @@ function httpsProblem(url: string, selfHosts?: readonly string[]): string | null
   if (!HTTPS_RE.test(url)) return "use a full https:// address";
   const target = normalizeTarget(url, { selfHosts });
   if (target.ok) return null;
-  if (/point back/.test(target.error)) return "pick it from your links instead of pasting its address";
+  if (/point back/.test(target.error)) return OWN_LINK;
   return /username or password/.test(target.error) ? "the address can't contain a username or password" : "that address isn't valid";
 }
 
 /**
  * Checks a bio page from the editor or the API; returns it tidied. `selfHosts`
- * are the short domains: a button to one is picked as a link, so its clicks count.
+ * are the short domains: a button to one is picked as a link, so its clicks count,
+ * and a social link to one is refused (each destination check of it would count as a hit on your own link).
+ * `savedSocials` are the page's as saved: one from before that rule stays, so the rest of the page can still be changed.
  * A saved page that no longer passes keeps working (renderBio) until it's next saved.
  */
-export function validateBio(input: BioPage, opts: { selfHosts?: readonly string[] } = {}): { ok: true; bio: BioPage } | { ok: false; problems: BioProblem[] } {
+export function validateBio(input: BioPage, opts: { selfHosts?: readonly string[]; savedSocials?: readonly BioSocial[] } = {}): { ok: true; bio: BioPage } | { ok: false; problems: BioProblem[] } {
   const problems: BioProblem[] = [];
   const name = String(input.name ?? "").trim();
   const text = String(input.text ?? "").trim();
@@ -180,8 +184,12 @@ export function validateBio(input: BioPage, opts: { selfHosts?: readonly string[
     }
     const label = SOCIAL_NETWORKS[network].label;
     const url = tidySocialUrl(network, String(s.url ?? ""));
-    if (network === "email" ? !EMAIL_RE.test(url.slice("mailto:".length)) : httpsProblem(url)) {
-      problems.push({ field: `socials.${i}`, message: network === "email" ? `${label}: use an address such as you@example.com.` : `${label}: use a full https:// address.` });
+    if (network === "email") {
+      if (!EMAIL_RE.test(url.slice("mailto:".length))) problems.push({ field: `socials.${i}`, message: `${label}: use an address such as you@example.com.` });
+    } else {
+      const saved = Array.isArray(opts.savedSocials) && opts.savedSocials.some((o) => o?.url === s.url);
+      const problem = httpsProblem(url, saved ? undefined : opts.selfHosts);
+      if (problem) problems.push({ field: `socials.${i}`, message: `${label}: ${problem === OWN_LINK ? "use the page's own address, or add your short link as a button" : problem}.` });
     }
     if (url.length > 2048) problems.push({ field: `socials.${i}`, message: `${label}: that address is too long.` });
     return { network, url };
@@ -204,9 +212,15 @@ export function parseBio(json: string | null | undefined): BioPage | null {
   }
 }
 
-/** The addresses a page's own buttons go to (a button that is one of your links is checked as that link). */
-export function bioButtonUrls(bio: BioPage | null): string[] {
-  return (bio?.blocks ?? []).flatMap((b) => (isBioButton(b) && "url" in b && typeof b.url === "string" ? [b.url] : []));
+/**
+ * The addresses a page's own buttons and social links go to (a button that is
+ * one of your links is checked as that link; an email address isn't one to
+ * check). Keep in step with the link_destinations view (migrations/0056).
+ */
+export function bioUrls(bio: BioPage | null): string[] {
+  const buttons = (bio?.blocks ?? []).flatMap((b) => (isBioButton(b) && "url" in b && typeof b.url === "string" ? [b.url] : []));
+  const socials = (Array.isArray(bio?.socials) ? bio.socials : []).flatMap((s) => (typeof s?.url === "string" && s.url.startsWith("https://") ? [s.url] : []));
+  return [...buttons, ...socials];
 }
 
 /** How many of a page's blocks are buttons (texts and section titles aren't). */

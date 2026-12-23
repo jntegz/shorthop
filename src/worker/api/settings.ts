@@ -27,7 +27,7 @@ import { pendingRollup } from "../rollup";
 import { clearSessionCookie, loginConfig, revokeAllSessions, securitySummary } from "../session";
 import { saveTurnstileStmt, turnstileSecret, turnstileSettings } from "../turnstile";
 import { peopleWithoutTwoFactor, setTwoFactorRequiredStmt, twoFactorRequired } from "../two-factor";
-import { withinLimit } from "./previews";
+import { TOO_MANY_UPLOADS, withinLimit } from "./previews";
 
 /** The two-factor rule for Settings → Security, and who doesn't have it yet. */
 async function twoFactorRule(env: Env): Promise<{ require2fa: boolean; peopleWithout2fa: number }> {
@@ -126,6 +126,8 @@ export const settingsApi = new Hono<AppEnv>()
   })
 
   .put("/not-found/image", async (c) => {
+    // A KV write, as preview images are, on the same budget.
+    if (!(await withinLimit(c.env, `upload:${c.get("identity")}`))) return c.json({ error: TOO_MANY_UPLOADS }, 429);
     // Refuse oversized uploads without buffering them (the form adds a little to the file).
     const raw = await readCapped(c.req.raw, NOT_FOUND_IMAGE_MAX_BYTES + 16 * 1024);
     if (!raw) return c.json({ error: "The image must be 512 KB or smaller" }, 413);

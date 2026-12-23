@@ -164,6 +164,23 @@ const state = (slug: string) =>
 const backlog = (limit = 10, publishes?: number, plan: Partial<Env> = {}) => checkUnsafeBacklog({ ...env, ...ON, ...plan } as Env, limit, publishes);
 const importRows = (body: Record<string, unknown>, extra: Partial<Env> = {}) => call(`${API}/import`, json(body), { ...ON, ...extra });
 
+it("doesn't bring back a link deleted while its warning is published", async () => {
+  await create("bad", "https://fine.deleted.example/");
+  await env.DB.prepare("UPDATE links SET unsafe = 1, unsafe_at = NULL WHERE slug = 'bad'").run();
+  const real = env.LINKS;
+  const LINKS = {
+    get: real.get.bind(real),
+    list: real.list.bind(real),
+    delete: real.delete.bind(real),
+    put: async (key: string, value: string) => {
+      await env.DB.prepare("DELETE FROM links WHERE slug = 'bad'").run();
+      await real.put(key, value);
+    },
+  } as unknown as KVNamespace;
+  expect((await backlog(10, undefined, { LINKS })).checked).toBe(1);
+  expect(await env.LINKS.get("sh.example/bad")).toBeNull();
+});
+
 describe("trust taken back", () => {
   it("drops the warning once the backlog finds the destination clean", async () => {
     await create("delisted", "https://fine.delisted.example/");

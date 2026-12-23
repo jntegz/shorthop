@@ -6,7 +6,8 @@
 // (checkUnsafeBacklog in src/worker/health.ts).
 
 import { parseRouting } from "../shared/routing";
-import { bioButtonUrls, parseBio } from "../shared/bio";
+import { bioUrls, parseBio } from "../shared/bio";
+import { planLimits } from "./plan";
 
 const SECURITY_DOH = "https://security.cloudflare-dns.com/dns-query";
 
@@ -42,12 +43,12 @@ export async function hostSafety(host: string, fetcher: typeof fetch = fetch): P
 
 /**
  * A link's destinations: its target, every enabled routing variant, a bio
- * page's own buttons and its backup, each a URL a visitor can be sent to (a
- * button that is one of your links is checked as that link).
+ * page's own buttons and social links, and its backup, each a URL a visitor
+ * can be sent to (a button that is one of your links is checked as that link).
  */
 export function destinationsOf(target: string, routing: string | null | undefined, backup?: string | null, bio?: string | null): string[] {
   const rules = parseRouting(routing)?.rules.filter((r) => r.enabled) ?? [];
-  return [target, ...rules.flatMap((r) => r.variants.map((v) => v.url)), ...bioButtonUrls(parseBio(bio)), ...(backup ? [backup] : [])];
+  return [target, ...rules.flatMap((r) => r.variants.map((v) => v.url)), ...bioUrls(parseBio(bio)), ...(backup ? [backup] : [])];
 }
 
 /** The hosts of these URLs, each once, spelled as hostSafety looks them up. */
@@ -62,6 +63,20 @@ function knownSafety(name: string): Safety | null {
   const hit = cache.get(name);
   return hit && Date.now() - hit.at < CACHE_MS ? (hit.flagged ? "flagged" : "clean") : null;
 }
+
+const LATER = Symbol("safety lookups later");
+
+/**
+ * The env for a request whose destinations are looked up later, by the
+ * backlog (checkUnsafeBacklog in src/worker/health.ts), and not while it
+ * runs. For links written by an assistant's code (src/worker/mcp-code.ts): a
+ * lookup tells a host name's own DNS server about it, so code could otherwise
+ * send data out in made-up names and delete the links again in the same run.
+ */
+export const lookupsLater = (env: Env): Env => ({ ...env, [LATER]: true }) as Env;
+
+/** Hosts this request may look up right away: the plan's share, or none (lookupsLater). Known answers are used either way. */
+export const lookupsNow = (env: Env): number => (LATER in env ? 0 : planLimits(env).inlineLookups);
 
 /** "pending": some host was left for a later run, because this one's lookups were used up. */
 export type Verdict = Safety | "pending";

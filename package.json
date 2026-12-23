@@ -1,6 +1,6 @@
 {
   "name": "shorthop",
-  "version": "2.0.6",
+  "version": "2.0.7",
   "description": "Short links, website analytics and revenue attribution on your own domain, in one Cloudflare Worker you own.",
   "license": "MIT",
   "author": "Jan Tegze (https://jantegze.com)",
@@ -120,7 +120,7 @@
     "jose": "^6.2.12",
     "jsqr": "^1.4.0",
     "lucide-react": "^1.59.0",
-    "papaparse": "^5.7.0",
+    "papaparse": "^5.7.2",
     "qrcode": "^1.5.4",
     "radix-ui": "^1.8.1",
     "react": "^19.3.1",
@@ -145,7 +145,7 @@
     "tailwindcss": "^4.3.3",
     "tsx": "^4.23.15",
     "typescript": "~6.0.3",
-    "vite": "^8.3.4",
+    "vite": "^8.3.7",
     "vitest": "~4.1.12",
     "wrangler": "^4.151.2"
   }

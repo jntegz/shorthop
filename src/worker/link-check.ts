@@ -48,7 +48,7 @@ import {
 } from "../shared/link-check";
 import { CHECK_RUNS_PER_DAY } from "../shared/schedule";
 import type { CheckSettings, LinkChecksDTO, TargetCheckDTO } from "../shared/types";
-import { DEFAULT_UTM_FALLBACK, dropFromKv, getSetting, nowSec, publish, publishLatest, samePublished, setSettingStmt, type LinkRow } from "./db";
+import { DEFAULT_UTM_FALLBACK, dropDeleted, getSetting, nowSec, publish, publishLatest, samePublished, SEND_PREFIX, setSettingStmt, type LinkRow } from "./db";
 import { domainsOf } from "./domains";
 import { MailerError, mailerStatus, sendMail, withMailSettings } from "./mailer";
 import { planLimits } from "./plan";
@@ -265,7 +265,8 @@ export const checkedSql = (scope: CheckScope, column = "monitor") =>
 /**
  * Links whose destinations are checked: live (active, not expired, not marked
  * as not working) and chosen by checkedSql. Used on link_destinations, which
- * lists a link's target and every destination of its enabled routing rules.
+ * lists a link's target, every destination of its enabled routing rules, and
+ * its bio page's own buttons and social links.
  */
 const MONITORED = (now: string, scope: CheckScope) => `active = 1 AND broken = 0 AND ${checkedSql(scope)} AND (expires_at IS NULL OR expires_at > ${now})`;
 
@@ -385,10 +386,11 @@ const PENDING_KEY = "backup_pending";
 /** "Check now" waits a few seconds between one person's (or key's) checks: a settings row each, its value the last check's time. */
 export const CHECK_NOW_PREFIX = "check_now:";
 
-/** For the daily cleanup's batch: rows of people and keys that haven't checked for a day, so they don't pile up or go into every backup. */
-export function checkNowPruneStmt(db: D1Database, now: number): D1PreparedStatement {
+/** For the daily cleanup's batch: waits (claimSlot) under a prefix that ended a day ago, so they don't pile up or go into every backup. */
+export function slotPruneStmts(db: D1Database, now: number): D1PreparedStatement[] {
   // The prefix range uses the settings primary key: "check_now;" is the first key after every "check_now:…".
-  return db.prepare("DELETE FROM settings WHERE key >= ?1 AND key < ?2 AND CAST(value AS INTEGER) <= ?3").bind(CHECK_NOW_PREFIX, "check_now;", now - 86400);
+  const stmt = db.prepare("DELETE FROM settings WHERE key >= ?1 AND key < ?2 AND CAST(value AS INTEGER) <= ?3");
+  return [CHECK_NOW_PREFIX, SEND_PREFIX].map((prefix) => stmt.bind(prefix, `${prefix.slice(0, -1)};`, now - 86400));
 }
 
 const pairOf = (r: Pick<LinkRow, "domain" | "slug">): [string, string] => [r.domain, r.slug];
@@ -464,7 +466,7 @@ export async function syncBackups(env: Env, state: Pick<CheckState, "enabled" | 
         failed.add(keyOf(r));
       }),
     ),
-    ...gone.map(([d, s]) => dropFromKv(env, d, s)),
+    dropDeleted(env, gone.map(([domain, slug]) => ({ domain, slug }))),
   ]);
   const done = rows.filter((r) => !failed.has(keyOf(r)));
   // Saved as worked out now, not as read: a save in between may have changed the link or the check.
@@ -477,13 +479,13 @@ export async function syncBackups(env: Env, state: Pick<CheckState, "enabled" | 
   ])) as [D1Result<LinkRow>, D1Result];
   // What D1 holds now differs from what was published (edited meanwhile), or the link is gone: KV follows D1.
   const latest = new Map(saved.results.map((r) => [keyOf(r), r]));
-  await Promise.all(
-    done.map((r) => {
+  await Promise.all([
+    dropDeleted(env, done.filter((r) => !latest.has(keyOf(r)))),
+    ...done.map((r) => {
       const now = latest.get(keyOf(r));
-      if (!now) return dropFromKv(env, r.domain, r.slug);
-      return samePublished(now, r) ? null : publishLatest(env, now);
+      return !now || samePublished(now, r) ? null : publishLatest(env, now);
     }),
-  );
+  ]);
   const out = {
     on: saved.results.filter((r) => r.backup_on === 1 && was.get(keyOf(r)) !== 1).map(keyOf),
     off: saved.results.filter((r) => r.backup_on !== 1 && was.get(keyOf(r)) === 1).map(keyOf),

@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { ConnectionCheckDTO, ConnectionDTO, SitePaymentDTO, SiteDTO } from "../src/shared/sites";
 import { bytesToBase64, bytesToHex, sign } from "../src/worker/revenue/crypto";
 import { resetPaypalTokens } from "../src/worker/revenue/providers/paypal";
-import { API, call, json, ORIGIN, resetData } from "./helpers";
+import { API, call, json, ORIGIN, resetData, skipWaits } from "./helpers";
 
 const SITE_ORIGIN = "https://shop.example.com";
 const UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15";
@@ -33,8 +33,10 @@ async function payments(site: SiteDTO): Promise<SitePaymentDTO[]> {
   return (await (await call(`${API}/sites/${site.id}/payments?range=7d`, { headers: json({}).headers })).json<{ payments: SitePaymentDTO[] }>()).payments;
 }
 
-const check = async (site: SiteDTO, conn: ConnectionDTO, extra: Partial<Env> = {}) =>
-  (await call(`${API}/sites/${site.id}/connections/${conn.id}/check`, json({}), extra)).json<ConnectionCheckDTO>();
+const check = async (site: SiteDTO, conn: ConnectionDTO, extra: Partial<Env> = {}) => {
+  await skipWaits();
+  return (await call(`${API}/sites/${site.id}/connections/${conn.id}/check`, json({}), extra)).json<ConnectionCheckDTO>();
+};
 
 describe("Gumroad", () => {
   it("authenticates by the token in the address and reads url_params", async () => {

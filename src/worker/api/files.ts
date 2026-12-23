@@ -5,6 +5,7 @@ import type { FilesDTO } from "../../shared/types";
 import { nowSec, setSettingStmt } from "../db";
 import { FILES_LIMIT_KEY, filesAvailable, filesLimitGb, filesUsage, freeFiles, saveFile } from "../files";
 import { validate, type AppEnv } from "../hono";
+import { TOO_MANY_UPLOADS, withinLimit } from "./previews";
 
 const NOT_SET_UP = { error: "File links aren't set up: bind an R2 bucket as FILES (Settings → General → Files shows how, and docs/SETUP.md#files).", code: "no_files" } as const;
 const TOO_LARGE = { error: "The file must be 95 MB or smaller.", code: "too_large" } as const;
@@ -23,12 +24,8 @@ export const filesApi = new Hono<AppEnv>()
   .post("/", validate("query", uploadFileQuerySchema), async (c) => {
     const env = withFiles(c.env);
     if (!env) return c.json(NOT_SET_UP, 501);
-    try {
-      // Per person, as other uploads and lookups: each one is a write to R2.
-      if (!(await env.PUBLIC_LIMITER.limit({ key: `files:${c.get("identity")}` })).success) return c.json({ error: "Too many uploads in a minute. Try again shortly." }, 429);
-    } catch (err) {
-      console.error(JSON.stringify({ message: "upload rate limiter failed", error: String(err) }));
-    }
+    // Per person, as other uploads and lookups: each one is a write to R2.
+    if (!(await withinLimit(env, `files:${c.get("identity")}`))) return c.json({ error: TOO_MANY_UPLOADS }, 429);
     const length = c.req.header("Content-Length");
     if (length === undefined) return c.json({ error: "Send the file with its Content-Length." }, 411);
     const bytes = Number(length);

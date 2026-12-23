@@ -41,6 +41,7 @@ import {
 } from "../../shared/sites";
 import { IMPORT_SLUG_RE } from "../../shared/slug";
 import { aeAvailable } from "../ae";
+import { claimSlot, SEND_PREFIX } from "../db";
 import { configuredDomains, domainsOf } from "../domains";
 import { csv, validate, type AppEnv } from "../hono";
 import { actorLabel } from "../users";
@@ -61,6 +62,10 @@ import { breakdown, eventList, filtersOf, goalProps, linkRevenue, linkRouteResul
 import { funnelDTO, funnelReport, type FunnelRow } from "../web/funnels";
 import { customerValue, engagement, pageSpeed, peakHours, purchasePaths } from "../web/insights";
 import { createSite, deleteSite, getSite, listSites, newId, updateSite } from "../web/sites";
+import { withinLimit } from "./previews";
+
+/** Between two checks of one payment connection, and between two imports started for it: each asks the provider with your API key. */
+const PROVIDER_INTERVAL_SEC = 5;
 
 /**
  * Where providers send webhooks: the primary short domain (always public,
@@ -556,6 +561,8 @@ export const sitesApi = new Hono<AppEnv>()
     const { id, conn } = c.req.valid("param");
     const row = await c.env.DB.prepare("SELECT * FROM payment_connections WHERE id = ?1 AND site_id = ?2").bind(conn, id).first<ConnectionRow>();
     if (!row) return c.json({ error: "Connection not found" }, 404);
+    const wait = await claimSlot(c.env.DB, `${SEND_PREFIX}check:${conn}`, PROVIDER_INTERVAL_SEC);
+    if (wait !== null) return c.json({ error: `This connection was just checked. Wait ${wait} seconds.` }, 429);
     return c.json(await checkConnection(c.env, row));
   })
 
@@ -569,6 +576,14 @@ export const sitesApi = new Hono<AppEnv>()
     if (!PROVIDER_INFO[provider].importable) return c.json({ error: "Importing past payments isn't available for this provider" }, 400);
     const { apiKey } = await connectionSecrets(c.env, row);
     if (!apiKey.value) return c.json({ error: apiKey.problem ?? "Set an API key for this connection first" }, 400);
+    // The admin asks for one page after another, without a pause: the wait is for starting an import, and going on
+    // with one gets the wider limiter (300 a minute), which a page at a time doesn't reach.
+    if (cursor) {
+      if (!(await withinLimit(c.env, `import:${c.get("identity")}`, c.env.COLLECT_LIMITER))) return c.json({ error: "Too many import requests in a minute. Try again shortly." }, 429);
+    } else {
+      const wait = await claimSlot(c.env.DB, `${SEND_PREFIX}import:${conn}`, PROVIDER_INTERVAL_SEC);
+      if (wait !== null) return c.json({ error: `An import was just started. Wait ${wait} seconds.` }, 429);
+    }
     const since = Math.floor(Date.now() / 1000) - days * 86400;
     const now = Math.floor(Date.now() / 1000);
     const limits = planLimits(c.env);

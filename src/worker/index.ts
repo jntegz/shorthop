@@ -140,7 +140,8 @@ export default {
       // Once it is complete, the remaining slots check destinations as on any other day.
       else if (isBackupRun(now) && (env as { BACKUPS?: unknown }).BACKUPS && (await backupPending(env, now))) run("backup run", scheduledBackup(env, now, planLimits(env).backupCalls));
       // Once, in the place of one run of checks: after an update or a restore that brought amounts in the old units.
-      else if (await amountUnitsPending(env.DB)) run("amount units run", repairAmountUnits(env.DB, planLimits(env).fxDays, planLimits(env).fxPending));
+      // Only in the slots at half past, so destinations are still checked every hour should it keep failing.
+      else if (now.getUTCMinutes() >= 30 && (await amountUnitsPending(env.DB))) run("amount units run", repairAmountUnits(env.DB, planLimits(env).fxDays, planLimits(env).fxPending));
       else run("link checks run", scheduledLinkChecks(env));
     } else if (controller.cron === ROLLUP_CRON) {
       if (now.getUTCHours() === 1) run("daily run", scheduledDaily(env, now));

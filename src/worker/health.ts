@@ -16,7 +16,7 @@ import { daySaltPruneStmt, daySaltRange, pruneDaySalts } from "./analytics";
 import { BACKUP_JOB_KEY, BACKUP_LAST_KEY, BACKUP_TABLE_NAMES, type BackupJob } from "./backup";
 import { SHORT_ADMIN_PASSWORD } from "../shared/login-policy";
 import { accessConfigured, adminAuthMode, legacyApiToken } from "./auth";
-import { getDefaultUtm, getSetting, nowSec, publish, setSettingStmt, type LinkRow } from "./db";
+import { getDefaultUtm, getSetting, nowSec, publishAll, setSettingStmt, type LinkRow } from "./db";
 import { autoClearDemo } from "./demo";
 import { destinationGroups, hostsOf, safetyOfEach, UNSAFE_BACKUP, UNSAFE_FLAGGED, UNSAFE_NONE, UNSAFE_TRUSTED, unsafeFrom } from "./safety";
 import { configuredDomains, domainsOf, workersDevAdmin } from "./domains";
@@ -28,7 +28,7 @@ import { prunePreviewImages } from "./preview";
 import { reencryptSecrets } from "./reencrypt";
 import { secretsFromD1 } from "./secrets";
 import { runRollup, type RollupResult } from "./rollup";
-import { checkNowPruneStmt, getCheckSettings, runLinkChecks } from "./link-check";
+import { getCheckSettings, runLinkChecks, slotPruneStmts } from "./link-check";
 import { pruneApiKeys } from "./users";
 import { checkMilestones, deliver, pruneDeliveries } from "./webhooks";
 import { LINK_KEEP_SEC } from "./revenue/ingest";
@@ -114,8 +114,8 @@ export async function lastJobRun(db: D1Database, job: Job): Promise<JobRun | nul
 export async function pruneSaltsAndBudget(env: Env, now: Date): Promise<void> {
   for (let attempt = 1; ; attempt++) {
     try {
-      // One batch: one of the run's 50 calls on Workers Free. Check now's old waits go with it.
-      await env.DB.batch([daySaltPruneStmt(env.DB, utcDate(now)), collectBudgetPruneStmt(env.DB, utcDate(now)), checkNowPruneStmt(env.DB, Math.floor(now.getTime() / 1000))]);
+      // One batch: one of the run's 50 calls on Workers Free. Old waits (Check now, sending again) go with it.
+      await env.DB.batch([daySaltPruneStmt(env.DB, utcDate(now)), collectBudgetPruneStmt(env.DB, utcDate(now)), ...slotPruneStmts(env.DB, Math.floor(now.getTime() / 1000))]);
       return;
     } catch (err) {
       if (attempt >= SALT_PRUNE_TRIES) throw err;
@@ -246,7 +246,8 @@ export async function checkUnsafeBacklog(env: Env, limit: number, publishes = Nu
       .bind(JSON.stringify(republish))
       .all<LinkRow>();
     const defaultUtm = await getDefaultUtm(env.DB);
-    await Promise.all(links.map((r) => publish(env, r, defaultUtm)));
+    const [failed] = await publishAll(env, links, defaultUtm);
+    if (failed) throw failed.error;
   }
   return count;
 }
@@ -596,7 +597,7 @@ function setupChecks(env: Env, add: (id: string, label: string, status: HealthSt
   const accessSet = accessConfigured(env);
   const anyAccessVar = Boolean(env.ACCESS_TEAM_DOMAIN || env.ACCESS_AUD);
   if (!mode) {
-    add("security", "Admin sign-in", "error", 'ADMIN_AUTH must be empty, "access+password" or "password". The admin stays closed until it is.', accessFix);
+    add("security", "Admin sign-in", "error", 'ADMIN_AUTH must be empty, "access+password" or "password". The admin and the API stay closed until it is.', accessFix);
   } else if (mode === "password") {
     add(
       "security",
@@ -608,7 +609,7 @@ function setupChecks(env: Env, add: (id: string, label: string, status: HealthSt
       { ...accessFix, docs: "docs/SETUP.md#password-only", advisory: !anyAccessVar },
     );
   } else if (!accessSet) {
-    add("security", "Admin sign-in", "error", "Cloudflare Access isn't configured (ACCESS_TEAM_DOMAIN, ACCESS_AUD, ADMIN_EMAIL), so the admin stays closed.", accessFix);
+    add("security", "Admin sign-in", "error", "Cloudflare Access isn't configured (ACCESS_TEAM_DOMAIN, ACCESS_AUD, ADMIN_EMAIL), so the admin stays closed, and personal API keys wait until it is.", accessFix);
   } else {
     add("security", "Admin sign-in", "ok", "Cloudflare Access plus the admin password.");
   }

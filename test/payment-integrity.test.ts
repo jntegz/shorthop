@@ -1662,6 +1662,77 @@ describe("upgrading a database with payments in it", () => {
       expect(await payments()).toEqual({ "stripe:charge:ch_1": [10_000, 10_000], "stripe:refund:ch_1": [-10_000, -10_000] });
     });
 
+    describe("when the correction fails", () => {
+      /** D1 that fails the correction's own statements, and does everything else. */
+      const failing = () =>
+        new Proxy(env.DB, {
+          get(target, key) {
+            if (key === "prepare")
+              return (sql: string) => {
+                if (sql.includes("amount_units = 2")) throw new Error("D1_ERROR: timed out");
+                return target.prepare(sql);
+              };
+            const value = Reflect.get(target, key) as unknown;
+            return typeof value === "function" ? (value as (...a: unknown[]) => unknown).bind(target) : value;
+          },
+        });
+      const paid = (id: string, currency: string): NormalizedPayment => ({ kind: "charge", providerId: id, occurredAt: PAID, amountMinor: 1_000, currency, billing: "one_time", refs: [], productIds: [], testMode: false });
+      const pending = () => env.DB.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('amount_units_pending', '1')").run();
+
+      it("still stores payments and subscriptions, and has only the ones it would mix up sent again", async () => {
+        const site = await inCurrency("us.example.com", "USD");
+        await pending();
+        resetAmountUnits();
+        const DB = failing();
+        expect(await storePayment(DB, site, "stripe", null, paid("ch_usd", "USD"))).toBe("stripe:charge:ch_usd");
+        await storeSubscription(DB, site, "stripe", { providerId: "sub_1", status: "active", amountMinor: 900, intervalUnit: "month", intervalCount: 1, currency: "USD", eventAt: now() });
+        expect(await mrr()).toEqual({ "stripe:sub_1": [900, 900] });
+        await expect(storePayment(DB, site, "stripe", null, paid("ch_isk", "ISK"))).rejects.toThrow("aren't corrected yet");
+        expect(await payments()).toEqual({ "stripe:charge:ch_usd": [1_000, 1_000] });
+        expect(await amountUnitsPending(env.DB)).toBe(true);
+        // Sent again once the correction works.
+        resetAmountUnits();
+        expect(await storePayment(env.DB, site, "stripe", null, paid("ch_isk", "ISK"))).toBe("stripe:charge:ch_isk");
+      });
+
+      it("doesn't keep a monthly value it would no longer correct when there is no rate for the new one", async () => {
+        const site = await inCurrency("us.example.com", "USD");
+        await env.DB.prepare("DELETE FROM fx_rates").run();
+        // 4,000 forint, converted 100 times too high before the update, and one stored right since.
+        await env.DB.batch([sub("stripe:old", site.id, "stripe", "HUF", 400_000, 125_000), sub("stripe:since", site.id, "stripe", "HUF", 400_000, 1_250, 1)]);
+        await pending();
+        resetAmountUnits();
+        const event = (id: string, amount: number | null) => storeSubscription(failing(), site, "stripe", { providerId: id, status: "active", amountMinor: amount, intervalUnit: "month", intervalCount: 1, currency: "HUF", eventAt: now() });
+        await event("old", 400_000);
+        await event("since", 400_000);
+        expect(await mrr()).toEqual({ "stripe:old": [400_000, null], "stripe:since": [400_000, 1_250] });
+        // Another price: the value of the one before doesn't stay either.
+        await event("since", 800_000);
+        expect(await mrr()).toMatchObject({ "stripe:since": [800_000, null] });
+        await rates();
+        await refreshFx(env.DB);
+        expect(await mrr()).toEqual({ "stripe:old": [400_000, 1_250], "stripe:since": [800_000, 2_500] });
+      });
+
+      it("keeps checking destinations in every other half-hourly run", async () => {
+        await inCurrency("us.example.com", "USD");
+        await pending();
+        const log = vi.spyOn(console, "log").mockImplementation(() => undefined);
+        const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+        const run = async (minute: number) => {
+          log.mockClear();
+          error.mockClear();
+          const ctx = createExecutionContext();
+          await worker.scheduled({ cron: "*/30 * * * *", scheduledTime: Date.UTC(2026, 11, 22, 10, minute), noRetry() {} } as ScheduledController, { ...env, DB: failing() }, ctx);
+          await waitOnExecutionContext(ctx);
+          return [...log.mock.calls, ...error.mock.calls].map(String).join("\n");
+        };
+        expect(await run(30)).toContain("amount units run failed");
+        expect(await amountUnitsPending(env.DB)).toBe(true);
+        expect(await run(0)).toContain('"message":"link checks"');
+      });
+    });
+
     it("corrects an old charge when more is refunded than it seems to have been", async () => {
       const dollars = await inCurrency("us.example.com", "USD");
       await rates();

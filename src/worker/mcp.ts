@@ -409,9 +409,10 @@ export function safePath(path: string): boolean {
  * and session cookie, through the whole app, so its guards, permission rules,
  * validation, history and webhooks apply exactly as for a script. Null when
  * the address as sent wouldn't be the one asked for (the URL parser would
- * resolve a ".." or a "\" in it to another route).
+ * resolve a ".." or a "\" in it to another route). `env` stands in for the
+ * caller's (lookupsLater in safety.ts).
  */
-export async function dispatch(c: Context<AppEnv>, req: { method: string; path: string; body?: unknown }): Promise<{ status: number; ok: boolean; body: unknown } | null> {
+export async function dispatch(c: Context<AppEnv>, req: { method: string; path: string; body?: unknown }, env: Env = c.env): Promise<{ status: number; ok: boolean; body: unknown } | null> {
   const base = new URL(c.req.url);
   const prefix = base.pathname.startsWith("/_admin/api") ? "/_admin/api" : "/api";
   const target = new URL(`${base.origin}${prefix}${req.path}`);
@@ -423,7 +424,7 @@ export async function dispatch(c: Context<AppEnv>, req: { method: string; path: 
     const value = c.req.header(name);
     if (value) headers[name] = value;
   }
-  const res = await app.fetch(new Request(target, { method: req.method, headers, body: req.body === undefined ? undefined : JSON.stringify(req.body) }), c.env, c.executionCtx);
+  const res = await app.fetch(new Request(target, { method: req.method, headers, body: req.body === undefined ? undefined : JSON.stringify(req.body) }), env, c.executionCtx);
   const type = res.headers.get("Content-Type") ?? "";
   const body = type.includes("json") ? ((await res.json().catch(() => ({}))) as unknown) : await res.text();
   return { status: res.status, ok: res.ok, body };
